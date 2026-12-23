@@ -1,0 +1,54 @@
+/* Candidate selection lives with the filtered page, separate from the library. */
+#candidateBar,#candidateBatch,.candidate-pick,.candidate-actions,.candidate-actions>div {
+  display:flex;align-items:center;flex-wrap:wrap;gap:8px;
+}
+#candidateBar {
+  padding:10px 8px;background:#f4f7fc;border-bottom:1px solid var(--border);
+}
+#candidateBar:has(#candidateBatch:not([hidden])){
+  position:sticky;top:0;z-index:3;box-shadow:0 2px 3px #122b491a;
+}
+#candidateBar label {
+  display:inline-flex;align-items:center;gap:9px;min-height:36px;
+  font-size:14px;font-weight:600;cursor:pointer;
+}
+#candidateBar input,#trackItems [data-pick]{width:18px;height:18px;margin:0;cursor:pointer}
+#candidateCount{margin-right:auto;font-size:13px}
+#candidateNotice{padding:10px 12px;background:#eaf3ff;color:#143f73;font-size:14px;border-left:4px solid var(--blue)}
+#candidateNotice.candidate-error{background:var(--red-bg);color:var(--red-fg);border-left-color:currentColor}
+#candidateBar button,.candidate-actions button,.candidate-saved {
+  font-size:13px;min-height:36px;padding:7px 11px;line-height:1.45;
+}
+#trackItems article:has(input:checked){background:#edf5ff;box-shadow:inset 3px 0 var(--blue)}
+#trackItems .candidate-pick{padding-top:1px;gap:12px;flex:none}
+#trackItems .candidate-actions{flex:0 0 128px;flex-direction:column;align-items:stretch;gap:6px}
+#trackItems .candidate-actions>div{justify-content:space-between;gap:2px}
+#trackItems .candidate-actions .link-btn,#candidateNotice .link-btn{background:none;color:var(--deep-blue);padding:6px 9px;text-decoration:underline;text-underline-offset:3px}
+.candidate-saved{display:inline-flex;align-items:center;justify-content:center;color:#095944;font-weight:700;background:#e5f4ed;border-radius:5px}
+.monitor-paper .candidate-reason{margin:7px 0 0;font-size:14px;line-height:1.65;color:#2e435c}
+.monitor-paper .candidate-reason b{color:#15345b;margin-right:5px}
+.monitor-paper details{margin-top:3px}
+.monitor-paper summary{cursor:pointer;color:var(--deep-blue);width:fit-content;min-height:32px;line-height:32px;font-size:14px}
+.monitor-paper details p{margin:3px 0 6px;white-space:pre-wrap;font-size:14px;line-height:1.7}
+@media(max-width:860px){
+  #candidateBar:has(#candidateBatch:not([hidden])){top:50px}
+  #trackItems .candidate-pick{flex-direction:column;gap:8px}
+}
+@media(max-width:660px){
+  #trackItems article{display:grid;grid-template-columns:48px minmax(0,1fr);padding:13px 5px}
+  #trackItems .monitor-score{min-width:0;font-size:12px;padding:4px}
+  #trackItems .candidate-actions{grid-column:1/-1;flex-direction:row;align-items:center;justify-content:flex-end}
+  #candidateBar button,.candidate-actions button,.candidate-saved{padding:7px 8px}
+  #candidateBar:has(#candidateBatch:not([hidden])){position:static}
+  #candidateArchive{margin-left:auto}
+  #trackItems .candidate-actions .link-btn{padding:6px}
+  #trackItems .candidate-actions>div{margin-left:auto}
+}
+
+#candidateProgress{padding:10px 14px;background:#eaf3ff;color:#143f73;font-size:14px;overflow-wrap:anywhere}
+#candidateReadStop{margin-left:8px;color:#094688;text-decoration:underline}
+.candidate-card{background:#eff6fd;border-left:3px solid #2368b2;padding:9px 12px;margin-top:8px;font-size:14px;line-height:1.7}
+.candidate-card strong{color:#094688;margin-right:4px}
+.candidate-card dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:6px 14px;margin:8px 0}
+.candidate-card dt{font-weight:700}
+.candidate-card dd{margin:0}

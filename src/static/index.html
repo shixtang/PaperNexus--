@@ -3,12 +3,19 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Daily Paper Digest · 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230071e3'/%3E%3Cpath fill='white' d='M4 10 16 4l12 6-12 6zM4 14l12 6 12-6v4l-12 6-12-6zM4 21l12 6 12-6v3l-12 6-12-6z'/%3E%3C/svg%3E" />
+  <title>个人科研文献工作台 · Daily Paper</title>
   <link rel="stylesheet" href="/static/css/style.css" />
   <link rel="stylesheet" href="/static/css/explorer.css" />
   <link rel="stylesheet" href="/static/css/read_view.css" />
   <link rel="stylesheet" href="/static/css/workspace.css" />
   <link rel="stylesheet" href="/static/css/contrast.css" />
+  <link rel="stylesheet" href="/static/css/panels.css" />
+  <link rel="stylesheet" href="/static/css/candidates.css" />
+  <link rel="stylesheet" href="/static/css/track_profiles.css" />
+  <link rel="stylesheet" href="/static/css/explore_panel.css" />
+  <link rel="stylesheet" href="/static/css/track_config.css" />
+  <link rel="stylesheet" href="/static/css/new_issue.css" />
 </head>
 <body>
 <a class="skip-link" href="#workspaceMain">跳到主要内容</a>
@@ -20,60 +27,204 @@
       <button id="menuClose" aria-label="关闭导航">×</button>
     </div>
     <nav aria-label="科研工作台">
-      <details open id="dailyNav">
-        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h13v16H5a2 2 0 0 1-2-2V4z M17 9h4v9a2 2 0 0 1-2 2h-3 M7 9h6 M7 14h6"/></svg>自动化文献日报</summary>
-        <a class="nav-item" data-view="today" id="nav-today" href="#today">日报总览 <span id="navSchedule"></span></a>
-        <a class="nav-item" data-view="subscriptions" id="nav-subscriptions" href="#subscriptions">订阅管理</a>
-        <a class="nav-item" data-view="tracking" id="nav-tracking" href="#tracking">作者与引文追踪</a>
-        <a class="nav-item" data-view="tasks" id="nav-tasks" href="#tasks">采集与评分 <span id="navRun"></span></a>
-        <a class="nav-item" data-view="reports" id="nav-reports" href="#reports">日报与周报</a>
-        <a class="nav-item" data-view="trends" id="nav-trends" href="#trends">文献趋势</a>
-        <a class="nav-item" data-view="delivery" id="nav-delivery" href="#delivery">定时与推送</a>
-      </details>
-      <details open id="exploreNav">
-        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>文献探索</summary>
-        <a class="nav-item" data-view="explorer" id="nav-explorer" href="#explorer">新建与历史</a>
-        <a class="nav-item" data-view="papers" href="#papers">文献列表</a>
-        <a class="nav-item" data-view="read-ai" href="#read-ai">AI 统读</a>
-        <div id="recentTopics" aria-label="最近探索"></div>
-      </details>
-      <details open>
-        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3z"/></svg>我的研究</summary>
-        <a class="nav-item" data-view="database" id="nav-database" href="#database">文献库</a>
-        <a class="nav-item" data-view="reading" id="nav-reading" href="#reading">阅读清单</a>
-        <a class="nav-item" data-view="topics" id="nav-topics" href="#topics">研究专题</a>
-      </details>
+      <a class="nav-item" data-view="today" id="nav-today" href="#today"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 10l9-7 9 7v11h-7v-7h-4v7H3z"/></svg>科研首页</a>
+      <a class="nav-item" data-view="monitor" id="nav-monitor" href="#monitor"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h14v16H5a2 2 0 0 1-2-2zM17 9h4v9a2 2 0 0 1-2 2h-3M7 9h6M7 14h6"/></svg>新刊速览</a>
+      <a class="nav-item" data-view="explorer" id="nav-explorer" href="#explorer"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>文献探索</a>
+      <a class="nav-item" data-view="database" id="nav-database" href="#database"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h5v16H3z M11 4v16 M14 5l4-1 4 15-4 1z"/></svg>我的文献库</a>
+      <a class="nav-item" data-view="topics" id="nav-topics" href="#topics"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3z"/></svg>研究专题</a>
     </nav>
     <div class="sidebar-foot">
-      <a class="nav-item" data-view="settings" id="nav-settings" href="#settings">设置与管理</a>
+      <a class="nav-item" data-view="settings" id="nav-settings" href="#settings">全局设置</a>
       <button type="button" class="nav-item nav-danger" id="nav-shutdown" onclick="App.shutdownServer()">停止服务</button>
     </div>
   </aside>
 
   <main id="workspaceMain" tabindex="-1">
-    <!-- ══ 01 今日精选 ══ -->
+    <section id="trackHead" hidden>
+      <div class="ni-head">
+        <div class="ni-head-copy">
+          <h1>新刊速览</h1>
+          <p class="ni-sub">从订阅期刊新发表的论文中，按你的研究方向推荐值得读的文章。</p>
+        </div>
+        <div class="ni-head-actions">
+          <button class="secondary" data-config="interests" id="newIssueCustomize">定制速览</button>
+          <button class="secondary" data-config="sources" id="niSourcesBtn">期刊订阅</button>
+          <button id="trackRun">更新新刊</button>
+        </div>
+      </div>
+      <div class="ni-head-meta">
+        <span id="trackSchedule" class="small"></span>
+        <nav class="ni-links" aria-label="速览更多">
+          <button class="link-btn" data-go="monitor">新刊速览</button>
+          <button class="link-btn" data-go="reports">日报与周报</button>
+          <button class="link-btn" data-go="tasks">运行记录</button>
+          <button class="link-btn" data-go="trends">全库趋势</button>
+        </nav>
+      </div>
+    </section>
+    <section class="view" id="view-monitor" hidden>
+      <details class="ni-secondary" id="trackProfilesWrap">
+        <summary>研究方向 · 切换与定制</summary>
+        <div id="trackProfiles"></div>
+      </details>
+      <div class="ni-toolbar">
+        <div id="trackCounts" class="ni-counts" role="group" aria-label="推荐范围"></div>
+        <p id="trackTotal" class="ni-total" aria-live="polite"></p>
+        <button type="button" class="link-btn ni-history" id="niHistory" title="查看已入库的全部历史文献">收藏历史</button>
+      </div>
+      <div class="ni-combo" id="niCombo" role="search" aria-label="组合筛选">
+        <input type="search" id="niSearch" class="ni-search" placeholder="搜索标题、作者、DOI、摘要" aria-label="搜索中英文标题、作者、DOI、原文摘要" autocomplete="off">
+        <select id="niJournal" aria-label="期刊"><option value="">全部期刊</option></select>
+        <select id="trackRank" aria-label="期刊分区">
+          <option value="">全部分区</option>
+          <option value="top">中科院 TOP</option>
+          <option value="1">中科院 1区</option>
+          <option value="2">中科院 2区</option>
+          <option value="3">中科院 3区</option>
+          <option value="4">中科院 4区</option>
+          <option value="Q1">JCR Q1</option>
+          <option value="Q2">JCR Q2</option>
+          <option value="Q3">JCR Q3</option>
+          <option value="Q4">JCR Q4</option>
+          <option value="none">分区未匹配</option>
+        </select>
+        <select id="niScu" aria-label="川大分级">
+          <option value="">川大全部</option>
+          <option value="A">川大 A</option>
+          <option value="A-">川大 A-</option>
+          <option value="B">川大 B</option>
+          <option value="C">川大 C</option>
+          <option value="D">川大 D</option>
+          <option value="E">川大 E</option>
+          <option value="none">川大未匹配</option>
+        </select>
+        <select id="niAbstract" aria-label="摘要状态">
+          <option value="">全部摘要状态</option>
+          <option value="available">有摘要</option>
+          <option value="missing">无摘要</option>
+          <option value="translated">已译摘要</option>
+          <option value="pending">待译摘要</option>
+        </select>
+        <select id="niLibrary" aria-label="入库与 Zotero">
+          <option value="">全部候选</option>
+          <option value="in">已入库</option>
+          <option value="out">未入库</option>
+          <option value="zotero">已关联 Zotero</option>
+        </select>
+        <select id="niMinScore" aria-label="最低主题分">
+          <option value="">全部分数</option>
+          <option value="5">≥ 5 分</option>
+          <option value="7">≥ 7 分</option>
+          <option value="8">≥ 8 分</option>
+          <option value="9">≥ 9 分</option>
+        </select>
+        <select id="niSort" aria-label="排序">
+          <option value="score">评分优先</option>
+          <option value="newest">最新发表</option>
+          <option value="impact">影响因子</option>
+        </select>
+        <button type="button" class="link-btn" id="niClearFilters">清空筛选</button>
+      </div>
+      <div class="ni-filters">
+        <div class="ni-seg" id="niBasis" role="group" aria-label="日期轴">
+          <button type="button" data-basis="published">发表日期</button>
+          <button type="button" data-basis="collected">采集日期</button>
+        </div>
+        <div id="periods" class="periods ni-seg" aria-label="时段">
+          <button type="button" data-period="today">今日</button>
+          <button type="button" data-period="last7">近7天</button>
+          <button type="button" data-period="month">近30天</button>
+          <button type="button" data-period="all">全部</button>
+          <button type="button" data-period="day">指定日</button>
+        </div>
+        <input type="date" id="trackDay" aria-label="指定日期">
+        <select id="niPublisher" aria-label="出版社"><option value="">全部出版社</option></select>
+        <button type="button" class="link-btn" id="niReset">恢复默认</button>
+        <button type="button" id="trackRefresh" class="secondary small-btn">刷新</button>
+      </div>
+      <p id="trackRange" class="ni-range small"></p>
+      <p class="ni-note small">关注范围以现有订阅为准；默认研究兴趣用于后续评分，不回溯重评分。</p>
+      <div id="trackError" role="alert" hidden></div>
+      <div id="trackData" hidden>
+        <p id="candidateScoreHint" class="small" hidden>列表按当前主题独立评分，原始详情保留采集时的评分和解读。</p>
+        <div id="candidateBar">
+          <label><input type="checkbox" id="candidateCheckAll"> 全选本页</label>
+          <span id="candidateCount" class="small" aria-live="polite"></span>
+          <div id="candidateBatch" hidden>
+            <button data-candidate="save">加入文献库</button>
+            <button class="secondary" data-candidate="zotero">推送 Zotero</button>
+            <button class="secondary" id="candidateToggle" data-candidate="ignore">忽略所选</button>
+          </div>
+        </div>
+        <div id="candidateNotice" role="status" hidden></div>
+        <div id="trackItems" class="ni-list"></div>
+        <div id="trackPages" class="row ni-pages"></div>
+        <details class="ni-secondary" id="trackAdvanced">
+          <summary>高级筛选与统计图表</summary>
+          <div class="track-tools" id="trackFilters">
+            <select id="trackTopic" aria-label="研究方向"></select>
+            <select id="trackScope" aria-label="候选与入库状态"></select>
+            <button class="secondary" id="trackReset">清除高级筛选</button>
+            <button id="candidateArchive" class="secondary" data-candidate="archive" title="仅归档本主题中采集超过 90 天且未入库的候选">归档旧候选</button>
+          </div>
+          <div class="track-charts">
+            <section><h3><span id="trendLabel">发表趋势</span> <small id="trendDates"></small></h3><div id="trackTrend"></div></section>
+            <section><h3>研究方向</h3><div id="trackTopics"></div></section>
+            <section><h3>期刊分布 <small>标签可重叠</small></h3><div id="trackRanks"></div></section>
+          </div>
+        </details>
+      </div>
+      <details class="ni-secondary" id="trackSystem">
+        <summary>订阅源 · 模型 · 定时 · 运行状态</summary>
+        <div class="track-health">
+          <button data-config="sources" id="trackSources">订阅源</button>
+          <button data-config="ai" id="trackModel">AI 处理</button>
+          <button data-config="schedule" id="trackSend">定时推送</button>
+          <button data-go="tasks" id="trackStatus">任务状态</button>
+        </div>
+      </details>
+    </section>
+    <nav id="libraryNav" class="panel-tabs" aria-label="文献库" hidden><button data-go="database">我的文献库</button><button data-go="reading">阅读清单</button></nav>
+    <dialog id="runChoice">
+      <div class="panel-heading"><h2>更新新刊</h2><button class="secondary" onclick="this.closest('dialog').close()">关闭</button></div>
+      <p>更新新刊会按订阅源采集新发表的论文。采集预览不评分；粗筛和深度运行会调用模型，正式运行会按配置生成报告并可能推送。</p>
+      <button data-run="preview">采集预览 <small>仅预览来源，不调用评分模型</small></button>
+      <button data-run="trial">小批量试运行 <small>少量评分，不生成日报</small></button>
+      <button data-run="light">粗筛运行 <small>采集、评分、标题翻译</small></button>
+      <button data-run="deep">深度运行 <small>增加全文获取和 AI 解读，费用较高</small></button>
+      <button data-run="weekly">生成本周周报 <small>汇总本周全库，不调用模型、不推送</small></button>
+    </dialog>
     <section class="view" id="view-explorer" hidden></section>
     <section class="view" id="view-today" hidden>
-      <section class="digest-home" aria-label="自动化文献日报">
+      <section class="digest-home" aria-label="科研首页">
         <div class="digest-head">
-          <div class="digest-copy"><div class="digest-kicker" aria-hidden="true">DAILY PAPER DIGEST</div><h1>自动化文献日报</h1><p id="digestSchedule">正在读取定时设置…</p>
-          <div class="row"><button class="secondary" data-go="delivery">定时与推送</button><button data-go="tasks">运行任务 →</button></div></div>
-          <svg class="digest-art" aria-hidden="true" viewBox="0 0 300 166">
-            <rect x="24" y="14" width="155" height="118" rx="7" fill="#005bc4"/>
-            <rect x="102" y="62" width="169" height="98" rx="7" fill="#101010"/>
-            <rect x="60" y="27" width="184" height="121" rx="13" stroke="#ffb300" stroke-width="5" fill="none"/>
-            <rect x="70" y="37" width="164" height="101" rx="5" stroke="#005bc4" stroke-width="3" fill="white"/>
-            <path d="M86 55h57m-57 12h39m-39 12h47" stroke="#111" stroke-width="5"/>
-            <path d="M86 110h52m-52 9h40" stroke="#abb5c2" stroke-width="3"/>
-            <path d="M160 91l21-29 27 14-4 32-33 6zM160 91l44 17-23-46" stroke="#005bc4" stroke-width="2.5" fill="none"/>
-            <g fill="#005bc4"><circle cx="160" cy="91" r="7"/><circle cx="181" cy="62" r="7"/><circle cx="208" cy="76" r="6"/><circle cx="171" cy="114" r="5"/></g>
-            <circle cx="204" cy="108" r="9" fill="#ffb300" stroke="#111" stroke-width="2"/>
+          <div class="digest-copy"><div class="digest-kicker" aria-hidden="true">DAILY PAPER DIGEST</div><h1>个人科研文献工作台</h1><p id="digestSchedule">正在读取定时设置…</p>
+          <div class="row"><button class="secondary" data-go="monitor">新刊速览</button><button data-go="explorer">文献探索</button><button class="secondary" data-go="database">我的文献库</button></div></div>
+          <svg class="digest-art" aria-hidden="true" viewBox="0 0 440 266" fill="none">
+            <defs>
+              <linearGradient id="dpIce" x2=".8" y2="1"><stop stop-color="#d5f4ff"/><stop offset=".56" stop-color="#73bfff"/><stop offset="1" stop-color="#2055b7"/></linearGradient>
+              <linearGradient id="dpIris" x2=".7" y2="1"><stop stop-color="#eee5ff"/><stop offset="1" stop-color="#9684ed"/></linearGradient>
+              <linearGradient id="dpLime" x2="1" y2=".8"><stop stop-color="#f9ffcb"/><stop offset="1" stop-color="#c1db57"/></linearGradient>
+              <linearGradient id="dpPage" x2=".9" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#f0f2f7"/></linearGradient>
+            </defs>
+            <rect x="51" y="52" width="192" height="173" rx="16" transform="rotate(-17 147 138)" fill="url(#dpLime)"/>
+            <rect x="193" y="48" width="195" height="174" rx="16" transform="rotate(16 290 135)" fill="url(#dpIris)"/>
+            <rect x="106" y="31" width="225" height="197" rx="17" transform="rotate(-7 218 130)" fill="url(#dpIce)"/>
+            <g transform="rotate(5 224 133)">
+              <rect x="128" y="36" width="204" height="196" rx="14" fill="url(#dpPage)" stroke="#e1e5ed"/>
+              <path d="M148 59h77m-77 10h48" stroke="#272930" stroke-width="5" stroke-linecap="round"/>
+              <path d="M148 190h162m-162 9h162m-162 9h104" stroke="#caced8" stroke-width="3" stroke-linecap="round"/>
+              <g stroke="#7196c8" stroke-width="2"><path d="M164 144l43-41 39 48 31-43 18 39-49 4-82-7m43-41 70 5"/></g>
+              <circle cx="164" cy="144" r="11" fill="url(#dpIris)"/><circle cx="207" cy="103" r="18" fill="url(#dpIce)"/>
+              <circle cx="246" cy="151" r="15" fill="url(#dpIce)"/><circle cx="277" cy="108" r="13" fill="url(#dpLime)"/><circle cx="295" cy="147" r="8" fill="url(#dpIris)"/>
+            </g>
           </svg>
         </div>
+        <div id="homeResume" hidden></div>
         <div class="digest-flow">
           <button data-go="subscriptions"><span>01</span><b>订阅采集</b><small id="digestSources">读取中…</small></button>
           <button data-go="scoring"><span>02</span><b>AI 评分</b><small id="digestScore">读取中…</small></button>
-          <button data-go="reports"><span>03</span><b>生成日报</b><small>查看日报与周报</small></button>
+          <button data-go="reports"><span>03</span><b>历史报告</b><small>查看日报与周报</small></button>
           <button data-go="delivery"><span>04</span><b>自动推送</b><small id="digestChannels">读取中…</small></button>
         </div>
         <div class="digest-last"><span id="digestLast">正在获取任务状态…</span><button data-go="tasks">查看详情 →</button></div>
@@ -83,7 +234,7 @@
           <h2 id="todayTitle">今日精选</h2>
           <p class="lede">围绕你的研究方向筛选：先读优先，其余快速略过。</p>
         </div>
-        <input aria-label="选择入库日期" id="todayDate" type="date" class="today-date" onchange="Today.load(false)" />
+        <input aria-label="选择收录日期" id="todayDate" type="date" class="today-date" onchange="Today.load(false)" />
       </div>
 
       <section id="xp-today" class="xp-box" hidden></section>
@@ -114,13 +265,14 @@
     <section class="view" id="view-database" hidden>
       <div class="view-head">
         <h2>文献库</h2>
-        <p class="lede">检索已入库的文献；点击标题打开详情，可星标收藏、写笔记、打标签，并与 AI 就这篇文献对话。</p>
+        <p class="lede">只显示你主动保存或已整理的文献。自动采集结果可在「新刊速览」中筛选入库。</p>
       </div>
 
       <div class="card">
         <div class="tabs" id="libraryTabs">
           <button class="tab active" data-tab="all">全部文献</button>
           <button class="tab" data-tab="starred">⭐ 我的收藏</button>
+          <button class="tab" data-tab="trash" id="libraryTrash">回收站</button>
         </div>
         <div class="row" style="margin-bottom:16px;">
           <input id="q" placeholder="关键词（标题/摘要/作者/期刊）" style="min-width:220px; flex:1;" />
@@ -203,8 +355,13 @@
             <span id="manualAddMsg" class="small"></span>
           </div>
         </div>
+        <div id="trashHint" class="small" hidden>仅从本地文献库列表移除。关联的专题、阅读清单、追踪记录和 Zotero 条目仍保留。可勾选后恢复。</div>
+        <div id="libraryMoveMsg" role="status"></div>
         <div id="batchTaskNotice" aria-live="polite"></div>
-        <div id="summary" class="small" style="margin-bottom:12px;"></div>
+        <div class="row library-select">
+          <button class="secondary small-btn" id="libraryPageSelect" onclick="Library.selectPage()">全选本页</button>
+          <span id="summary" class="small"></span>
+        </div>
 
         <!-- 清理低分：页内确认（不依赖浏览器弹窗） -->
         <div id="cleanupConfirm" class="batch-bar" hidden>
@@ -216,6 +373,9 @@
         <!-- 批量操作栏 -->
         <div id="batchBar" class="batch-bar" hidden>
           <span id="batchCount" class="small"></span>
+          <button class="secondary small-btn" id="libraryMoveBtn" onclick="Library.move([...Library.selection])">移到回收站</button>
+          <button class="link-btn" onclick="Library.clearSelection()">取消选择</button>
+          <div id="libraryNormalActions">
           <button class="secondary small-btn" onclick="Library.batchSetStatus('queued')">加入待读清单</button>
           <button class="secondary small-btn" onclick="Library.batchSetStatus('read')">标记已读</button>
           <select id="batchTopicSelect" style="max-width:160px;" class="small-btn"><option value="">选择专题…</option></select>
@@ -225,8 +385,8 @@
           <button class="secondary small-btn" onclick="Library.runRelatedWork()">草稿段落</button>
           <button class="secondary small-btn" onclick="Library.batchExportCitation('bibtex')">BibTeX</button>
           <button class="secondary small-btn" onclick="Library.batchExportCitation('ris')">RIS</button>
-          <button class="secondary small-btn danger-btn" onclick="Library.batchDelete()" title="从文献库永久删除所选">删除所选</button>
-          <button class="link-btn" onclick="Library.clearSelection()">取消选择</button>
+          </div>
+          <button class="secondary small-btn danger-btn" id="libraryPurge" onclick="Library.batchDelete()" hidden>永久删除所选</button>
         </div>
 
         <!-- 卡片视图容器 -->
@@ -235,7 +395,7 @@
         <!-- 表格视图容器 -->
         <div id="articleTableWrap" style="overflow:auto;" hidden>
           <table id="articleTable">
-            <thead><tr><th><input type="checkbox" id="checkAll" onchange="Library.toggleCheckAll(this)" /></th><th></th><th>评分</th><th>方向</th><th>期刊</th><th>标题</th><th>标签</th><th>状态</th><th>日期</th><th>解读</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="checkAll" onchange="Library.toggleCheckAll(this)" /></th><th></th><th>评分</th><th>方向</th><th>期刊</th><th>标题</th><th>标签</th><th>状态</th><th>日期</th><th>解读</th><th>操作</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
@@ -325,7 +485,7 @@
       <div class="view-head" style="display:flex; justify-content:space-between; align-items:flex-end;">
         <div>
           <h2>研究专题</h2>
-          <p class="lede">围绕课题组织论文集合、研究问题与待验证点。</p>
+          <p class="lede">在「我的文献库」勾选论文，点击「加入专题」，围绕一个研究问题整理文献和备注。专题不会自动检索，移除论文不影响原文献。</p>
         </div>
         <button onclick="Topics.showCreate()">＋ 新建专题</button>
       </div>
@@ -384,8 +544,8 @@
 
       <div class="card">
         <div class="row" style="justify-content:space-between;">
-          <h3>兼容报告索引</h3>
-          <button onclick="Reports.genWeekly()">生成本周周报（legacy）</button>
+          <h3>日报与周报索引</h3>
+          <button onclick="Reports.genWeekly()">生成本周周报</button>
         </div>
         <div style="overflow:auto;">
           <table id="reportTable">
@@ -440,6 +600,10 @@
         <div id="statusBox" class="small"></div>
       </div>
       <div class="card">
+        <h3>最近运行记录</h3>
+        <div id="trackRuns" style="overflow:auto"></div>
+      </div>
+      <div class="card">
         <h3>后台推送与翻译</h3>
         <p class="small muted">关闭页面后任务继续运行；失败或中断后可手动重试未完成项。</p>
         <div id="batchTaskList" aria-live="polite"></div>
@@ -449,14 +613,10 @@
     <!-- ══ 07 设置 ══ -->
     <section class="view" id="view-settings" hidden>
       <div class="view-head">
-        <h2>设置</h2>
+        <h2>全局设置</h2>
         <p class="lede">直接修改配置并写回 config.yaml（保留注释），保存后立即生效，无需重启。</p>
       </div>
-      <div id="dailySettingsBar" hidden>
-        <div class="row"><button class="secondary" data-go="today">← 日报总览</button>
-          <button class="secondary" data-go="delivery">定时调度</button><button class="secondary" data-go="channels">邮件与飞书</button>
-          <button class="secondary" data-go="scoring">方向与评分</button><button data-go="save-settings">前往保存</button></div>
-      </div>
+      <p>研究兴趣、订阅和定时推送在 <button class="secondary" data-config="interests">定制速览</button> 中管理。</p>
       <div class="settings-grid" id="settingsContent"></div>
       <div class="card">
         <h3>期刊指标</h3>
@@ -511,6 +671,10 @@
 <script src="/static/js/settings.js"></script>
 <script src="/static/js/read_view.js"></script>
 <script src="/static/js/explorer.js"></script>
+<script src="/static/js/interest_draft.js"></script>
+<script src="/static/js/track_config.js"></script>
+<script src="/static/js/track_profiles.js"></script>
+<script src="/static/js/monitor.js"></script>
 <script src="/static/js/workspace.js"></script>
 <script src="/static/js/app.js"></script>
 </body>

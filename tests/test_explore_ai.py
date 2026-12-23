@@ -49,6 +49,40 @@ class ExploreAITests(unittest.TestCase):
         self.papers = [{"rank": 8, "doi": "10.1234/demo", "title": "one", "notes": "private"},
                        {"rank": 15, "title": "two", "abstract": "text"}]
 
+    def test_interest_dialog(self):
+        from core.interest_ai import draft
+        topic = {"zh": "吸附模拟", "en": "MOF adsorption simulation",
+                 "group": "吸附模拟", "keywords": ["GCMC", "adsorption simulation"]}
+        self.server.queue = [(200, json.dumps({"reply": "重点是什么？", "topics": []})),
+                             (200, json.dumps({"reply": "建议如下", "topics": [topic, topic]}))]
+        first = draft(self.config, {"request": "关注材料"})
+        self.assertEqual(first["topics"], [])
+        data = dict(request="吸附", previous=["MOF screening"], history=[first["reply"]],
+                    current=["Force fields"])
+        result = draft(self.config, dict(data, notes="private"))
+        self.assertEqual(result["topics"], [topic])
+        self.assertEqual(result["model"], "custom-model")
+        self.assertEqual(json.loads(self.server.calls[-1][2]["messages"][1]["content"]), data)
+
+    def test_interest_group_format(self):
+        from core.interest_ai import draft
+        for group, keywords in [("其他", ["GCMC"]), ("吸附:模拟", ["GCMC"]), ("模拟", []),
+                                ("模拟", ["GCMC, adsorption"])]:
+            topic = dict(zh="模拟", en="MOF simulation", group=group, keywords=keywords)
+            self.server.queue = [(200, json.dumps(dict(reply="建议", topics=[topic])))]
+            with self.assertRaisesRegex(RuntimeError, "格式"):
+                draft(self.config, {"request": "关注模拟"})
+
+    def test_interest_invalid(self):
+        from core.interest_ai import draft
+        for req in ({}, {"request": " "}, {"request": "x", "history": ["xx"] * 7}):
+            with self.assertRaises(ValueError):
+                draft(self.config, req)
+        self.assertFalse(self.server.calls)
+        self.server.queue = [(200, '{"reply":"建议","topics":[{"zh":"研究","en":"只有中文"}]}')]
+        with self.assertRaisesRegex(RuntimeError, "格式"):
+            draft(self.config, {"request": "筛选"})
+
     def test_sentence_budget(self):
         from core.explore_intent import plan
         reply = json.dumps(dict(queries=["AI agent MOF"], concepts=[dict(label="智能体",terms=["AI agent"])]))

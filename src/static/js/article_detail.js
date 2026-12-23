@@ -18,6 +18,7 @@ const Detail = {
     document.getElementById("drawerOverlay").hidden = true;
     document.getElementById("articleDrawer").hidden = true;
     this.article = null;
+    if (typeof Monitor !== "undefined" && !document.getElementById("view-monitor").hidden) Monitor.load();
     // 关闭后刷新列表（星标/标签可能已变化）
     if (typeof Library !== "undefined" && Library.loadedOnce) Library.refresh();
   },

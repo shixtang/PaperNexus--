@@ -1,6 +1,7 @@
 """P0 end-to-end evidence: fixed dates, temporary databases, no network/model."""
 import copy
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,7 +79,7 @@ class P0PipelineTests(unittest.TestCase):
         self.assertEqual((second["score_queue_total"], second["score_attempted"], second["score_deferred"]), (1900, 100, 1800))
         self.assertEqual(len(set(self.seen)), 200)
         self.assertFalse(first_ids.intersection(self.seen[100:]))
-        with sqlite3.connect(self.config["database"]["path"]) as conn:
+        with closing(sqlite3.connect(self.config["database"]["path"])) as conn, conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM articles WHERE score_status='ok'").fetchone()[0], 200)
             self.assertEqual(conn.execute("SELECT count(*) FROM articles WHERE COALESCE(score_status,'')='' ").fetchone()[0], 1800)
 
@@ -90,7 +91,7 @@ class P0PipelineTests(unittest.TestCase):
         self.assertEqual(result["score_attempted"], 30)
         self.assertEqual(result["new_quarantined"], 4)
         self.assertEqual(result["score_deferred"], 70)
-        with sqlite3.connect(self.config["database"]["path"]) as conn:
+        with closing(sqlite3.connect(self.config["database"]["path"])) as conn, conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM articles").fetchone()[0], 104)
             self.assertEqual(conn.execute("SELECT count(*) FROM digest_versions").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM articles WHERE processing_status!='eligible' AND score_status='ok'").fetchone()[0], 0)
@@ -119,14 +120,14 @@ class P0PipelineTests(unittest.TestCase):
                          "window_start": "2026-09-11", "window_end": DAY, "next_cursor": "page2", "raw_count": 1}]
         self.articles = [self.article(1)]
         main.run_once(self.config, DAY, trial=True)
-        with sqlite3.connect(self.config["database"]["path"]) as conn:
+        with closing(sqlite3.connect(self.config["database"]["path"])) as conn, conn:
             self.assertEqual(conn.execute("SELECT last_run FROM journals WHERE id=999").fetchone()[0], "2026-09-10")
         self.sources[0].update(complete=True, truncated=False)
         self.articles = [{**self.article(2), "title": "Distinct solvation energy landscape"}]
         with patch.object(Database, "save_articles_batch", return_value=[None]):
             result = main.run_once(self.config, DAY, trial=True)
         self.assertGreater(result["db_errors"], 0)
-        with sqlite3.connect(self.config["database"]["path"]) as conn:
+        with closing(sqlite3.connect(self.config["database"]["path"])) as conn, conn:
             self.assertEqual(conn.execute("SELECT last_run FROM journals WHERE id=999").fetchone()[0], "2026-09-10")
 
 

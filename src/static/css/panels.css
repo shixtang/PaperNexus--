@@ -1,0 +1,122 @@
+/* Workspace navigation, tracking overview and shared section tabs */
+#workspaceNav{width:202px;padding:23px 12px 15px;gap:32px}
+#workspaceNav .brand{padding:0 5px}
+#workspaceNav .mark{font-size:22px}
+#workspaceNav nav{gap:6px}
+#workspaceNav nav a{justify-content:start;gap:10px;font-weight:600;padding:11px 12px;min-height:46px;font-size:15px}
+#workspaceNav nav svg{flex:none;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
+#workspaceNav nav a:nth-child(4){margin-top:22px;position:relative}
+#workspaceNav nav a:nth-child(4)::before{content:"";position:absolute;top:-15px;left:8px;right:8px;border-top:1px solid var(--border)}
+#workspaceNav .sidebar-foot{flex-direction:column;gap:2px}
+#workspaceNav .sidebar-foot>*{justify-content:start;padding-left:15px}
+#workspaceNav #nav-shutdown{font-size:13px}
+#workspaceMain{padding:26px clamp(18px,2.6vw,46px) 66px;max-width:1900px;margin-inline:auto}
+#workspaceMain [hidden]{display:none!important}
+#homeResume:not([hidden]){display:flex;align-items:center;gap:14px;margin-top:18px;padding:10px 16px;background:#f0f5fc;border-left:4px solid var(--blue)}
+#homeResume>*{flex:none}
+#homeResume .resume-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;color:var(--deep-blue);background:none;padding:2px}
+#homeResume span{color:var(--text-2);font-size:13px}
+.panel-heading,.track-tools,.track-health,.periods,.panel-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.panel-heading{justify-content:space-between}
+.panel-heading h1,.panel-heading h2,.track-tools h2{margin:0;font-size:clamp(23px,2vw,32px);font-weight:800;line-height:1.4}
+.panel-heading p{margin:4px 0;color:var(--text-2);font-size:14px}
+.track-health{margin:14px 0 8px;background:#f1f5fa;border-radius:7px;padding:4px 6px;gap:2px}
+.track-health button,.periods button,.panel-tabs button,#trackCounts button,.track-charts button{background:none;color:var(--text-2);border:0}
+.track-health button{padding:6px 13px;font-size:13px;font-weight:500;min-height:35px}
+.track-health button+button{border-left:1px solid #ced8e4;border-radius:0}
+.track-health button::after{content:" ↗";color:var(--blue)}
+.track-health button:hover,.periods button:hover,.panel-tabs button:hover,.track-charts button:hover,#trackCounts button:hover{background:#e6effd;color:var(--deep-blue)}
+.panel-tabs{gap:clamp(8px,1.6vw,28px);border-bottom:1px solid var(--border);margin-bottom:18px}
+.panel-tabs button{border-radius:0;border-bottom:3px solid transparent;font-size:15px;padding:10px 2px}
+.panel-tabs button[aria-pressed=true]{border-color:var(--blue);color:var(--blue)}
+.periods{gap:3px}
+.periods button{padding:8px 13px;min-height:38px}
+.periods button[aria-pressed=true]{background:#0d56b4;color:white}
+#trackDay{margin-left:auto}
+#trackRange{margin:9px 0 13px;font-size:13px}
+#trackError{padding:15px;background:var(--red-bg);color:var(--red-fg)}
+#trackCounts{display:grid;grid-template-columns:repeat(5,1fr);border:1px solid #c9d4e1;border-radius:8px;overflow:hidden}
+#trackCounts button{display:flex;flex-direction:column;align-items:flex-start;border-radius:0;padding:14px 12%;font-size:14px;gap:4px;position:relative}
+#trackCounts button+button{border-left:1px solid #d8e0e9}
+#trackCounts button[aria-pressed=true]{background:#eaf2ff;color:var(--deep-blue);box-shadow:inset 0 4px var(--blue)}
+#trackCounts b{font:750 29px/1.25 var(--sans);font-variant-numeric:tabular-nums;color:var(--black)}
+#trackCounts [aria-pressed=true] b{color:var(--deep-blue)}
+#trackCounts button:focus-visible{outline-offset:-4px}
+.track-charts{display:grid;grid-template-columns:minmax(0,1.5fr) repeat(2,minmax(0,1fr));gap:16px;margin:16px 0 22px}
+.track-charts section{padding:15px 18px;border:1px solid var(--border);border-radius:8px;min-width:0}
+.track-charts h3{margin:0 0 11px;font-size:16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap}
+.track-charts small,.monitor-paper small{font-size:12px;color:var(--text-2);font-weight:400}
+#trackTrend{display:flex;align-items:stretch;gap:2px;margin:26px 12px 28px;height:115px;border-bottom:1px solid #98a6b9;background:repeating-linear-gradient(to top,transparent 0 37px,#edf0f5 37px 38px)}
+#trackTrend button{display:flex;flex:1;min-width:0;padding:0;position:relative;align-items:flex-end;justify-content:center;border-radius:2px}
+#trackTrend button i{background:#1964bf;width:100%;border-radius:2px 2px 0 0}
+#trackTrend .no-count{background:#bdc8d7}
+#trackTrend button:hover i,#trackTrend [aria-pressed=true] i{background:#f1a800}
+#trackTrend small{position:absolute;top:105%}
+#trackTrend b{position:absolute;bottom:101%;color:#132f57;font-size:12px}
+#trackTopics,#trackRanks{height:156px;overflow:auto;scrollbar-width:thin}
+.track-charts [data-facet]{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(25px,1fr) 30px;gap:8px;width:100%;text-align:left;align-items:center;font:500 13px var(--sans);padding:5px;min-height:31px}
+.track-charts [data-facet] span{overflow-wrap:anywhere}
+.track-charts [data-facet] i{display:block;background:#edf1f7;height:7px;border-radius:2px}
+.track-charts [data-facet] i i{background:#2066bf}
+.track-charts [data-facet] b{text-align:right}
+.track-charts [data-facet][aria-pressed=true]{background:#e3efff;color:#003b89;box-shadow:inset 3px 0 var(--gold)}
+#trackFilters{scroll-margin-top:60px;border-bottom:1px solid var(--border);padding-bottom:13px}
+.track-tools h2{font-size:20px;margin-right:auto}
+.track-tools select{max-width:min(245px,100%)}
+#trackItems article{display:flex;align-items:flex-start;gap:18px;padding:18px 8px;border-bottom:1px solid #d3dbe6}
+#trackItems article:hover{background:#f7faff}
+.monitor-score{font-weight:700;font-size:15px;background:#fff2cc;color:#673b00;border-radius:5px;padding:4px 8px;min-width:50px;text-align:center;flex:none}
+.monitor-paper{flex:1;min-width:0;overflow-wrap:anywhere}
+.monitor-paper .xp-text{min-height:0;margin:5px 0}
+.monitor-paper .xp-publication strong{font-size:15px}
+#trackPages{justify-content:center;margin-top:18px}
+.track-empty{display:flex;gap:12px;align-items:center;justify-content:center;flex-wrap:wrap;padding:35px 0;color:var(--text-2)}
+#runChoice{border:1px solid var(--border-strong);border-radius:12px;padding:22px;width:min(490px,94vw)}
+#runChoice::backdrop{background:#09193166}
+#runChoice [data-run]{display:flex;width:100%;padding:13px;flex-direction:column;align-items:flex-start;gap:5px;background:white;color:var(--deep-blue);border:1px solid var(--border);margin-top:8px;font-size:15px}
+#runChoice [data-run]:hover{background:#eef5ff;border-color:var(--blue)}
+#runChoice small{color:var(--text-2);font-size:13px;font-weight:400}
+@media(max-width:1150px){
+  .track-charts{grid-template-columns:1fr 1fr}
+  .track-charts section:first-child{grid-column:1/-1}
+  #trackTrend{height:85px}
+}
+@media(max-width:860px){
+  #workspaceNav{width:min(270px,88vw)}
+  #workspaceMain{padding:15px 14px 65px}
+  #trackDay{margin-left:0}
+}
+@media(max-width:660px){
+  .track-charts{grid-template-columns:1fr;gap:10px}
+  #trackCounts{grid-template-columns:repeat(3,1fr)}
+  #trackCounts button{padding:10px 8px;font-size:13px}
+  #trackCounts b{font-size:23px}
+  .periods button,.panel-tabs button{font-size:13px;padding:8px 5px}
+  #trackFilters select{max-width:48%;flex:1 1 42%;min-width:0}
+  #trackTotal{flex-basis:100%}
+  #trackItems article{gap:7px;padding:13px 0;flex-wrap:wrap}
+  .monitor-paper{flex-basis:72%}
+  #trackItems article>.secondary{display:none}
+  #homeResume:not([hidden]){flex-wrap:wrap;gap:8px}
+  #homeResume .resume-title{flex-basis:60%}
+  #trackTopics,#trackRanks{height:120px}
+  .track-health button{padding:5px 8px}
+}
+#view-settings #settingsContent>.card:has(#s_topics,#s_digest_cat,#s_tgroups,#s_scorebudget,#s_email,#s_track_on,#s_sched_enable){display:none}
+#trackRuns td{white-space:nowrap}
+
+#libraryNormalActions:not([hidden]){display:contents}
+.library-select{gap:14px;margin-bottom:12px}
+#libraryMoveMsg:not(:empty),#trashHint{padding:10px 14px;margin:10px 0;background:#edf4ff;border-left:4px solid var(--blue);color:#153762}
+#libraryMoveMsg button{margin-left:12px}
+#view-database .library-move{white-space:nowrap}
+#view-database input[data-check]{width:18px;height:18px;flex:none;cursor:pointer}
+#view-database .article-feed-card:has(input:checked){outline:2px solid var(--blue);outline-offset:-2px}
+#view-database .feed-card-actions,#libraryTabs{flex-wrap:wrap}
+#libraryMoveBtn{color:#084994;border-color:currentColor}
+
+@media(min-width:900px){
+  #view-database #batchBar{position:sticky;top:8px;z-index:4}
+  #libraryMoveMsg:not(:empty){position:sticky;top:8px;z-index:5}
+  #libraryMoveMsg:not(:empty) ~ #batchBar{top:65px}
+}

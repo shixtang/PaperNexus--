@@ -64,6 +64,7 @@ const App = {
 
 const VIEW_LOADERS = {
   today: () => Today.load(),
+  monitor: () => Monitor.load(),
   explorer: () => Explorer.load(),
   database: () => { Library.load(); Library.loadTags(); },
   reading: () => Reading.load(),
@@ -100,6 +101,8 @@ function init() {
   if (location.hash.length > 1 && document.getElementById("view-database")) {
     const params = new URLSearchParams(location.hash.slice(1));
     if (params.has("q")) {
+      Library.tab = params.get("trash") === "true" ? "trash" : params.get("starred") === "true" ? "starred" : "all";
+      document.querySelectorAll("#libraryTabs .tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===Library.tab));
 
       document.getElementById("q").value = params.get("q") || "";
       document.getElementById("journal").value = params.get("journal") || "";

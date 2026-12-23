@@ -217,6 +217,12 @@ def validate_config(config: dict) -> None:
 
     scheduler = config.get("scheduler") or {}
     validate_scheduler_time(scheduler.get("run_time", "08:00"))
+    validate_scheduler_time(scheduler.get("weekly_time", "18:00"))
+    day = scheduler.get("weekly_day", 6)
+    if type(day) is not int or not 0 <= day <= 6:
+        raise ValueError("scheduler.weekly_day 必须为 0 至 6 的整数")
+    if type((config.get("web") or {}).get("enable_weekly_scheduler", False)) is not bool:
+        raise ValueError("web.enable_weekly_scheduler 必须是布尔值")
     get_scheduler_timezone(config)
     from processing import validate_budget
     validate_budget(config)
@@ -404,7 +410,8 @@ def preview_collection(config: dict, date_str: str, *, refresh: bool = False) ->
     config = copy.deepcopy(config)
     config["_run_date"] = date_str
     path = Path(config["database"]["path"]).resolve()
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as conn:
+    from contextlib import closing
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         journals = [dict(r) for r in conn.execute("SELECT * FROM journals WHERE enabled=1 ORDER BY id")]
         existing = [dict(r) for r in conn.execute("SELECT * FROM articles")]
@@ -700,7 +707,15 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         stats["new_quarantined"] = len(new_articles) - stats["new_eligible"]
         stats["cross_source_duplicates"] = stats["batch_duplicates"]
         stats["already_in_db"] = stats["db_duplicates"]
-        queue = db.get_processing_queue(config, date_str, trial=trial)
+        from core.workbench import scheduled_profiles, run_profiles, archive_due
+        if not trial:
+            archive_due(config, date_str)
+        profiles = [] if trial else scheduled_profiles(config)
+        queue_config = config
+        if any(p["pending"] or p["has_new_abstract"] for p in profiles) and score_budget > 1:
+            queue_config = copy.deepcopy(config)
+            queue_config.setdefault("processing", {})["max_score_articles_per_run"] = (score_budget + 1) // 2
+        queue = db.get_processing_queue(queue_config, date_str, trial=trial)
         to_score = queue.pop("selected")
         stats.update(queue)
         stats["score_attempted"] = 0
@@ -917,6 +932,9 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
             }
         logger.info(f"  初筛通过: {len(candidate_articles)} 篇")
         progress("scored")
+        if profiles:
+            remaining = 0 if _score_abort.is_set() else max(0, score_budget - stats["score_attempted"])
+            stats["track_profiles"] = run_profiles(config, profiles, date_str, "daily", remaining)
 
         # ── Step 4: 对入选且尚无全文的文章获取全文 ────────────
         logger.info("Step 4: 获取相关文章全文（摘要保持原文，全文独立存储）")
@@ -1024,7 +1042,14 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
                 stats["analyzed_failed"] += 1
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=llm_concurrency) as executor:
-            list(executor.map(_analyze_one, enumerate(relevant_articles)))
+            def analyze_and_close(item):
+                try:
+                    _analyze_one(item)
+                finally:
+                    # The main thread cannot close another worker's thread-local connection.
+                    if db.db_path != ":memory:":
+                        db.close()
+            list(executor.map(analyze_and_close, enumerate(relevant_articles)))
         progress("analyzed")
 
         stats["score_succeeded"] = stats["scored_ok"]
@@ -1234,7 +1259,9 @@ def run_weekly(config: dict, date_str: Optional[str] = None, task_id: Optional[s
     db = Database(config["database"]["path"])
     try:
         date_str = date_str or datetime.now().strftime("%Y-%m-%d")
+        from core.workbench import scheduled_profiles, run_profiles
         md_path, html_path, label = build_weekly(config, db, date_str)
+        snapshots = run_profiles(config, scheduled_profiles(config), date_str, "weekly")
         start, end, _ = _week_bounds(date_str)
         week_articles = db.list_articles_created_between(start, end)
         relevant = [a for a in week_articles
@@ -1246,7 +1273,7 @@ def run_weekly(config: dict, date_str: Optional[str] = None, task_id: Optional[s
             total_pushed=len(relevant),
             kind="weekly",
         )
-        return {"label": label, "report_path": md_path, "html_path": html_path,
+        return {"track_profiles": snapshots, "label": label, "report_path": md_path, "html_path": html_path,
                 "total_found": len(week_articles), "total_pushed": len(relevant)}
     finally:
         db.close()

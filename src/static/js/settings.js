@@ -16,6 +16,7 @@ const Settings = {
     const known = llm.providers || {};
     const knownNames = Object.keys(known);
     const dg = c.digest || {};
+    const labels = {mlip:"机器学习势",ai_materials:"AI 材料",dft:"DFT",llm_science:"大模型科学应用",top_chemistry:"化学重点期刊",other:"其他"};
     const tGroups = c.topic_groups || [];
     const tGroupsText = tGroups.map((g) => `${g.name}: ${(g.keywords || []).join(", ")}`).join("\n");
 
@@ -40,6 +41,9 @@ const Settings = {
       "output.feishu_webhook": "",  // 已存 webhook 不回显，基准即表单空值
       "scheduler.run_time": sched.run_time || "08:00",
       "scheduler.timezone": sched.timezone || "UTC",
+      "scheduler.weekly_day": Number(sched.weekly_day ?? 6),
+      "scheduler.weekly_time": sched.weekly_time || "18:00",
+      "web.enable_weekly_scheduler": !!c.web?.enable_weekly_scheduler,
       "web.protect_read": !!(c.web && c.web.protect_read),
       "web.enable_scheduler": !!(c.web && c.web.enable_scheduler),
       "zotero.enabled": !!zot.enabled,
@@ -63,34 +67,45 @@ const Settings = {
     const currentModel = llm.model || "";
 
     return `
-      <div class="card"><h3>模型</h3>
+      <div class="card model-config"><h3>模型服务</h3>
+        <div class="model-live"><span>当前生效</span><strong>${API.esc(llm.provider || "未设置")} · ${API.esc(currentModel || "未指定模型")}</strong></div>
+        <div id="modelPending" role="status" hidden></div>
         ${this.fieldRow("提供方", `<select id="s_provider" onchange="Settings.onProviderChange()">${providerOptions}
-            <option value="__custom__">✏️ 新建提供方…</option></select>
-          <input id="s_provider_custom" style="display:none;" placeholder="输入新提供方名，如 siliconflow" />`)}
-        ${this.fieldRow("Base URL", `<input id="s_baseurl" value="${API.esc(llm.base_url || "")}" placeholder="https://api.deepseek.com 等任意 OpenAI 兼容地址" oninput="Settings.onBaseUrlInput()" onblur="Settings.maybeAutoFetchModels()" />`)}
-        ${this.fieldRow("模型名", `<select id="s_model" onchange="Settings.onModelSelectChange()">
+            <option value="__custom__">＋ 新建提供方…</option></select>
+          <input id="s_provider_custom" oninput="Settings.connectionEdited()" style="display:none;" placeholder="输入新提供方名，如 siliconflow" />`)}
+        ${this.fieldRow("Base URL", `<input id="s_baseurl" value="${API.esc(llm.base_url || "")}" placeholder="https://api.deepseek.com 等任意 OpenAI 兼容地址" oninput="Settings.connectionEdited()" />`)}
+        ${this.fieldRow("API Key", `<input id="s_apikey" type="password" placeholder="${llm.api_key_set ? "已配置（" + API.esc(llm.api_key_masked) + "），留空保持不变" : "未配置，请输入"}" oninput="Settings.connectionEdited()" />`)}
+        ${this.fieldRow("使用模型", `<select id="s_model" onchange="Settings.onModelSelectChange()">
             ${currentModel
               ? `<option value="${API.esc(currentModel)}" selected>${API.esc(currentModel)}</option>`
-              : `<option value="" selected>—— 填好 Base URL 后自动加载 ———</option>`}
-            <option value="__custom__">✏️ 手动输入模型名…</option></select>
-          <input id="s_model_custom" style="display:none;" placeholder="输入模型名" />
+              : `<option value="" selected>请选择模型</option>`}
+            <option value="__custom__">手动输入模型 ID…</option></select>
+          <input id="s_model_custom" oninput="Settings.modelStatus()" style="display:none;" placeholder="输入模型 ID" />
           <button type="button" class="secondary small-btn" onclick="Settings.fetchModels()">刷新模型</button>`)}
-        ${this.fieldRow("API Key", `<input id="s_apikey" type="password" placeholder="${llm.api_key_set ? "已配置（" + API.esc(llm.api_key_masked) + "），留空保持不变" : "未配置，请输入"}" oninput="Settings.onApiKeyInput()" onblur="Settings.maybeAutoFetchModels()" />`)}
-        <div class="row" style="margin-top:12px;">
-          <button class="secondary" onclick="Settings.testLLM()">测试连接</button>
-          <span id="llmTestMsg" class="small"></span>
+        <div id="modelCatalog" class="small" role="status"></div>
+        <div class="row model-test">
+          <button type="button" class="secondary" onclick="Settings.testLLM()">测试所选模型</button>
+          <span id="llmTestMsg" class="small" role="status">发送一次简短对话，可能产生费用。</span>
         </div>
-        <p class="small" style="margin:10px 0 0;">提供方下拉选择，✏️ 可新建任意名称；Base URL 填 OpenAI 兼容接口地址，填好后自动探测该端点的可用模型（也可点「刷新模型」），模型直接在下拉框里选（✏️ 仍可手动输入）。测试连接按当前表单值实测一次对话接口（Key 留空时用已保存的 Key）。</p>
+        <p class="small">刷新只读取模型列表。接口不提供列表时可手动输入模型 ID。保存后，后续评分、翻译和 AI 研究方向等任务使用新配置。</p>
       </div>
       <div class="card"><h3>相关性过滤</h3>
         ${this.fieldRow("阈值（0-10）", `<input id="s_threshold" type="number" min="0" max="10" step="0.5" value="${API.esc(c.relevance_threshold ?? 4)}" />`)}
         ${this.fieldRow("研究方向（每行一个）", `<textarea id="s_topics" rows="4">${API.esc((c.research_topics || []).join("\n"))}</textarea>`)}
       </div>
-      <div class="card"><h3>日报选择</h3>
-        ${this.fieldRow("领域类别选择", `<label class="small"><input id="s_digest_cat" type="checkbox" ${dg.categories !== false ? "checked" : ""} /> 按领域类别加分与配额选择日报</label>`)}
-        <p class="small" style="margin:0 0 8px;">内置类别偏向计算材料方向（MLIP/DFT/AI 材料）。关闭后日报按相关性+新鲜度选择，适合其他领域；分类标签仍会展示。<span class="err">${dg.category_limits_configured && dg.categories === false ? "注意：config.yaml 里配置了 category_limits/quotas，需先删除才能启用中性模式。" : ""}</span></p>
+      <div class="card"><h3>日报如何选文</h3>
+        <p class="small">从候选文献中选出每日精选${dg.daily_limit?"，每天最多 "+API.esc(dg.daily_limit)+" 篇":""}。这里不改变采集范围或原始相关性评分。</p>
+        ${this.fieldRow("领域偏好", `<label class="small"><input id="s_digest_cat" type="checkbox" ${dg.categories !== false ? "checked" : ""} ${dg.category_limits_configured && dg.categories !== false ? "disabled" : ""} /> 按内置领域加分并分配名额</label>`)}
+        <p class="small">开启时，综合分由相关性 55%、新鲜度 25%、领域 15% 和期刊 5% 构成。关闭后，各领域加分相同，不限制各类篇数。</p>
+        ${dg.categories !== false && dg.limits ? `<details class="daily-quota"><summary>查看当前领域名额</summary>
+          <p>候选充足时先满足各类优先名额，再按综合分补齐，每类不超过上限。</p>
+          <table><thead><tr><th>内置领域</th><th>优先名额</th><th>上限</th></tr></thead><tbody>
+          ${Object.entries(dg.limits).map(([k,v])=>`<tr><td>${API.esc(labels[k]||k)}</td><td>${Number(v.min)}</td><td>${Number(v.max)}</td></tr>`).join("")}</tbody></table></details>`:""}
+        ${dg.category_limits_configured ? '<p class="small">当前配置文件已指定配额。关闭领域偏好前，需先移除 digest.daily 下的 category_limits 或 quotas。</p>' : ""}
+      </div>
+      <div class="card"><h3>文献标签与分组</h3>
         ${this.fieldRow("子方向分组（每行：名称: 关键词1, 关键词2）", `<textarea id="s_tgroups" rows="4" placeholder="催化 / 反应机理: catalysis, photocatalysis">${API.esc(tGroupsText)}</textarea>`)}
-        <p class="small" style="margin:0 0 8px;">留空 = 使用内置分组。只影响文章标签、推送分组与筛选下拉，不影响相关性评分。</p>
+        <p class="small" style="margin:0 0 8px;">AI 会随研究方向生成分组。标题或摘要命中任一关键词时，使用首个匹配的分组作为标签，未命中归入「其他」。留空使用内置分组，不影响相关性评分。</p>
       </div>
       <div class="card"><h3>抓取</h3>
         ${this.fieldRow("浏览器渲染", `<label class="small"><input id="s_browser" type="checkbox" ${f.use_browser ? "checked" : ""} /> 启用</label>`)}
@@ -147,7 +162,12 @@ const Settings = {
       <div class="card"><h3>调度</h3>
         ${this.fieldRow("定时调度", `<label class="small"><input id="s_sched_enable" type="checkbox" ${(c.web && c.web.enable_scheduler) ? "checked" : ""} /> 启用后，服务运行期间每天在下方时间自动执行采集评分（默认关闭；错过当次不补跑）</label>`)}
         ${this.fieldRow("每日运行时间", `<input id="s_runtime" value="${API.esc(sched.run_time || "08:00")}" placeholder="08:00" />`)}
+        ${this.fieldRow("每周报告", `<label class="small"><input id="s_weekly_enable" type="checkbox" ${c.web?.enable_weekly_scheduler ? "checked" : ""} /> 每周生成本周报告，仅保存报告，不自动推送</label>`)}
+        ${this.fieldRow("周报生成时间", `<select id="s_weekly_day" aria-label="周报生成日">${["一","二","三","四","五","六","日"].map((d,i)=>`<option value="${i}" ${Number(sched.weekly_day ?? 6)===i?"selected":""}>周${d}</option>`).join("")}</select>
+          <input type="time" id="s_weekly_time" aria-label="周报生成时间" value="${API.esc(sched.weekly_time || "18:00")}" />`)}
         ${this.fieldRow("调度时区", `<input id="s_timezone" value="${API.esc(sched.timezone || "UTC")}" placeholder="例如 Asia/Shanghai" />`)}
+      </div>
+      <div class="card"><h3>服务访问</h3>
         ${this.fieldRow("启用 API Token（可选）", `<input id="s_token" type="password" value="" placeholder="${c.web.api_token_set ? "已配置（留空保持不变）" : "本机自用可留空；需要时填写并保存"}" />
           ${c.web.api_token_set ? '<button type="button" class="secondary small-btn" onclick="Settings.clearToken()">清除 Token</button>' : ""}`)}
         ${this.fieldRow("保护读取", `<label class="small"><input id="s_protect" type="checkbox" ${c.web.protect_read ? "checked" : ""} /> 开启后 GET 接口也需 Token（默认关闭，仅本机使用无需打开）</label>`)}
@@ -188,34 +208,41 @@ const Settings = {
       if (customEl) customEl.style.display = "none";
       this._fillProviderFields(sel.value);
     }
-    this.maybeAutoFetchModels();  // 切换提供方后自动探测该端点的模型
+    const selModel = document.getElementById("s_model");
+    delete selModel.dataset.loaded;
+    delete selModel.dataset.request;
+    document.getElementById("modelCatalog").textContent = "";
+    this.maybeAutoFetchModels();
   },
 
-  /** Base URL 输入：停顿 ~0.8s 后自动探测（避免每敲一个字符发一次请求） */
-  onBaseUrlInput() {
-    clearTimeout(this._urlDebounce);
-    this._urlDebounce = setTimeout(() => this.maybeAutoFetchModels(), 800);
+  modelStatus() {
+    const pending = document.getElementById("modelPending");
+    const saved = this.cached?.llm;
+    if (!pending || !saved) return;
+    const provider = this.getProvider(), model = this.getModelValue();
+    pending.hidden = provider === saved.provider && model === saved.model &&
+      document.getElementById("s_baseurl").value.trim() === saved.base_url &&
+      !document.getElementById("s_apikey").value.trim();
+    pending.textContent = pending.hidden ? "" : `待保存 · ${provider || "请填写提供方"} · ${model || "请选择模型"}`;
+    document.getElementById("llmTestMsg").modelRequest = null;
+    document.getElementById("llmTestMsg").textContent = "发送一次简短对话，可能产生费用。";
   },
 
-  /** Key 变化后允许对同一 URL 重新探测 */
-  onApiKeyInput() {
-    this._autoFetchSig = null;
+  connectionEdited() {
+    const sel = document.getElementById("s_model");
+    delete sel.dataset.request;
+    delete sel.dataset.loaded;
+    if (sel.value !== "__custom__") this._setModelOptions(this.getModelValue());
+    document.getElementById("modelCatalog").textContent = "连接已修改，点击「刷新模型」读取新列表。";
+    this.modelStatus();
   },
 
-  /** 满足条件时自动探测可用模型：URL 合法且有可用 Key（表单或已保存），同址同 Key 不重复探测 */
-  async maybeAutoFetchModels() {
-    clearTimeout(this._urlDebounce);
-    const url = (document.getElementById("s_baseurl")?.value ?? "").trim();
-    if (!url || !/^https?:\/\/[^\s/]+\.[^\s/]+/i.test(url)) return;
-    const formKey = (document.getElementById("s_apikey")?.value ?? "").trim();
-    const provider = this.getProvider();
-    const saved = this.cached && this.cached.llm && this.cached.llm.providers
-      ? this.cached.llm.providers[provider] : null;
-    if (!formKey && !(saved && saved.api_key_set)) return;  // 无 Key 可用，探测必然失败，保持安静
-    const sig = `${url}|${formKey ? "form-key" : `saved:${provider}`}`;
-    if (sig === this._autoFetchSig || this._fetchInFlight) return;
-    this._autoFetchSig = sig;
-    await this.fetchModels(true);
+  maybeAutoFetchModels() {
+    const sel = document.getElementById("s_model");
+    if (!sel || sel.dataset.loaded || sel.dataset.request) return;
+    const known = this.cached?.llm?.providers?.[this.getProvider()];
+    if (known?.api_key_set && known.base_url && known.base_url === document.getElementById("s_baseurl").value.trim()
+        && !document.getElementById("s_apikey").value) this.fetchModels(true);
   },
 
   onModelSelectChange() {
@@ -224,23 +251,17 @@ const Settings = {
     if (!sel || !customEl) return;
     if (sel.value === "__custom__") { customEl.style.display = ""; customEl.focus(); }
     else customEl.style.display = "none";
+    this.modelStatus();
   },
 
-  /** 重建模型下拉：current 作为当前选项（不在列表时带"不在列表中"标记便于发现） */
   _setModelOptions(current, models = []) {
     const sel = document.getElementById("s_model");
-    if (!sel) return;
-    current = (current || "").trim();
-    let opts = models.map((m) =>
-      `<option value="${API.esc(m)}"${m === current ? " selected" : ""}>${API.esc(m)}</option>`).join("");
-    if (current && !models.includes(current)) {
-      opts = `<option value="${API.esc(current)}" selected>${API.esc(current)}（不在列表中）</option>` + opts;
-    }
-    if (!opts) {
-      opts = `<option value="" selected>—— 点击「获取可用模型」加载 ———</option>`;
-    }
-    sel.innerHTML = opts + `<option value="__custom__">✏️ 手动输入模型名…</option>`;
-    this.onModelSelectChange();
+    const options = [...new Set([current, ...models].filter(Boolean))];
+    sel.replaceChildren(...options.map(m => new Option(m, m)));
+    if (!current) sel.prepend(new Option("请选择模型", ""));
+    sel.add(new Option("手动输入模型 ID…", "__custom__"));
+    sel.value = current || "";
+    document.getElementById("s_model_custom").style.display = "none";
   },
 
   _fillProviderFields(name) {
@@ -249,6 +270,7 @@ const Settings = {
     const baseUrlEl = document.getElementById("s_baseurl");
     const keyEl = document.getElementById("s_apikey");
     if (!baseUrlEl || !keyEl) return;
+    document.getElementById("s_model_custom").value = "";
     if (known) {
       baseUrlEl.value = known.base_url || "";
       this._setModelOptions(known.model || "");
@@ -260,58 +282,69 @@ const Settings = {
       keyEl.value = "";
       keyEl.placeholder = "未配置，请输入";
     }
+    this.modelStatus();
   },
 
   async testLLM() {
     const msgEl = document.getElementById("llmTestMsg");
-    msgEl.textContent = "测试中（最长 25 秒）...";
+    const provider = this.getProvider(), model = this.getModelValue();
+    const base_url = document.getElementById("s_baseurl").value.trim();
+    const api_key = document.getElementById("s_apikey").value.trim();
+    if (!provider || !model || !base_url) {
+      msgEl.textContent = "请先填写提供方、Base URL 和模型 ID。"; return;
+    }
+    if (!api_key && this.cached?.llm?.providers?.[provider]?.base_url !== base_url) {
+      msgEl.textContent = "新地址请填写对应的 API Key。"; return;
+    }
+    const request = Symbol();
+    msgEl.modelRequest = request;
+    msgEl.textContent = "正在测试 " + model + "…";
     try {
-      const data = await API.post("/api/llm/test", {
-        provider: this.getProvider(),
-        base_url: (document.getElementById("s_baseurl")?.value ?? "").trim(),
-        model: this.getModelValue(),
-        api_key: (document.getElementById("s_apikey")?.value ?? "").trim(),
-      });
+      const data = await API.post("/api/llm/test", {provider, base_url, model, api_key});
+      if (msgEl.modelRequest !== request) return;
       if (data.ok) {
-        msgEl.innerHTML = `<span class="ok">✓ 连接正常 · ${data.latency_ms}ms · 模型回复「${API.esc(data.reply || "(空)")}」</span>`;
+        msgEl.innerHTML = `<span class="ok">✓ ${API.esc(model)} 连接正常 · ${data.latency_ms}ms · 模型回复「${API.esc(data.reply || "(空)")}」</span>`;
       } else {
         msgEl.innerHTML = `<span class="err">✗ ${API.esc(data.error || "测试失败")}</span>`;
       }
     } catch (e) {
+      if (msgEl.modelRequest !== request) return;
       msgEl.innerHTML = `<span class="err">✗ 测试失败: ${API.esc(e.message)}</span>`;
     }
   },
 
-  /** 按 Base URL 拉取端点上可用的模型列表，填入模型下拉框（auto=自动探测时的提示措辞） */
   async fetchModels(auto = false) {
-    const msgEl = document.getElementById("llmTestMsg");
-    if (this._fetchInFlight) return;
-    this._fetchInFlight = true;
+    const sel = document.getElementById("s_model");
+    const msg = document.getElementById("modelCatalog");
+    const provider = this.getProvider(), base_url = document.getElementById("s_baseurl").value.trim();
+    const api_key = document.getElementById("s_apikey").value.trim();
+    if (!provider || !base_url) { msg.textContent = "请先填写提供方和 Base URL。"; return; }
+    if (!api_key && this.cached?.llm?.providers?.[provider]?.base_url !== base_url) {
+      msg.textContent = "新地址请填写对应的 API Key。"; return;
+    }
+    const id = String(this._catalogSeq = (this._catalogSeq || 0) + 1);
+    sel.dataset.request = id;
+    const active = () => sel.isConnected && sel.dataset.request === id;
+    msg.textContent = auto ? "正在读取服务商模型列表…" : "正在刷新模型列表…";
     try {
-      msgEl.textContent = auto ? "正在自动探测可用模型..." : "获取模型列表中（最长 25 秒）...";
-      const data = await API.post("/api/llm/models", {
-        provider: this.getProvider(),
-        base_url: (document.getElementById("s_baseurl")?.value ?? "").trim(),
-        api_key: (document.getElementById("s_apikey")?.value ?? "").trim(),
-      });
-      if (!data.ok) {
-        msgEl.innerHTML = `<span class="err">✗ ${API.esc(data.error || "获取失败")}</span>`;
-        return;
-      }
+      const data = await API.post("/api/llm/models", {provider, base_url, api_key});
+      if (!active()) return;
+      if (!data.ok) throw new Error(data.error || "获取失败");
       const models = data.models || [];
+      const manual = sel.value === "__custom__";
       const current = this.getModelValue();
-      this._setModelOptions(current, models);
-      let msg = `✓ 获取到 ${data.count} 个可用模型，已在下拉框中可选`;
-      if (current && !models.includes(current)) {
-        msg += `；当前填写的「${current}」不在列表中，请重新选择`;
-        msgEl.innerHTML = `<span class="err">${API.esc(msg)}</span>`;
-      } else {
-        msgEl.innerHTML = `<span class="ok">${API.esc(msg)}</span>`;
+      this._setModelOptions(manual ? "" : current, models);
+      if (manual) {
+        sel.value = "__custom__";
+        document.getElementById("s_model_custom").style.display = "";
       }
+      sel.dataset.loaded = "1";
+      msg.textContent = `服务商返回 ${models.length} 个模型` +
+        (current && !models.includes(current) ? "。当前 ID 未列出，已保留，请测试后使用。" : "。");
     } catch (e) {
-      msgEl.innerHTML = `<span class="err">✗ 获取失败: ${API.esc(e.message)}</span>`;
+      if (active()) msg.textContent = "列表读取失败，已保留当前选择，可手动输入模型 ID。" + e.message;
     } finally {
-      this._fetchInFlight = false;
+      if (sel.dataset.request === id) delete sel.dataset.request;
     }
   },
 
@@ -443,6 +476,7 @@ const Settings = {
       const c = await API.get("/api/settings");
       this.cached = c;
       document.getElementById("settingsContent").innerHTML = this.render(c);
+      if (!document.getElementById("s_model")?.closest("#trackConfig")) this.maybeAutoFetchModels();
       this.loadBlocklist();
     } catch (e) {
       document.getElementById("settingsContent").innerHTML =
@@ -482,6 +516,17 @@ const Settings = {
       return;
     }
     // 子方向分组：逐行校验，非法行直接拦截（服务端也会 400）
+    if (this._loaded && (provider !== this._loaded["llm.provider"] || this.getModelValue() !== this._loaded["llm.model"] ||
+        val("s_baseurl").trim() !== this._loaded["llm.base_url"] || val("s_apikey").trim())) {
+      if (!this.getModelValue() || !val("s_baseurl").trim()) {
+        msgEl.textContent = "请填写 Base URL 并选择或输入模型 ID。";
+        return;
+      }
+      if (!val("s_apikey").trim() && this.cached?.llm?.providers?.[provider]?.base_url !== val("s_baseurl").trim()) {
+        msgEl.textContent = "新地址请填写对应的 API Key。";
+        return;
+      }
+    }
     const parsedGroups = this.parseTopicGroups(val("s_tgroups"));
     if (parsedGroups.error) {
       msgEl.innerHTML = `<span class="err">${API.esc(parsedGroups.error)}</span>`;
@@ -505,6 +550,9 @@ const Settings = {
       "output.feishu_webhook": val("s_webhook").trim(),
       "scheduler.run_time": val("s_runtime").trim(),
       "scheduler.timezone": val("s_timezone").trim(),
+      "scheduler.weekly_day": Number(val("s_weekly_day") || "6"),
+      "scheduler.weekly_time": val("s_weekly_time") || "18:00",
+      "web.enable_weekly_scheduler": chk("s_weekly_enable"),
     };
     // SMTP：服务器/账号已填写才提交；授权码留空 = 不修改，勾选「清除」= 显式移除
     const smtpServer = val("s_smtp_server").trim();
@@ -543,6 +591,10 @@ const Settings = {
       payload = {};
       for (const [k, v] of Object.entries(candidate)) {
         if (!(k in loaded) || JSON.stringify(v) !== JSON.stringify(loaded[k])) payload[k] = v;
+      }
+      if ("llm.provider" in payload) {
+        payload["llm.base_url"] = candidate["llm.base_url"];
+        payload["llm.model"] = candidate["llm.model"];
       }
       if ("research_topics" in payload && payload["research_topics"].length === 0
           && loaded["research_topics"].length > 0

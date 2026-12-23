@@ -129,6 +129,8 @@ class Database:
                 updated_at    TEXT,
                 zotero_key    TEXT,
                 discovered_via TEXT DEFAULT 'rss',
+                in_library INTEGER NOT NULL DEFAULT 1,
+                library_removed_at TEXT,
                 sim_prior     REAL,
                 cited_count   INTEGER,
                 title_zh      TEXT,
@@ -137,6 +139,13 @@ class Database:
                 admitted_at TEXT,
                 queued_at TEXT,
                 date_source TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS candidate_decisions (
+                profile_id INTEGER NOT NULL,
+                article_id INTEGER NOT NULL REFERENCES articles(id) ON DELETE CASCADE,
+                state TEXT NOT NULL,
+                PRIMARY KEY(profile_id, article_id)
             );
 
             CREATE TABLE IF NOT EXISTS daily_reports (
@@ -377,6 +386,7 @@ class Database:
             ("score_error", "TEXT"),
             ("score_model", "TEXT"),
             ("score_basis", "TEXT"),
+            ("library_removed_at", "TEXT"),
             ("score_prompt_version", "TEXT"),
             ("relevance_reason", "TEXT"),
             ("processing_status", "TEXT DEFAULT 'unreviewed'"),
@@ -413,7 +423,15 @@ class Database:
             ("title_zh", "TEXT"),
         ]
         self._migrate_columns(conn, "digest_versions", [("request_hash", "TEXT")], backup_before=True)
+        from core import candidate_read, track_profiles
+        track_profiles.init_schema(conn)
+        candidate_read.init_schema(conn)
+        previous_columns = {r[1] for r in conn.execute("PRAGMA table_info(articles)")}
         self._migrate_columns(conn, "articles", legacy_columns + stage_columns, backup_before=True)
+        if "in_library" not in previous_columns:
+            from core.library_membership import migrate_membership
+            self._backup_before_migration(conn)
+            migrate_membership(conn, had_source="discovered_via" in previous_columns)
         self._migrate_columns(conn, "daily_reports", [
             ("push_results", "TEXT"),
             ("kind", "TEXT DEFAULT 'daily'"),
@@ -661,7 +679,10 @@ class Database:
         budget = validate_budget(config or {}, trial=trial)
         conn = self._conn()
         cur = conn.execute("""
-            SELECT * FROM articles WHERE COALESCE(NULLIF(processing_status,''),'unreviewed')
+            SELECT * FROM articles WHERE library_removed_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM candidate_decisions d WHERE d.article_id=articles.id
+                AND d.profile_id=0 AND d.state IN ('ignored','archived')
+            ) AND COALESCE(NULLIF(processing_status,''),'unreviewed')
                 IN ('unreviewed','eligible') AND (
                 ((score_status IS NULL OR score_status NOT IN ('ok','success')) AND processed=0)
                 OR (score_status IN ('ok','success') AND score_basis='title'
@@ -692,7 +713,11 @@ class Database:
         conn = self._conn()
         cur = conn.execute("""
             SELECT * FROM articles
-            WHERE processing_status='eligible'
+            WHERE processing_status='eligible' AND library_removed_at IS NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM candidate_decisions d WHERE d.article_id=articles.id
+                  AND d.profile_id=0 AND d.state IN ('ignored','archived')
+              )
               AND score_status IN ('ok','success')
               AND COALESCE(relevance, 0) >= ?
               AND (analysis_status IS NULL OR analysis_status IN ('','failed'))
@@ -1063,14 +1088,11 @@ class Database:
         """
         try:
             if self._memory_conn is not None:
-                with self._memory_lock:
-                    cur = self._memory_conn.execute(sql, params)
-                    self._memory_conn.commit()
-                    return cur.lastrowid
+                with self._memory_lock, self._memory_conn:
+                    return self._memory_conn.execute(sql, params).lastrowid
             conn = self._conn()
-            cur = conn.execute(sql, params)
-            conn.commit()
-            return cur.lastrowid
+            with conn:
+                return conn.execute(sql, params).lastrowid
         except sqlite3.IntegrityError as e:
             logger.info("手动添加重复文章: %s", e)
             return None
@@ -1103,6 +1125,8 @@ class Database:
                 "title_hash": _compute_title_hash(title) if title else None,
                 "analysis": article.get("analysis"),
                 "topic": article.get("topic"),
+                "in_library": int(bool(article.get("in_library", False))),
+                "discovered_via": article.get("discovered_via") or "rss",
                 "processing_status": article.get("processing_status", "unreviewed"),
                 "processing_reason": article.get("processing_reason"),
                 "admitted_at": article.get("admitted_at"),
@@ -1114,11 +1138,11 @@ class Database:
             INSERT OR IGNORE INTO articles
                 (doi, title, journal, authors, pub_date, url, abstract,
                  relevance, processed, title_hash, analysis, topic,
-                 processing_status, processing_reason, admitted_at, queued_at, date_source)
+                 processing_status, processing_reason, admitted_at, queued_at, date_source, in_library, discovered_via)
             VALUES
                 (:doi, :title, :journal, :authors, :pub_date, :url,
                  :abstract, :relevance, 0, :title_hash, :analysis, :topic,
-                 :processing_status, :processing_reason, :admitted_at, :queued_at, :date_source)
+                 :processing_status, :processing_reason, :admitted_at, :queued_at, :date_source, :in_library, :discovered_via)
         """
 
         def _run(conn: sqlite3.Connection) -> list[Optional[int]]:
@@ -1279,6 +1303,8 @@ class Database:
         """低分清理条件：默认保护收藏/笔记/标签/Zotero/阅读状态/反馈。"""
         where = [
             # 未评分（relevance IS NULL）的文章不是"低分"，是待评分——绝不清理
+            "in_library = 1",
+            "library_removed_at IS NULL",
             "relevance IS NOT NULL",
             "COALESCE(relevance, 0) < ?",
             "COALESCE(starred, 0) = 0",
@@ -1347,58 +1373,32 @@ class Database:
             logger.error("删除低分文献失败: %s", e)
             raise
 
-    def delete_articles_by_ids(self, ids: list[int]) -> int:
-        """按 id 手动删除文章，并清理关联表。返回实际删除条数。"""
-        ids = [int(i) for i in ids or [] if str(i).isdigit()]
+    def delete_articles_by_ids(self, ids: list[int], *, trash_only: bool = False) -> int:
+        """永久删除文章与关联记录。回收站操作在同一事务中检查状态，避免误删已恢复文章。"""
+        from contextlib import nullcontext
+        ids = list(dict.fromkeys(int(i) for i in ids or [] if str(i).isdigit()))
         if not ids:
             return 0
         ph = ",".join("?" for _ in ids)
-        related = (
-            "chat_messages", "highlights", "topic_papers", "digest_entries",
-            "watched_seeds", "citation_edges",
-        )
-        try:
-            if self._memory_conn is not None:
-                with self._memory_lock:
-                    conn = self._memory_conn
-                    try:
-                        for table in related:
-                            if table == "citation_edges":
-                                conn.execute(
-                                    f"DELETE FROM citation_edges WHERE seed_id IN ({ph}) OR citing_id IN ({ph})",
-                                    ids + ids,
-                                )
-                            else:
-                                conn.execute(f"DELETE FROM {table} WHERE article_id IN ({ph})", ids)
-                        cur = conn.execute(f"DELETE FROM articles WHERE id IN ({ph})", ids)
-                        deleted = cur.rowcount or 0
-                        conn.commit()
-                        return deleted
-                    except Exception:
-                        # 关联清理与文章删除必须同成功或同回滚，否则后续提交
-                        # 会把已删除的关联数据固化成永久丢失
-                        conn.rollback()
-                        raise
+        with self._memory_lock if self._memory_conn is not None else nullcontext():
             conn = self._conn()
-            try:
-                for table in related:
-                    if table == "citation_edges":
-                        conn.execute(
-                            f"DELETE FROM citation_edges WHERE seed_id IN ({ph}) OR citing_id IN ({ph})",
-                            ids + ids,
-                        )
-                    else:
-                        conn.execute(f"DELETE FROM {table} WHERE article_id IN ({ph})", ids)
-                cur = conn.execute(f"DELETE FROM articles WHERE id IN ({ph})", ids)
-                deleted = cur.rowcount or 0
-                conn.commit()
-                return deleted
-            except Exception:
-                conn.rollback()
-                raise
-        except sqlite3.Error as e:
-            logger.error("按 id 删除文章失败: %s", e)
-            raise
+            with conn:
+                if trash_only:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    count = conn.execute(
+                        f"SELECT count(*) FROM articles WHERE id IN ({ph}) AND library_removed_at IS NOT NULL",
+                        ids,
+                    ).fetchone()[0]
+                    if count != len(ids):
+                        raise ValueError("选中文献已恢复或已删除，请刷新回收站后重试。")
+                for table in ("chat_messages", "highlights", "topic_papers", "digest_entries", "watched_seeds"):
+                    conn.execute(f"DELETE FROM {table} WHERE article_id IN ({ph})", ids)
+                conn.execute(
+                    f"DELETE FROM citation_edges WHERE seed_id IN ({ph}) OR citing_id IN ({ph})",
+                    ids + ids,
+                )
+                return conn.execute(f"DELETE FROM articles WHERE id IN ({ph})", ids).rowcount
 
     def list_low_relevance_rows(self, min_score: float) -> list[dict[str, Any]]:
         """导出用：返回将被清理的文章完整关键字段。"""
@@ -3158,6 +3158,8 @@ class Database:
         try:
             sql = ("SELECT * FROM articles WHERE date(created_at, 'localtime') >= ? "
                    "AND date(created_at, 'localtime') < ? "
+                   "AND library_removed_at IS NULL AND NOT EXISTS (SELECT 1 FROM candidate_decisions d "
+                   "WHERE d.profile_id=0 AND d.article_id=articles.id) "
                    "ORDER BY COALESCE(relevance, 0) DESC")
             if self._memory_conn is not None:
                 with self._memory_lock:

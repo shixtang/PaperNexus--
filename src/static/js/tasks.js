@@ -30,6 +30,7 @@ const Tasks = {
         runs=${API.esc(s.run_count ?? 0)} success=${API.esc(s.success_count ?? 0)} partial=${API.esc(s.partial_count ?? 0)} failure=${API.esc(s.failure_count ?? 0)}<br>
         ${stats.tokens ? `最近任务 LLM 用量: 请求 ${API.esc(stats.tokens.requests ?? stats.tokens.calls ?? 0)} 次 / 成功 ${API.esc(stats.tokens.calls ?? 0)} 次 / 输入 ${API.esc(stats.tokens.prompt_tokens)} + 输出 ${API.esc(stats.tokens.completion_tokens)} tokens<br>` : ""}
         ${this.renderPipelineStats(stats)}
+        ${(stats.track_profiles||[]).map(r=>`<p>主题 ${API.esc(r.name||r.profile_id)} · ${r.period==="weekly"?"周报":"日报"} · ${r.skipped?"配置已更新，已跳过":r.error?API.esc(r.error):"已评分 "+Number(r.scored||0)+" 篇，失败 "+Number(r.failed||0)+" 篇，入选 "+Number(r.selected||0)+" 篇"} ${API.esc((r.errors||[]).join(" "))}</p>`).join("")}
         ${stats.report_skipped_reason ? `<p>报告未生成：${API.esc(stats.report_skipped_reason)}</p>` : ""}
         ${versionId ? `<p>最近日报 v${API.esc(digest.version || stats.digest_version)} · 精选 ${API.esc(digest.selected_count ?? stats.selected_count ?? "—")} · ${API.esc(digest.overall_status || stats.digest_overall_status || "状态待刷新")}</p>
           <p class="small">${API.esc(Reports.statusText(digest))}</p><div id="taskDigestActions" class="row"></div>` : ""}

@@ -78,6 +78,7 @@ class LookupDoiMetadataTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ctx = web_server.WebContext(config_path=_make_config(self._tmp.name))
+        self.addCleanup(self.ctx.db.close)
 
     def _lookup(self, *, openalex=None, crossref=None, openalex_exc=None):
         oa = unittest.mock.patch.object(openalex_mod, "get_work_by_doi",
@@ -130,6 +131,7 @@ class ManualAddApiTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ctx = web_server.WebContext(config_path=_make_config(self._tmp.name))
+        self.addCleanup(self.ctx.db.close)
 
     def _dry_run(self, payload, work, source):
         with unittest.mock.patch.object(web_server, "_lookup_doi_metadata",
@@ -258,6 +260,7 @@ class ManualAddArxivTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ctx = web_server.WebContext(config_path=_make_config(self._tmp.name))
+        self.addCleanup(self.ctx.db.close)
 
     def _add(self, payload, work):
         with unittest.mock.patch.object(web_server, "_lookup_arxiv_metadata",
@@ -316,6 +319,7 @@ class ManualAddWriteTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ctx = web_server.WebContext(config_path=_make_config(self._tmp.name))
+        self.addCleanup(self.ctx.db.close)
 
     def _add(self, payload, work, source):
         with unittest.mock.patch.object(web_server, "_lookup_doi_metadata",

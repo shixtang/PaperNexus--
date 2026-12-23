@@ -14,6 +14,9 @@ const Library = {
     tabs.addEventListener("click", (e) => {
       const btn = e.target.closest(".tab");
       if (!btn) return;
+      this.selection.clear();
+      this.cleanupCancel();
+      document.getElementById("libraryMoveMsg").replaceChildren();
       this.tab = btn.dataset.tab;
       tabs.querySelectorAll(".tab").forEach((t) => t.classList.toggle("active", t === btn));
       this.page = 0;
@@ -26,6 +29,7 @@ const Library = {
   },
 
   search() {
+    this.selection.clear();
     this.page = 0;
     this.load();
   },
@@ -151,8 +155,8 @@ const Library = {
         return;
       }
     }
-    msg.innerHTML = "选择阈值（收藏 / 笔记 / 标签 / Zotero / 阅读状态会被保留）：" +
-      tiers.map((t) => `<button class="secondary small-btn" onclick="Library.cleanupExecute(${t})">≥${t}：删除 ${counts[t]} 篇</button>`).join(" ");
+    msg.innerHTML = "全库清理，移至回收站。保留收藏、笔记、标签、Zotero、阅读状态及反馈。" +
+      tiers.map((t) => `<button class="secondary small-btn" onclick="Library.cleanupExecute(${t})">低于 ${t} 分 · ${counts[t]} 篇</button>`).join(" ");
   },
 
   async cleanupExecute(t) {
@@ -160,9 +164,10 @@ const Library = {
     const btns = msg ? msg.parentElement.querySelectorAll("button") : [];
     btns.forEach((b) => { if (b.className.includes("small-btn")) b.disabled = true; });
     try {
-      const resp = await API.post("/api/articles/cleanup", { min_score: t, preview: false });
+      const resp = await API.post("/api/articles/cleanup", { min_score: t, preview: false, trash: true });
       if (resp.ok) {
-        msg.innerHTML = `<span class="ok">✓ 已删除 ${resp.deleted} 篇</span>`;
+        msg.innerHTML = `<span class="ok">✓ 已移至回收站 ${resp.deleted} 篇</span>`;
+        this.selection.clear();
         this.load();
       } else {
         msg.innerHTML = `<span class="err">删除失败: ${API.esc(resp.error || "未知")}</span>`;
@@ -223,10 +228,22 @@ const Library = {
     if (cardBtn) cardBtn.classList.toggle("active", mode === "card");
     if (tableBtn) tableBtn.classList.toggle("active", mode === "table");
     if (cardWrap) cardWrap.style.display = (mode === "card" ? "grid" : "none");
+    if (tableWrap) tableWrap.hidden = mode !== "table";
     if (tableWrap) tableWrap.style.display = (mode === "table" ? "block" : "none");
   },
 
   async load() {
+    const request = this.currentRequest = Symbol();
+    const trash = this.tab === "trash";
+    document.getElementById("trashHint").hidden = !trash;
+    document.getElementById("cleanupLowBtn").hidden = trash;
+    document.getElementById("libraryNormalActions").hidden = trash;
+    document.getElementById("libraryPurge").hidden = !trash;
+    document.getElementById("libraryMoveBtn").textContent = trash ? "恢复所选" : "移到回收站";
+    document.getElementById("batchBar").hidden = true;
+    document.getElementById("libraryPageSelect").disabled = true;
+    document.getElementById("articleCardContainer").replaceChildren();
+    document.querySelector("#articleTable tbody").replaceChildren();
     this.loadedOnce = true;
     this.setViewMode(this.viewMode);
     const q = document.getElementById("q").value.trim();
@@ -239,6 +256,7 @@ const Library = {
     const params = new URLSearchParams({
       q, journal, topic, tag, min_score: minScore, analyzed_only: analyzedOnly,
       read_status: readStatus,
+      trash: String(trash),
       starred: this.tab === "starred" ? "true" : "false",
       limit: String(this.perPage),
       offset: String(this.page * this.perPage),
@@ -249,7 +267,14 @@ const Library = {
     try {
       try { history.replaceState(null, "", "#" + params.toString()); } catch (e) {}
     const data = await API.get("/api/articles?" + params.toString());
+      if (request !== this.currentRequest) return;
       this.total = data.total ?? data.items.length;
+      if (this.page && this.page * this.perPage >= this.total) {
+        this.page = Math.max(0, Math.ceil(this.total / this.perPage) - 1);
+        return this.load();
+      }
+      document.getElementById("libraryTrash").textContent = "回收站 · " + data.trash_count;
+      document.getElementById("libraryPageSelect").disabled = !data.items.length;
       this.lastItems = data.items || [];
       this.renderCards(data.items);
       this.renderRows(data.items);
@@ -259,6 +284,7 @@ const Library = {
       summaryEl.textContent = `共 ${this.total} 篇` +
         (this.total > this.perPage ? ` · 第 ${this.page + 1}/${Math.ceil(this.total / this.perPage)} 页` : "");
     } catch (e) {
+      if (request !== this.currentRequest) return;
       summaryEl.textContent = "查询失败: " + e.message;
     }
   },
@@ -296,6 +322,7 @@ const Library = {
       card.className = "article-feed-card";
       card.innerHTML = `
         <div class="feed-card-head">
+          <input type="checkbox" aria-label="选择文献 ${a.id}" data-check="${a.id}" onchange="Library.check(this)" />
           <div class="feed-card-score ${scoreClass}">★ ${score.toFixed(1)}</div>
           <div class="feed-card-meta">
             ${API.journalLine(a)}
@@ -314,6 +341,7 @@ const Library = {
         <div class="feed-card-foot">
           <div class="feed-card-tags">${tagBadges}</div>
           <div class="feed-card-actions">
+            ${this.moveButton(a.id)}
             ${badge}
             ${this.evidenceBadge(a)}
             <a class="ext-link" href="/article/${a.id}" target="_blank">阅读页</a>
@@ -339,7 +367,7 @@ const Library = {
     const tbody = document.querySelector("#articleTable tbody");
     tbody.innerHTML = "";
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="10" class="small">没有符合条件的文献。</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="11" class="small">没有符合条件的文献。</td></tr>';
       return;
     }
     for (const a of items) {
@@ -348,7 +376,7 @@ const Library = {
       const tagBadges = tags.map((t) => `<span class="tag-badge">${API.esc(t)}</span>`).join("");
       const statusMap = { queued: "待读", reading: "在读", read: "已读" };
       tr.innerHTML = `
-        <td><input type="checkbox" data-check="${a.id}" ${this.selection.has(a.id) ? "checked" : ""} /></td>
+        <td><input type="checkbox" aria-label="选择文献 ${a.id}" data-check="${a.id}" ${this.selection.has(a.id) ? "checked" : ""} /></td>
         <td><button class="star-btn ${a.starred ? "on" : ""}" data-star="${a.id}" data-val="${a.starred ? 1 : 0}"
           title="${a.starred ? "取消收藏" : "收藏"}">${a.starred ? "★" : "☆"}</button></td>
         <td>${Number(a.relevance || 0).toFixed(1)}</td>
@@ -362,6 +390,7 @@ const Library = {
         <td>${API.esc(a.pub_date || "")}</td>
         <td>${a.has_analysis ? '<span class="dot green"></span>' : '<span class="dot muted"></span>'}</td>
       `;
+      tr.insertCell().innerHTML = this.moveButton(a.id);
       tbody.appendChild(tr);
     }
     tbody.querySelectorAll(".title-link[data-id]").forEach((el) => {
@@ -370,33 +399,73 @@ const Library = {
     tbody.querySelectorAll("button[data-star]").forEach((el) => {
       el.addEventListener("click", () => this.toggleStar(el));
     });
-    tbody.querySelectorAll("input[data-check]").forEach((el) => {
-      el.addEventListener("change", () => {
-        const id = Number(el.dataset.check);
-        if (el.checked) this.selection.add(id); else this.selection.delete(id);
-        this.renderBatchBar();
-      });
-    });
+    tbody.querySelectorAll("input[data-check]").forEach(el => el.onchange = () => this.check(el));
+    this.renderBatchBar();
+  },
+
+  moveButton(id) {
+    return `<button class="secondary small-btn library-move" onclick="Library.move([${id}])">${this.tab === "trash" ? "恢复" : "移到回收站"}</button>`;
+  },
+
+  async move(ids, action = this.tab === "trash" ? "restore" : "trash") {
+    if (this.moving || !ids.length) return;
+    const msg = document.getElementById("libraryMoveMsg");
+    if (ids.length > 500) { msg.textContent = "一次最多操作 500 篇，请减少选择。"; return; }
+    this.moving = true;
+    msg.textContent = "正在处理…";
+    try {
+      const result = await API.post("/api/articles/library-move", {ids, action});
+      if (!result.ok) throw new Error(result.error);
+      ids.forEach(id => this.selection.delete(id));
+      msg.textContent = action === "trash" ? `已移至本地回收站 ${result.changed} 篇，Zotero 不受影响。` : `已恢复 ${result.changed} 篇。`;
+      if (result.changed === ids.length) {
+        const undo = document.createElement("button");
+        undo.className = "link-btn";
+        undo.textContent = "撤销";
+        undo.onclick = () => this.move(ids, action === "trash" ? "restore" : "trash");
+        msg.appendChild(undo);
+      }
+      await this.load();
+    } catch (e) {
+      msg.textContent = "操作失败，" + e.message;
+    } finally { this.moving = false; }
+  },
+
+  check(el) {
+    const id = Number(el.dataset.check);
+    if (el.checked) this.selection.add(id); else this.selection.delete(id);
+    this.renderBatchBar();
+  },
+
+  selectPage() {
+    this.toggleCheckAll({checked: !document.getElementById("checkAll").checked});
   },
 
   toggleCheckAll(el) {
-    const boxes = document.querySelectorAll("#articleTable tbody input[data-check]");
-    boxes.forEach((b) => {
-      b.checked = el.checked;
-      const id = Number(b.dataset.check);
-      if (el.checked) this.selection.add(id); else this.selection.delete(id);
-    });
+    for (const a of this.lastItems || []) {
+      if (el.checked) this.selection.add(a.id); else this.selection.delete(a.id);
+    }
     this.renderBatchBar();
   },
 
   clearSelection() {
     this.selection.clear();
-    this.load();
+    this.renderBatchBar();
   },
 
   renderBatchBar() {
+    const rows = this.lastItems || [];
+    const count = rows.filter(a => this.selection.has(a.id)).length;
+    const all = document.getElementById("checkAll");
+    all.checked = count > 0 && count === rows.length;
+    all.indeterminate = count > 0 && count < rows.length;
+    document.getElementById("libraryPageSelect").textContent = all.checked ? "取消本页全选" : "全选本页";
+    document.querySelectorAll("#view-database input[data-check]").forEach(el => {
+      el.checked = this.selection.has(Number(el.dataset.check));
+    });
     const bar = document.getElementById("batchBar");
     if (!bar) return;
+    if (bar.hidden && this.selection.size && this.tab !== "trash") Topics.loadTopicOptions();
     bar.hidden = this.selection.size === 0;
     const countEl = document.getElementById("batchCount");
     if (countEl) countEl.textContent = `已选 ${this.selection.size} 篇`;
@@ -412,7 +481,8 @@ const Library = {
   },
 
   async batchDelete() {
-    if (!this.selection.size) return;
+    if (this.tab !== "trash" || !this.selection.size) return;
+    if (this.selection.size > 500) return alert("一次最多永久删除 500 篇。");
     const n = this.selection.size;
     if (!confirm(`确定从文献库删除选中的 ${n} 篇吗？\n\n会一并删除聊天记录、划线、专题关联等。\n此操作不可恢复。`)) {
       return;
@@ -424,7 +494,7 @@ const Library = {
         confirm: true,
       });
       if (!resp.ok) throw new Error(resp.error || "删除失败");
-      alert(`已删除 ${resp.deleted} 篇`);
+      document.getElementById("libraryMoveMsg").textContent = `已永久删除 ${resp.deleted} 篇。`;
       this.selection.clear();
       this.page = 0;
       this.load();

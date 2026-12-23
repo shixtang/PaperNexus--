@@ -82,6 +82,16 @@ const Today = {
     return s ? `<span class="status-chip ${s[1]}">${s[0]}</span>` : "";
   },
 
+  async saveCandidate(id, btn) {
+    btn.disabled=true;
+    try {
+      await API.post("/api/candidates",{action:"save",profile_id:0,ids:[id]});
+      btn.textContent="已入库";
+      const item=this.findItem(id);
+      if(item)item.in_library=1;
+    } catch(e) { btn.disabled=false; alert(API.errorMessage(e)); }
+  },
+
   async queueAdd(id, btn) {
     try {
       await API.post(`/api/articles/${id}/status`, { read_status: "queued" });
@@ -104,12 +114,12 @@ const Today = {
 
   render() {
     const d = this.data;
-    document.getElementById("todayTitle").textContent = `${this.previousDate ? "最近入库" : d.date === this.localDay ? "今日精选" : "文献精选"} · ${d.date}`;
+    document.getElementById("todayTitle").textContent = `${this.previousDate ? "最近收录" : d.date === this.localDay ? "今日精选" : "文献精选"} · ${d.date}`;
 
     const c = d.counts || {};
     const task = d.task || {};
     document.getElementById("todayOverview").innerHTML = `
-      <div class="today-stat"><b>${d.total}</b><span>当日入库</span></div>
+      <div class="today-stat"><b>${d.total}</b><span>当日收录</span></div>
       <div class="today-stat top"><b>${c.top || 0}</b><span>优先阅读</span></div>
       <div class="today-stat"><b>${c.notable || 0}</b><span>值得关注</span></div>
       <div class="today-stat"><b>${c.browse || 0}</b><span>快速浏览</span></div>
@@ -160,6 +170,7 @@ const Today = {
           <div class="today-card-foot">
             ${this.evidenceBadge(a)}
             ${a.has_analysis ? '<a class="link-btn" onclick="Detail.open(' + a.id + ')">查看解读</a>' : ""}
+            ${a.in_library===0? `<button class="small-btn" onclick="Today.saveCandidate(${a.id},this)">加入文献库</button>`:""}
             <button class="secondary small-btn" onclick="Today.queueAdd(${a.id}, this)" ${a.read_status ? "disabled" : ""}>
               ${a.read_status === "queued" ? "✓ 待读中" : a.read_status === "read" ? "✓ 已读" : "＋ 加入清单"}
             </button>

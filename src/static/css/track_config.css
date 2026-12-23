@@ -1,0 +1,101 @@
+/* Keep the dashboard visible behind its native, focus-contained settings sheet. */
+body:has(#trackConfig[open]){overflow:hidden}
+#trackConfig{
+  position:fixed;inset:0 0 0 auto;margin:0;border:0;border-left:1px solid var(--border);
+  background:#fff;color:var(--text);width:min(740px,100vw);max-width:100vw;
+  height:100dvh;max-height:100dvh;padding:0;overflow:hidden;
+  box-shadow:-12px 0 56px #12264524;overscroll-behavior:contain;
+}
+#trackConfig[open]{display:flex;flex-direction:column}
+#trackConfig::backdrop{background:#091b344f}
+#trackConfig [hidden]{display:none!important}
+#trackConfig .tc-heading,#trackConfig .tc-footer,#trackConfig .tc-actions{
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+}
+#trackConfig .tc-heading,#trackConfig .tc-footer{padding:16px 24px}
+#tcTitle{font:800 24px/1.35 var(--sans);letter-spacing:-.4px;margin:0}
+#trackConfig button{min-height:40px;font-weight:600;font-size:14px}
+#trackConfig .tc-heading button{width:40px;padding:0;font-size:24px}
+#trackConfig .tc-tabs,#tcSources{display:flex;gap:4px;padding:0 20px;border-bottom:1px solid var(--border)}
+#trackConfig .tc-tabs button,#tcSources button{
+  flex:1;padding:10px 4px;background:none;color:var(--text-2);border:0;border-bottom:3px solid transparent;border-radius:0;
+}
+#trackConfig .tc-tabs button[aria-pressed=true]{color:var(--blue);border-color:var(--blue)}
+#tcSources{padding:4px;border:none;border-radius:7px;background:#e9eef5;margin-bottom:18px}
+#tcSources button{border:0;border-radius:5px}
+#trackConfig .tc-tabs button:hover,#tcSources button:hover{background:var(--nav-tint);color:var(--deep-blue)}
+#tcSources button[aria-pressed=true]{background:var(--blue);color:#fff}
+#tcBody{min-height:0;flex:1;overflow:auto;overscroll-behavior:contain;background:#f5f7fb;padding:0 22px 18px;scrollbar-width:thin}
+#tcNote,#tcLoading{font-size:14px;color:var(--text-2);margin:16px 0}
+#tcLoading:empty{display:none}
+#trackConfig #settingsContent{display:flex;flex-direction:column;align-items:stretch;gap:0}
+#trackConfig .card{border-radius:8px;padding:18px;margin:0 0 14px;animation:none;min-width:0}
+#trackConfig .card h3{font-family:var(--sans);font-size:17px;font-weight:700;margin-bottom:10px}
+#trackConfig .card:has(#s_sched_enable),#trackConfig .card:has(#s_scorebudget){order:-1}
+#trackConfig .field:has(#s_token,#s_protect),#trackConfig .card:has(#s_sched_enable)>p,
+#trackConfig .view-head{display:none}
+#trackConfig .field{align-items:center;gap:9px;flex-wrap:wrap}
+#trackConfig .field>label:first-child{width:152px;color:var(--text);font-weight:600}
+#trackConfig .field label,#trackConfig .small{font-size:13px;overflow-wrap:anywhere}
+#trackConfig .field label:not(:first-child){width:auto;flex:1 1 120px;display:flex;gap:6px;align-items:flex-start}
+#trackConfig input:not([type=checkbox]),#trackConfig select,#trackConfig textarea{
+  font:14px/1.6 var(--sans);max-width:100%;min-width:0;min-height:40px;
+}
+#trackConfig textarea{resize:vertical}
+#trackConfig #s_topics{min-height:170px}
+#trackConfig .tc-footer{border-top:1px solid var(--border);flex-wrap:wrap}
+#trackConfig .tc-actions{margin-left:auto;flex:none}
+#tcFeedback{flex:1 1 175px;max-height:90px;overflow:auto;overflow-wrap:anywhere}
+#tcDiscard:not([hidden]){
+  position:absolute;bottom:0;inset-inline:0;display:flex;gap:14px;align-items:center;
+  padding:22px;flex-wrap:wrap;background:#fff;border-top:3px solid var(--gold);box-shadow:0 -15px 50px #2332491a;
+}
+#trackConfig .reading-row-main{overflow-wrap:anywhere}
+#trackConfig #journalTable{min-width:740px}
+#trackConfig #journalTable :is(td,th){padding:8px 6px}
+#trackConfig #journalTable button{padding:5px 7px;white-space:nowrap;min-height:32px;font-size:13px}
+#trackConfig #journalTable td:last-child{white-space:nowrap}
+#trackConfig #journalTable td:nth-child(3){max-width:165px!important}
+#trackConfig #s_smtp_pass{min-width:145px}
+@media(max-width:560px){
+  #trackConfig .tc-heading,#trackConfig .tc-footer,#tcBody{padding-inline:12px}
+  #trackConfig .tc-tabs{padding:0 8px}
+  #trackConfig .tc-tabs button,#tcSources button{font-size:13px}
+  #trackConfig .card{padding:13px}
+  #trackConfig .field>label:first-child{width:100%}
+  #trackConfig #jRss,#trackConfig #jName{min-width:0!important;width:100%;flex-basis:100%!important}
+  #trackConfig #s_model,#trackConfig #s_provider{flex-basis:100%}
+  #trackConfig .tc-footer{padding-block:10px;gap:6px}
+  #tcFeedback:has(#settingsMsg:empty){display:none}
+  #trackConfig .row input{max-width:100%}
+}
+
+#trackConfig .interest-assistant{border-top:3px solid var(--blue)}
+.interest-assistant p{margin:6px 0 10px}
+.interest-assistant textarea{width:100%;padding:10px 12px;display:block}
+.ia-controls{display:flex;justify-content:flex-end;gap:10px;margin:12px 0}
+.ia-log{max-height:172px;overflow:auto;overflow-wrap:anywhere}
+.ia-log p{font-size:14px;padding:9px 12px;border-radius:7px;white-space:pre-wrap}
+.ia-log p:nth-child(odd){background:#edf3ff;margin-left:10%}
+.ia-log p:nth-child(even){background:#f3f5f8;margin-right:8%}
+.ia-options:not(:empty){padding:10px 0 15px}
+.ia-options label{display:flex;align-items:start;gap:10px;padding:9px 0;border-bottom:1px solid var(--border);font-size:14px;cursor:pointer;overflow-wrap:anywhere}
+.ia-options input{margin-top:3px}
+.ia-options label:has(:disabled){color:var(--text-2);cursor:default}
+.ia-add{margin-top:12px}
+.ia-status,.daily-quota summary{color:var(--deep-blue);font-size:14px;font-weight:600}
+.daily-quota{margin:10px 0;font-size:14px}
+.daily-quota summary{cursor:pointer}
+
+.model-config .model-live,.model-config #modelPending{
+  padding:11px 14px;border-radius:6px;overflow-wrap:anywhere;font-size:14px
+}
+.model-config .model-live{display:flex;align-items:center;flex-wrap:wrap;gap:6px 15px;background:#eaf3ff;color:#094887}
+.model-config .model-live strong{font-size:16px}
+.model-config #modelPending{background:#fff3ce;color:#644400;margin-top:6px;font-weight:600}
+.model-config #modelCatalog{margin:6px 0 16px;overflow-wrap:anywhere}
+.model-config .model-test{gap:10px;flex-wrap:wrap}
+.model-config .model-test span{flex:1 1 150px;overflow-wrap:anywhere}
+.model-config .field{flex-wrap:wrap}
+.model-config .field select,.model-config .field input{min-width:0;max-width:100%}
+.model-config #s_model_custom,.model-config #s_provider_custom{flex-basis:100%}

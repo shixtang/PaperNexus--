@@ -35,6 +35,13 @@ const ReadView = (() => {
         <dl>${columns.filter(([,k]) => p.card[k]).map(([label,k]) =>
           `<dt>${label}</dt><dd>${esc(p.card[k])}</dd>`).join("")}</dl>${abstract(p)}</article>`;
     }
+    function brief(p) {
+      return `<article class="rv-brief" data-rv-rank="${Number(p.rank)}">
+        <div class="rv-line"><span class="xp-label">#${Number(p.rank)}</span><span class="xp-mark">${esc(p.card.topic)}</span>
+          <span class="xp-meta">${esc(p.journal)} · ${esc(p.year||"年份未知")}</span></div>
+        <button type="button" class="xp-text" data-rv-pick="${Number(p.rank)}" title="${esc(p.title)}">${esc(p.card.title_zh||p.title_zh||p.title)}</button>
+        <p>${esc(p.card.summary)}</p></article>`;
+    }
     function table(list) {
       return `<div class="rv-scroll" tabindex="0" aria-label="横向滚动对比文献"><table>
         <thead><tr><th scope="col">文献与方向</th><th scope="col">一句话总结</th>
@@ -47,19 +54,24 @@ const ReadView = (() => {
       `<div class="rv-point"><strong>${esc(o.section)}</strong><div>${esc(o.text)}
         ${o.ranks.map(Number).filter(n=>ranks.has(n)).map(n=>
           `<button type="button" class="rv-cite" data-rv-cite="${n}" aria-label="定位第 ${n} 篇">[${n}]</button>`).join("")}</div></div>`).join("");
-    el.innerHTML = `<div class="rv">
-      ${synthesis ? `<details class="rv-review" ${state.folded ? "" : "open"}><summary>整体归纳</summary>${synthesis}</details>` : ""}
-      <div class="rv-tools"><label>研究方向 <select aria-label="统读研究方向">
+    el.innerHTML = `<div class="rv ${groups.length>6?"rv-many":""}">
+      <div class="rv-topics" role="group" aria-label="按方向筛选">
+        <button type="button" data-rv-topic="-1">全部 ${rows.length} 篇</button>
+        ${groups.map((g,i)=>`<button type="button" data-rv-topic="${i}">${esc(g)} · ${topics.get(g)}</button>`).join("")}
+      </div>
+      ${synthesis ? `<details class="rv-review" ${state.folded===false ? "open" : ""}><summary>整体归纳 · ${rows.length} 篇 · ${groups.length} 个方向</summary>${synthesis}</details>` : ""}
+      <div class="rv-tools"><label class="rv-topic-select">研究方向 <select aria-label="统读研究方向">
       <option value="-1">全部方向（${rows.length}）</option>
       ${groups.map((g,i)=>`<option value="${i}" ${state.topic===g?"selected":""}>${esc(g)}（${topics.get(g)}）</option>`).join("")}</select></label>
-      <span class="xp-meta">依据摘要生成 · AI 启发为推断</span>
-      <div class="rv-modes"><button type="button" data-rv-mode="cards">逐篇卡片</button><button type="button" data-rv-mode="table">横向对比</button></div>
+      <span class="xp-meta">仅据摘要 · AI 启发为推断</span>
+      <div class="rv-modes"><button type="button" data-rv-mode="brief">快速浏览</button><button type="button" data-rv-mode="cards">结构化阅读</button><button type="button" data-rv-mode="table">横向对比</button></div>
       </div><div class="rv-content"></div></div>`;
     const root = el.firstElementChild, content = root.querySelector(".rv-content"), select = root.querySelector("select");
     function draw() {
       const list = state.topic ? rows.filter(p => p.card.topic===state.topic) : rows;
-      root.querySelectorAll("[data-rv-mode]").forEach(b => b.setAttribute("aria-pressed",String(b.dataset.rvMode===(state.mode || "cards"))));
-      content.innerHTML = state.mode==="table" ? table(list) : `<div class="rv-grid">${list.map(card).join("")}</div>`;
+      root.querySelectorAll("[data-rv-topic]").forEach(b=>b.setAttribute("aria-pressed",String(Number(b.dataset.rvTopic)===groups.indexOf(state.topic))));
+      root.querySelectorAll("[data-rv-mode]").forEach(b => b.setAttribute("aria-pressed",String(b.dataset.rvMode===(state.mode || "brief"))));
+      content.innerHTML = state.mode==="table" ? table(list) : state.mode==="cards" ? `<div class="rv-grid">${list.map(card).join("")}</div>` : list.map(brief).join("");
       const scroller=content.querySelector(".rv-scroll");
       if(scroller){
         scroller.scrollLeft=state.left || 0;
@@ -79,6 +91,7 @@ const ReadView = (() => {
       const b=e.target.closest("button");
       if(!b) return;
       if(b.dataset.rvPick) pick(Number(b.dataset.rvPick));
+      if(b.dataset.rvTopic!==undefined){select.value=b.dataset.rvTopic;select.onchange();}
       if(b.dataset.rvMode){state.mode=b.dataset.rvMode;draw();}
       if(b.dataset.rvCite){
         state.mode="cards";state.topic="";select.value="-1";draw();

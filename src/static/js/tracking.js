@@ -6,10 +6,7 @@ const Tracking = {
 
   async load() {
     try {
-      const [authors, seeds] = await Promise.all([
-        API.get("/api/watch/authors"),
-        API.get("/api/articles?read_status=none&min_score=0&limit=1"), // 占位，真实来源下面
-      ]);
+      const authors = await API.get("/api/watch/authors");
       this.renderAuthors(authors.items || []);
       await this.loadSeeds();
     } catch (e) {
@@ -19,25 +16,27 @@ const Tracking = {
   },
 
   async loadSeeds() {
-    // 引文追踪清单：从 status 接口拿不到，用 watched 过滤接口不存在 → 遍历最近文献标记
-    // 简化实现：后端提供 watched seeds 数据在 articles 里无直接筛选，这里展示全部已星标文献
-    try {
-      const data = await API.get("/api/articles?starred=true&limit=50&min_score=0");
-      const el = document.getElementById("seedList");
-      const items = data.items || [];
-      if (!items.length) {
-        el.innerHTML = '<div class="empty-state">在文献详情中打开"关注此文的新引用"开始追踪。</div>';
-        return;
-      }
-      el.innerHTML = items.map((a) => `
-        <div class="reading-row">
-          <div class="reading-row-main">
-            <a class="reading-row-title" href="/article/${a.id}" target="_blank">${API.esc(API.cleanTitle(a.title || ""))}</a>
-            <div class="small muted">${API.esc(a.journal || "")} ${a.doi ? "· DOI " + API.esc(a.doi) : ""}</div>
-          </div>
-        </div>`).join("");
-    } catch (e) {
-      document.getElementById("seedList").innerHTML = `<div class="err">${API.esc(e.message)}</div>`;
+    const el = document.getElementById("seedList");
+    const [watched, starred] = await Promise.allSettled([
+      API.get("/api/watch/seeds"),
+      API.get("/api/articles?starred=true&limit=50&min_score=0"),
+    ]);
+    const row = a => `
+      <div class="reading-row">
+        <div class="reading-row-main">
+          <a class="reading-row-title" href="/article/${Number(a.id)}" target="_blank" rel="noopener">${API.esc(API.cleanTitle(a.title || ""))}</a>
+          <div class="small muted">${API.esc(a.journal || "")} ${a.doi ? "· DOI " + API.esc(a.doi) : ""}</div>
+        </div>
+      </div>`;
+    const seeds = watched.value?.items || [];
+    el.innerHTML = watched.status === "rejected"
+      ? '<div class="err">引文追踪列表读取失败，请稍后重试。</div>'
+      : seeds.map(row).join("") || '<div class="empty-state">在文献详情中打开“关注此文的新引用”开始追踪。</div>';
+    const ids = new Set(seeds.map(s => s.id));
+    const candidates = (starred.value?.items || []).filter(a => !ids.has(a.id));
+    if (candidates.length && watched.status === "fulfilled") {
+      el.insertAdjacentHTML("beforeend", `<details><summary>收藏候选 · 未关注引文（显示 ${candidates.length} 篇）</summary>
+        ${candidates.map(row).join("")}</details>`);
     }
   },
 

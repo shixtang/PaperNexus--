@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from core import explore_abstracts, explore_ai, explore_read, explore_intent, explore_search
 from utils.explore_ranks import annotate, name_key, ranks, scu_ranks
 from core.db import _compute_title_hash
+from core.library_membership import promote
 
 log = logging.getLogger(__name__)
 SCHEMA = """
@@ -81,13 +82,13 @@ def params_for(data):
 def article_row(db, p):
     if p.get("doi"):
         row = db.execute(
-            "SELECT id,zotero_key,title_zh FROM articles WHERE doi=? COLLATE NOCASE",
+            "SELECT id,zotero_key,title_zh,in_library,library_removed_at FROM articles WHERE doi=? COLLATE NOCASE",
             (p["doi"],),
         ).fetchone()
         if row:
             return row
     return db.execute(
-        """SELECT id,zotero_key,title_zh FROM articles WHERE title_hash=?
+        """SELECT id,zotero_key,title_zh,in_library,library_removed_at FROM articles WHERE title_hash=?
                       AND (coalesce(doi,'')='' OR ?='')""",
         (_compute_title_hash(p["title"]), p.get("doi") or ""),
     ).fetchone()
@@ -197,8 +198,9 @@ class Explorer:
                 ):
                     it = self.item(db, r[0])
                     counts = db.execute(
-                        """SELECT count(*),count(nullif(a.zotero_key,'')) FROM explore_hits h
-                        JOIN articles a ON a.doi=h.key OR
+                        """SELECT count(CASE WHEN a.in_library=1 AND a.library_removed_at IS NULL THEN 1 END),
+                               count(nullif(a.zotero_key,'')) FROM explore_hits h
+                        JOIN articles a ON a.doi=h.key COLLATE NOCASE OR
                           (substr(h.key,1,6)='title:' AND a.title_hash=substr(h.key,7))
                         WHERE h.eid=? AND h.version=?""",
                         (it["id"], it["version"]),
@@ -273,9 +275,10 @@ class Explorer:
                             title_zh=saved["title_zh"],
                             title_model=saved.get("title_model") or saved.get("model"),
                         )
+                in_library = bool(a and a["in_library"] and a["library_removed_at"] is None)
                 p.update(
-                    saved=bool(a),
-                    article_id=a[0] if a else None,
+                    saved=in_library,
+                    article_id=a[0] if in_library else None,
                     zotero=bool(a and a[1]),
                     zotero_key=a[1] if a else None,
                 )
@@ -601,6 +604,8 @@ class Explorer:
             for p in papers:
                 with self.connection() as db:
                     existing = article_row(db, p)
+                    if existing:
+                        added += promote(db, [existing[0]])
                 if existing:
                     p.update(article_id=existing[0], zotero_key=existing[1])
                 else:

@@ -149,7 +149,7 @@ def active_topic_names() -> List[str]:
 
 def classify_article(article: Dict[str, Any]) -> str:
     """根据标题和摘要判断文章属于哪个子方向"""
-    text = (article.get("title", "") + " " + article.get("abstract", "")).lower()
+    text = ((article.get("title") or "") + " " + (article.get("abstract") or "")).lower()
     for topic_name, patterns in _TOPIC_PATTERNS[:-1]:  # 不含"其他"
         if any(pat.search(text) for pat in patterns):
             return topic_name

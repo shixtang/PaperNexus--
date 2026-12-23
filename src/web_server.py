@@ -4,6 +4,9 @@ web_server.py - 轻量网页端（只读看板 + API + 手动触发任务）
 from __future__ import annotations
 
 import copy
+from contextlib import closing
+from core import workbench, track_profiles, candidate_read
+from core.library_membership import promote
 import json
 import logging
 import os
@@ -24,6 +27,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from core.analyzer import LLMAnalyzer
 from core.db import Database
 from core.explorer import Explorer
+from core.tracking_dashboard import DashboardQueryError, tracking_dashboard
 from core.batch_tasks import BatchTaskRunner, BatchTaskError, article_ids, task_view
 from processing import task_status_and_error
 from core.fetcher import JournalFetcher, detect_publisher_from_url
@@ -80,6 +84,8 @@ class TaskRunner:
         self._base_config = base_config
         self._lock = threading.Lock()
         self._last_scheduler_date: Optional[str] = None
+        self._last_weekly_date = None
+        self._pending_weekly_date = None
         self._scheduler_stop = threading.Event()
         self._scheduler_thread: Optional[threading.Thread] = None
         self._db: Optional[Database] = None
@@ -242,7 +248,7 @@ class TaskRunner:
         # 停掉旧调度线程（若有），保证改时间后重启不会双线程重复触发
         self._scheduler_stop.set()
         self._scheduler_stop = threading.Event()
-        self._last_scheduler_date = None
+        self._pending_weekly_date = None
         thread = threading.Thread(
             target=self._scheduler_loop,
             args=(run_time, timezone, self._scheduler_stop),
@@ -260,19 +266,34 @@ class TaskRunner:
         self._scheduler_thread = None
         logger.info("已停止网页端调度线程")
 
-    def _scheduler_loop(self, run_time: str, timezone, stop_event: threading.Event) -> None:
-        hour, minute = map(int, validate_scheduler_time(run_time).split(":"))
+    def _scheduler_tick(self, now, run_time):
+        web = self._base_config.get("web") or {}
+        sched = self._base_config.get("scheduler") or {}
+        today = now.date().isoformat()
+        clock = now.strftime("%H:%M")
+        if web.get("enable_scheduler") and clock == run_time and self._last_scheduler_date != today:
+            ok, msg = self.start_run(trigger="schedule", mode="default")
+            if ok:
+                self._last_scheduler_date = today
+            else:
+                logger.warning("日报调度未启动: %s", msg)
+        if not web.get("enable_weekly_scheduler"):
+            return
+        if (now.weekday() == sched.get("weekly_day", 6)
+                and clock == validate_scheduler_time(sched.get("weekly_time", "18:00"))
+                and self._last_weekly_date != today):
+            self._pending_weekly_date = today
+        # A simultaneous daily job takes priority. Retry only a due report, preserving its week.
+        if self._pending_weekly_date:
+            due = self._pending_weekly_date
+            ok, _ = self.start_run(trigger="schedule", mode="weekly", date_str=due)
+            if ok:
+                self._last_weekly_date = due
+                self._pending_weekly_date = None
 
+    def _scheduler_loop(self, run_time: str, timezone, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
-            now = datetime.now(timezone)
-            today = now.strftime("%Y-%m-%d")
-            if now.hour == hour and now.minute == minute and self._last_scheduler_date != today:
-                ok, msg = self.start_run(trigger="schedule", mode="default")
-                if ok:
-                    self._last_scheduler_date = today
-                    logger.info("调度触发成功: %s", msg)
-                else:
-                    logger.warning("调度触发跳过: %s", msg)
+            self._scheduler_tick(datetime.now(timezone), run_time)
             stop_event.wait(30)
 
 
@@ -344,7 +365,9 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
     limit = _to_int(query.get("limit", ["50"])[0], 50, 1, 200)
     offset = _to_int(query.get("offset", ["0"])[0], 0, 0, 100000)
 
-    where = ["1=1"]
+    trash = _parse_bool(query.get("trash", ["false"])[0])
+    where = ["a.in_library=1", "a.library_removed_at IS NOT NULL" if trash else "a.library_removed_at IS NULL"]
+    order = "a.library_removed_at DESC, a.id DESC" if trash else "a.relevance DESC, a.created_at DESC, a.id DESC"
     params: list[Any] = []
 
     if q:
@@ -393,7 +416,7 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
             "FROM articles a "
             "LEFT JOIN journal_metrics jm ON a.journal = jm.name "
             f"WHERE {where_clause} "
-            "ORDER BY a.relevance DESC, a.created_at DESC "
+            f"ORDER BY {order} "
             "LIMIT ? OFFSET ?"
         )
         query_params = list(params) + [limit, offset]
@@ -412,7 +435,7 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
         if page:
             annotate_articles(page, ctx.db_path, conn)
         journal_rows = conn.execute(
-            "SELECT DISTINCT journal FROM articles WHERE journal IS NOT NULL AND journal != '' ORDER BY journal"
+            "SELECT DISTINCT journal FROM articles WHERE in_library=1 AND journal IS NOT NULL AND journal != '' ORDER BY journal"
         ).fetchall()
         journals = [r[0] for r in journal_rows]
 
@@ -424,6 +447,7 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
         return {
             "items": page,
             "count": len(page),
+            "trash_count": conn.execute("SELECT count(*) FROM articles WHERE in_library=1 AND library_removed_at IS NOT NULL").fetchone()[0],
             "total": total,
             "offset": offset,
             "limit": limit,
@@ -442,6 +466,8 @@ def _today_view(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, Any]:
     if rows:
         conn = ctx.connect_db()
         try:
+            excluded = {r[0] for r in conn.execute("SELECT article_id FROM candidate_decisions WHERE profile_id=0")}
+            rows = [r for r in rows if not r.get("library_removed_at") and r.get("id") not in excluded]
             annotate_articles(rows, ctx.db_path, conn)
         finally:
             conn.close()
@@ -667,6 +693,10 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
                 ).fetchone()
                 if row:
                     existing_id = row[0]
+            if existing_id:
+                with conn:
+                    if promote(conn, [existing_id]):
+                        return {"ok": True, "duplicate": False, "id": existing_id, "message": "已加入个人文献库"}, 200
         finally:
             conn.close()
         if existing_id:
@@ -716,7 +746,18 @@ def _cleanup_low_relevance(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[
     if count == 0:
         return {"ok": True, "deleted": 0, "min_score": min_score}, 200
     try:
-        deleted = ctx.db.delete_low_relevance(min_score)
+        if data.get("trash") is True:
+            clause, params = ctx.db._cleanup_where(min_score)
+            conn = ctx.connect_db()
+            try:
+                with conn:
+                    deleted = conn.execute(
+                        f"UPDATE articles SET library_removed_at=CURRENT_TIMESTAMP WHERE {clause}", params
+                    ).rowcount
+            finally:
+                conn.close()
+        else:
+            deleted = ctx.db.delete_low_relevance(min_score)
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"删除失败: {e}"}, 500
     return {"ok": True, "deleted": deleted, "min_score": min_score}, 200
@@ -899,20 +940,40 @@ def _batch_update(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any]
     return {"ok": True, "updated": updated, "requested": len(ids)}, 200
 
 
+def _library_move(ctx, data):
+    """Only change library visibility. Keep paper IDs and linked research data."""
+    if not isinstance(data, dict) or data.get("action") not in ("trash", "restore"):
+        return {"ok": False, "error": "操作无效"}, 400
+    ids = data.get("ids")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 500
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
+        return {"ok": False, "error": "请选择 1 到 500 篇文献"}, 400
+    restore = data["action"] == "restore"
+    cond = "IS NOT NULL" if restore else "IS NULL"
+    value = "NULL" if restore else "CURRENT_TIMESTAMP"
+    marks = ",".join("?" for _ in ids)
+    conn = ctx.connect_db()
+    try:
+        with conn:
+            cur = conn.execute(f"UPDATE articles SET library_removed_at={value} "
+                               f"WHERE in_library=1 AND library_removed_at {cond} AND id IN ({marks})", ids)
+            return {"ok": True, "changed": cur.rowcount}, 200
+    finally:
+        conn.close()
+
+
 def _batch_delete_articles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """手动删除选中文献（连带聊天/划线/专题/追踪/digest 关联）。"""
-    ids = data.get("ids") or []
-    ids = [int(i) for i in ids if str(i).isdigit()][:500]
-    if not ids:
-        return {"ok": False, "error": "ids 不能为空"}, 400
-    if not data.get("confirm"):
-        return {
-            "ok": False,
-            "error": "需要 confirm=true 才能删除",
-            "requested": len(ids),
-        }, 400
+    ids = data.get("ids") if isinstance(data, dict) else None
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 500
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
+        return {"ok": False, "error": "请选择 1 到 500 篇回收站文献"}, 400
+    if data.get("confirm") is not True:
+        return {"ok": False, "error": "请确认永久删除"}, 400
     try:
-        deleted = ctx.db.delete_articles_by_ids(ids)
+        deleted = ctx.db.delete_articles_by_ids(ids, trash_only=True)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 409
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": f"删除失败: {e}"}, 500
     return {"ok": True, "deleted": deleted, "requested": len(ids)}, 200
@@ -1036,7 +1097,7 @@ _SETTINGS_FIELDS = [
     "fetcher.use_fulltext", "fetcher.use_browser",
     "fetcher.max_articles_per_journal", "fetcher.date_filter_days",
     "processing.max_score_articles_per_run",
-    "scheduler.run_time", "scheduler.timezone",
+    "scheduler.run_time", "scheduler.timezone", "scheduler.weekly_day", "scheduler.weekly_time", "web.enable_weekly_scheduler",
     "web.enable_scheduler", "web.api_token", "web.api_token_clear", "web.protect_read",
     "output.email_enabled", "output.email_recipients",
     "output.email_smtp_server", "output.email_smtp_port",
@@ -1066,6 +1127,8 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
     openalex = c.get("openalex", {}) or {}
     digest_cfg = c.get("digest", {}) or {}
     digest_daily = digest_cfg.get("daily", {}) or {}
+    from digest.config import collect_daily_config
+    daily_rules, _ = collect_daily_config(c)
 
     # 已配置的 provider 列表（供前端切换时回填 base_url / model）
     known_providers: dict[str, dict[str, Any]] = {}
@@ -1106,6 +1169,7 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
         "web": {
             "api_token_set": bool(web.get("api_token")),
             "enable_scheduler": web.get("enable_scheduler", False),
+            "enable_weekly_scheduler": web.get("enable_weekly_scheduler", False),
             "protect_read": bool(web.get("protect_read", False)),
         },
         "zotero": {
@@ -1127,8 +1191,10 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
         },
         "digest": {
             "categories": bool(digest_cfg.get("categories", True)),
+            "daily_limit": daily_rules.get("limit"),
+            "limits": daily_rules.get("category_limits") or {},
             "category_limits_configured": bool(
-                digest_daily.get("category_limits") or digest_daily.get("quotas")
+                "category_limits" in digest_daily or "quotas" in digest_daily
             ),
         },
         "topic_groups": [
@@ -1163,6 +1229,7 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
     """
     from ruamel.yaml import YAML
     from ruamel.yaml.comments import CommentedMap
+    from ruamel.yaml.scalarstring import DoubleQuotedScalarString
 
     allowed = set(_SETTINGS_FIELDS)
     updates = {k: v for k, v in (data or {}).items() if k in allowed}
@@ -1260,8 +1327,19 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                         groups.append({"name": name, "keywords": keywords})
                     cfg["topic_groups"] = groups  # 空列表 = 恢复内置分组
                     changed.append(key)
+                elif key == "scheduler.weekly_day":
+                    if type(value) is not int or not 0 <= value <= 6:
+                        raise ValueError("周报日期必须是 0 至 6 的整数")
+                    ensure(["scheduler"])["weekly_day"] = value
+                    changed.append(key)
+                elif key == "scheduler.weekly_time":
+                    ensure(["scheduler"])["weekly_time"] = DoubleQuotedScalarString(validate_scheduler_time(value))
+                    changed.append(key)
+                elif key == "web.enable_weekly_scheduler":
+                    ensure(["web"])["enable_weekly_scheduler"] = parse_json_bool({key: value}, key)
+                    changed.append(key)
                 elif key == "scheduler.run_time":
-                    ensure(["scheduler"])["run_time"] = validate_scheduler_time(value)
+                    ensure(["scheduler"])["run_time"] = DoubleQuotedScalarString(validate_scheduler_time(value))
                     changed.append(key)
                 elif key == "scheduler.timezone":
                     candidate = str(value).strip()
@@ -1405,13 +1483,12 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
         pass
     if "web.enable_scheduler" in changed:
         ctx.enable_scheduler = bool((ctx.config.get("web") or {}).get("enable_scheduler", False))
-    sched_touched = ("web.enable_scheduler" in changed
-                     or "scheduler.run_time" in changed or "scheduler.timezone" in changed)
-    if sched_touched and ctx.enable_scheduler:
+    sched_touched = any(k.startswith("scheduler.") or k in ("web.enable_scheduler", "web.enable_weekly_scheduler") for k in changed)
+    if sched_touched and (ctx.enable_scheduler or (ctx.config.get("web") or {}).get("enable_weekly_scheduler")):
         new_run_time = str((ctx.config.get("scheduler") or {}).get("run_time", "08:00"))
         ctx.runner.start_scheduler(run_time=new_run_time)
         logger.info("调度配置已变更，调度线程已按 %s 启动/重启", new_run_time)
-    elif "web.enable_scheduler" in changed:
+    elif sched_touched:
         ctx.runner.stop_scheduler()
         logger.info("网页端定时调度已关闭")
 
@@ -2010,6 +2087,9 @@ def _sync_zotero_item(ctx: WebContext, client, article_id: int) -> dict[str, Any
     item = _get_article_detail(ctx, article_id)
     if item is None:
         return {"ok": False, "id": article_id, "error": "article not found"}
+    if item.get("in_library") == 0 or item.get("library_removed_at"):
+        with closing(ctx.connect_db()) as conn, conn:
+            promote(conn, [article_id])
     result = client.sync_article(
         item, save_key=lambda key: ctx.db.update_article_fields(article_id, zotero_key=key))
     return {**result, "id": article_id, "title": item.get("title") or ""}
@@ -2561,6 +2641,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response(topic, code=code)
                 return
 
+            if path == "/api/watch/seeds":
+                self._json_response({"items": self.ctx.db.get_watched_seeds()})
+                return
+
             if path == "/api/watch/authors":
                 self._json_response({"items": self.ctx.db.list_watch_authors(enabled_only=False)})
                 return
@@ -2667,6 +2751,39 @@ class Handler(BaseHTTPRequestHandler):
                     self._json_response({"error": "invalid article id"}, code=400)
                     return
                 self._json_response({"items": self.ctx.db.get_highlights(int(aid_raw))})
+                return
+
+            if path == "/api/tracking-runs":
+                fields = ("trigger", "mode", "status", "started_at", "ended_at")
+                rows = self.ctx.db.list_task_runs(limit=100)
+                self._json_response({"items": [
+                    {key: row.get(key) for key in fields}
+                    for row in rows if row.get("trigger") != "batch"
+                ][:20]})
+                return
+
+            if path == "/api/track-profiles":
+                try:
+                    with closing(self.ctx.connect_db()) as conn:
+                        pid = workbench.tracking_id(query.get("profile_id", ["0"])[0])
+                        self._json_response({"profiles": track_profiles.list_profiles(conn),
+                            "archive": bool(conn.execute("SELECT 1 FROM candidate_archive_rules WHERE profile_id=?", (pid,)).fetchone()),
+                            "reports": track_profiles.reports(conn, pid) if pid else [],
+                            "budget": (self.ctx.config.get("processing") or {}).get("max_score_articles_per_run", 100)})
+                except ValueError as exc:
+                    self._json_response({"error": str(exc)}, code=400)
+                return
+
+            if path == "/api/tracking-dashboard":
+                try:
+                    dashboard = tracking_dashboard(self.ctx, query)
+                    pid = workbench.tracking_id(query.get("profile_id", ["0"])[0])
+                    with closing(self.ctx.connect_db()) as conn:
+                        candidate_read.attach_abstracts(conn, dashboard["items"])
+                        candidate_read.attach_cards(conn, pid, dashboard["items"], config=self.ctx.config)
+                    self._json_response(dashboard)
+                except DashboardQueryError as exc:
+                    self._json_response({"error": str(exc)}, code=400)
                 return
 
             if path == "/api/today":
@@ -3139,6 +3256,68 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response(payload, code=code)
                 return
 
+            if path in ("/api/candidates", "/api/track-profiles", "/api/candidate-read", "/api/candidate-abstract"):
+                if not self._require_token():
+                    return
+                data = _read_json_body(self, 65536)
+                try:
+                    if not isinstance(data, dict):
+                        raise ValueError("参数格式无效")
+                    with closing(self.ctx.connect_db()) as conn:
+                        pid = workbench.tracking_id(data.get("profile_id", 0))
+                        if path == "/api/candidates":
+                            result = dict(changed=workbench.decide(conn, data))
+                        elif path == "/api/candidate-read":
+                            result = dict(card=candidate_read.read_card(conn, copy.deepcopy(self.ctx.config), pid, data.get("id")))
+                        elif path == "/api/candidate-abstract":
+                            result = candidate_read.abstract_action(
+                                conn, copy.deepcopy(self.ctx.config), pid,
+                                data.get("id"), data.get("action"))
+                        elif data.get("action") == "archive-rule":
+                            if pid:
+                                track_profiles.get_profile(conn, pid)
+                            if type(data.get("enabled")) is not bool:
+                                raise ValueError("请选择是否自动归档")
+                            with conn:
+                                if data["enabled"]:
+                                    conn.execute("INSERT OR IGNORE INTO candidate_archive_rules(profile_id) VALUES(?)", (pid,))
+                                else:
+                                    conn.execute("DELETE FROM candidate_archive_rules WHERE profile_id=?", (pid,))
+                            result = {}
+                        elif data.get("action") == "save":
+                            result = dict(profile=track_profiles.save_profile(conn, data.get("profile")))
+                        elif data.get("action") == "score":
+                            result = track_profiles.score_profile(conn, copy.deepcopy(self.ctx.config), pid, data.get("limit", 10))
+                        elif data.get("action") == "report":
+                            result = dict(report=track_profiles.make_report(conn, pid, data.get("period"), data.get("day")))
+                        else:
+                            raise ValueError("未知主题操作")
+                    self._json_response(dict(ok=True, **result))
+                except (ValueError, RuntimeError) as exc:
+                    self._json_response({"error": str(exc)}, code=400)
+                return
+
+            if path == "/api/interest-draft":
+                if not self._require_token():
+                    return
+                if self.headers.get_content_type() != "application/json":
+                    self._json_response({"error": "需要 JSON 请求"}, code=415)
+                    return
+                data = _read_json_body(self, 65536)
+                from core.interest_ai import draft
+                try:
+                    result = draft(self.ctx.config, data)
+                except ValueError as exc:
+                    self._json_response({"error": str(exc)}, code=400)
+                except RuntimeError as exc:
+                    self._json_response({"error": str(exc)}, code=502)
+                except Exception as exc:
+                    logger.error("研究方向生成失败 (%s)", type(exc).__name__)
+                    self._json_response({"error": "研究方向生成失败，请检查模型设置。"}, code=500)
+                else:
+                    self._json_response(result)
+                return
+
             if path == "/api/suggest-topics":
                 if not self._require_token():
                     return
@@ -3193,6 +3372,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._require_token():
                     return
                 payload, code = _journal_metrics_reseed(self.ctx)
+                self._json_response(payload, code=code)
+                return
+
+            if path == "/api/articles/library-move":
+                if not self._require_token():
+                    return
+                payload, code = _library_move(self.ctx, _read_json_body(self))
                 self._json_response(payload, code=code)
                 return
 
@@ -3416,13 +3602,14 @@ def run_web_server(config_path: str = "config/config.yaml", host: str = "127.0.0
     threading.Thread(target=ctx.explorer.schedule, daemon=True).start()
 
     web_cfg = ctx.config.get("web", {})
-    if ctx.enable_scheduler:
+    scheduled = ctx.enable_scheduler or (ctx.config.get("web") or {}).get("enable_weekly_scheduler")
+    if scheduled:
         ctx.runner.start_scheduler()
 
     logger.info("Web 控制台已启动: http://%s:%s", host, port)
     logger.info("数据库: %s", ctx.db_path)
     logger.info("输出目录: %s", ctx.output_dir)
-    logger.info("调度线程: %s", "启用" if ctx.enable_scheduler else "关闭")
+    logger.info("调度线程: %s", "启用" if scheduled else "关闭")
     if ctx.api_token:
         logger.info("POST /api/run 已启用 Token 校验（X-API-Token）")
     if web_cfg.get("readonly", False):

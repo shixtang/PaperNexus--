@@ -6,11 +6,11 @@ const Explorer = (() => {
   const esc = API.esc;
   const endpoint = "/api/explore";
   const modes = {sentence:"一句话找文献", keyword:"关键词检索", similar:"相似论文", research:"综合调研"};
-  const hints = {
-    sentence:"例如：找近五年用分子模拟研究 MOF 分离乙烷和乙烯的英文论文，只看中科院一区和二区，排除综述",
-    keyword:"输入关键词或英文检索式，例如 MOF ethane ethylene separation",
-    similar:"粘贴种子论文的 DOI、DOI 链接或完整论文标题",
-    research:"描述研究问题，例如不同力场如何影响 MOF 的高通量筛选排名？"
+  const examples = {
+    sentence:"找近五年用分子模拟研究 MOF 分离乙烷和乙烯的英文论文，只看中科院一区和二区，排除综述",
+    keyword:"MOF ethane ethylene separation",
+    similar:"10.1038/46248",
+    research:"不同力场如何影响 MOF 的高通量筛选排名？"
   };
   const tabs = {overview:"探索概览",papers:"文献列表",reading:"AI 统读",ai:"AI 调研",graph:"引文网络",log:"检索记录"};
   const btn = (a,t,v="",cls="secondary small-btn") =>
@@ -25,7 +25,56 @@ const Explorer = (() => {
   const selected=new Set();
   const listFields=["term","journal","rank","scu","flags","sort","min","abstractFilter"];
   const paperViews=new Map();
-  let route=null;
+  let route=null, historyItems=[], historyRequest=0;
+  const compactMedia=matchMedia("(max-width:1100px)");
+  const sidePreference="daily.explorer.historyCollapsed";
+  function setSide(visible, persist=false){
+    $("rail").hidden=!visible;
+    $("toggle").textContent=visible?"收起历史":"探索历史";
+    $("toggle").setAttribute("aria-expanded",String(visible));
+    if(persist&&!compactMedia.matches){
+      try{localStorage.setItem(sidePreference,visible?"0":"1");}catch{}
+    }
+  }
+  function defaultSide(){
+    let collapsed=false;
+    try{collapsed=localStorage.getItem(sidePreference)==="1";}catch{}
+    setSide(!compactMedia.matches&&!collapsed);
+  }
+  function shell(){
+    root.innerHTML=`<div class="xp-toolbar">
+      <button class="secondary" id="xp-toggle" aria-controls="xp-rail">探索历史</button>
+      <span class="xp-fill"></span>${btn("home","＋ 新建探索","","")}
+      <span id="xp-model"></span></div>
+      <div id="xp-notice" role="status"></div>
+      <div class="xp-workspace">
+        <aside id="xp-rail" aria-label="探索历史">
+          <div class="xp-rail-head"><strong>探索历史</strong><span class="xp-meta" id="xp-historyCount"></span></div>
+          <input id="xp-find" type="search" aria-label="搜索探索记录" placeholder="名称或检索内容">
+          <select id="xp-filter" aria-label="筛选历史"><option value="">全部活动记录</option><option value="starred">已置顶</option><option value="interval">持续追踪</option>
+            ${Object.entries(modes).map(([k,v])=>`<option value="${k}">${v}</option>`).join("")}
+            <option value="archived">已归档</option></select>
+          <div id="xp-history"></div>
+        </aside>
+        <div id="xp-content"></div>
+      </div><dialog class="xp-dialog" id="xp-modal"></dialog>`;
+    $("toggle").onclick=()=>setSide($("rail").hidden,true);
+    $("filter").onchange=e=>{filter=e.target.value;historyList();};
+    $("find").oninput=historyList;
+    defaultSide();
+    compactMedia.addEventListener("change",defaultSide);
+  }
+  async function refreshHistory(items){
+    const seq=++historyRequest;
+    try{
+      const next=items||(await API.get(endpoint)).items;
+      if(seq!==historyRequest)return;
+      historyItems=next;
+      historyList();
+    }catch{
+      if(seq===historyRequest)$("history").innerHTML="历史记录加载失败 "+btn("retryHistory","重试");
+    }
+  }
   const viewKey=()=>data.item && data.item.id+":"+data.version;
   function rememberPapers(){
     if(!$("list")||!data.item)return;
@@ -83,12 +132,17 @@ const Explorer = (() => {
     }
     data=next;
     if(changed && id && tab==="reading" && paperViews.has(viewKey()))setReadScope();
-    if (id) detail();
-    else if(poll && $("history")) historyList();
-    else home();
+    $("model").innerHTML=model();
+    if(id){
+      detail();
+      refreshHistory();
+    }else{
+      refreshHistory(data.items);
+      if(!poll||!$("search"))home();
+    }
   }
   function load() {
-    if (!$("content")) root.innerHTML='<div id="xp-notice" role="status"></div><div id="xp-content"></div><dialog class="xp-dialog" id="xp-modal"></dialog>';
+    if (!$("content")) shell();
     if(busy)return;
     const requested=route;
     route=null;
@@ -133,14 +187,23 @@ const Explorer = (() => {
     try { await refresh(); }
     catch(e) { [id,version,tab]=prev; throw e; }
 
+    if(compactMedia.matches)setSide(false);
     root.scrollIntoView({block:"start"});
   }
   function home() {
-    $("content").innerHTML=`<header class="view-head row"><div class="xp-fill"><h2>文献探索</h2>
-      <p class="lede">从研究问题或一篇论文出发。每次探索单独保存，选中的文献才加入文献库。</p></div>${model()}</header>
+    $("content").innerHTML=`<header class="view-head row"><div class="xp-fill"><h2>你想研究什么？</h2>
+      <p class="lede">从研究问题或一篇论文出发。每次探索单独保存，选中的文献才加入文献库。</p></div></header>
       <form class="xp-box" id="xp-search">
         <div id="xp-modes"></div>
-        <textarea aria-label="检索内容" id="xp-query" rows="3" maxlength="3000" required></textarea>
+        <div class="xp-query-wrap">
+          <textarea aria-label="检索内容" aria-describedby="xp-exampleHelp" id="xp-query" rows="3" maxlength="3000" placeholder=" " required></textarea>
+          <button type="button" id="xp-example" class="xp-example" tabindex="-1" title="点击填入示例"></button>
+        </div>
+        <div class="xp-example-tools">
+          <span id="xp-exampleHelp" class="xp-meta"></span>
+          <button type="button" class="link-btn" id="xp-copyExample">复制示例</button>
+          <span id="xp-exampleStatus" role="status" class="xp-meta"></span>
+        </div>
         <p class="xp-meta" id="xp-sentence" hidden>用中文描述需求。提交后将调用 ${esc(data.model||"当前模型")} 生成英文检索式和筛选条件，可能产生费用。系统按英文题名、摘要及期刊指标筛选。手动指定的年份、类型及非默认篇数优先。未指定篇数时返回最多 50 篇。</p>
         <div class="xp-group" id="xp-seed"><input class="xp-fill" id="xp-focus" maxlength="1000" placeholder="想重点比较什么？可填英文关键词">
           <label>从 PDF 提取 DOI<input style="width:180px" type="file" accept=".pdf" id="xp-pdf"></label></div>
@@ -156,20 +219,44 @@ const Explorer = (() => {
         <label><input name="source" type="checkbox" value="s2"> Semantic Scholar</label>
         <input class="xp-fill" id="xp-name" maxlength="180" placeholder="探索名称（可选）"></div></details>
       </form>
-      <div class="xp-group"><h3 class="xp-fill">我的探索 · ${data.items.length}</h3>
-      <input id="xp-find" type="search" placeholder="搜索名称或检索内容">
-      <select id="xp-filter" aria-label="筛选历史"><option value="">全部活动记录</option><option value="starred">已收藏</option><option value="interval">持续追踪</option>
-      ${Object.entries(modes).map(([k,v])=>`<option value="${k}">${v}</option>`).join("")}<option value="archived">已归档</option></select></div>
-      <div id="xp-history"></div>`;
+      <section id="xp-resume" aria-label="继续探索"></section>`;
     if(draft){
       for(const [name,value] of Object.entries(draft.fields)) $(name).value=value;
       root.querySelectorAll("input[name=source]").forEach(el=>{el.checked=draft.sources.includes(el.value);});
       draft=null;
     }
     switchMode(mode);
-    $("filter").value=filter;
-    $("filter").onchange=e=>{filter=e.target.value;historyList();};
-    $("find").oninput=historyList;
+
+    const query=$("query");
+    function fillExample(){
+      if(query.value)return;
+      query.value=examples[mode];
+      query.focus();
+      query.setSelectionRange(query.value.length,query.value.length);
+      query.dispatchEvent(new Event("input",{bubbles:true}));
+    }
+    $("example").onclick=fillExample;
+    query.onkeydown=e=>{
+      if(e.key!=="Tab"||e.shiftKey||e.ctrlKey||e.metaKey||e.altKey||e.isComposing||query.value)return;
+      e.preventDefault();
+      fillExample();
+    };
+    $("copyExample").onclick=async()=>{
+      const status=$("exampleStatus"), text=examples[mode];
+      try{
+        await navigator.clipboard.writeText(text);
+        if(text===examples[mode])status.textContent="已复制";
+      }catch{
+        if(text!==examples[mode])return;
+        status.textContent="请手动复制："+text;
+        const range=document.createRange();
+        range.setStart(status.firstChild,status.textContent.length-text.length);
+        range.setEnd(status.firstChild,status.textContent.length);
+        const selection=window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    };
     $("search").onsubmit=e=>{
       e.preventDefault();
       task(async()=>{
@@ -201,32 +288,46 @@ const Explorer = (() => {
   function switchMode(value) {
     mode=value;
     $("modes").innerHTML=tabbar("mode",modes,mode);
-    $("query").placeholder=hints[mode];
+    $("example").textContent="例如："+examples[mode];
+    $("exampleHelp").textContent=(mode==="similar"?"可输入 DOI、链接或完整论文标题。":"")+"输入框为空时，按 Tab 或点击示例填入";
+    $("exampleStatus").textContent="";
     $("sentence").hidden=mode!=="sentence";
     $("submit").textContent=mode==="sentence"?"生成英文检索式并筛选 →":"开始探索 →";
     $("seed").hidden=mode!=="similar";
     $("use").hidden=mode!=="research";
   }
   function historyList(){
-    const list=data.items.filter(x=>(filter==="archived"?x.archived:!x.archived && (!filter||x.mode===filter||x[filter])) &&
-      (x.name+" "+x.query).toLowerCase().includes($("find").value.toLowerCase()));
-    $("history").innerHTML=list.map(x=>`<article class="xp-box">
-      <div class="row"><span class="xp-label">${modes[x.mode]} · ${date(x.updated)}</span>
-        ${x.status==="running"?"检索中…":x.status==="error"?"检索失败":""}${x.interval?`<span class="xp-mark">每 ${Number(x.interval)} 天</span>`:""}
-        <span class="xp-fill"></span>${btn("star",x.starred?"★ 已收藏":"☆ 收藏",x.id)}${btn("archive",x.archived?"恢复":"归档",x.id)}</div>
-      ${btn("open",x.name||x.query,x.id,"xp-text")}
-      <div class="row"><span class="xp-meta xp-fill">${esc(x.count)} 篇候选 · ${Number(x.saved_count||0)} 已入库 · ${Number(x.zotero_count||0)} 已关联 Zotero · 版本 ${Number(x.version)}</span>
-      ${btn("open","查看结果 →",x.id)}</div></article>`).join("")||empty(data.items.length?"没有匹配的探索。":"还没有探索记录。上方输入关键词，或从 DOI 开始。");
+    const query=$("find").value.trim().toLowerCase();
+    const list=historyItems.filter(x=>(filter==="archived"?x.archived:!x.archived && (!filter||x.mode===filter||x[filter])) &&
+      (x.name+" "+x.query).toLowerCase().includes(query));
+    $("historyCount").textContent=list.length+" 条";
+    $("history").innerHTML=list.map(x=>`<article class="xp-history-item ${x.id===id?"current":""}">
+      <button class="xp-history-link" data-action="open" data-value="${Number(x.id)}" title="${esc(x.name||x.query)}" ${x.id===id?'aria-current="page"':""}>
+      <strong>${esc(x.name||x.query)}</strong><span>${esc(modes[x.mode])} · ${Number(x.count)} 篇</span>
+      <span>${x.status==="running"?"检索中…":x.status==="error"?"检索失败":date(x.updated).slice(0,10)}${x.interval?" · 每 "+Number(x.interval)+" 天":""}</span></button>
+      <div class="xp-history-actions">${btn("star",x.starred?"★ 已置顶":"☆ 置顶",x.id,"xp-rail-btn")}${btn("archive",x.archived?"恢复":"归档",x.id,"xp-rail-btn")}</div></article>`).join("")||
+      '<p class="xp-meta">'+(historyItems.length?"没有匹配记录":"暂无探索记录")+'</p>';
+    if($("resume")){
+      const recent=historyItems.filter(x=>!x.archived).slice(0,3);
+      $("resume").innerHTML=recent.length?`<h3>继续探索</h3>${recent.map(x=>`<button type="button" class="xp-resume-link" data-action="open" data-value="${Number(x.id)}">
+        <strong>${esc(x.name||x.query)}</strong><span>${Number(x.count)} 篇 · ${Number(x.saved_count)} 已入库 · ${Number(x.zotero_count)} 已关联 Zotero · 版本 ${Number(x.version)}</span></button>`).join("")}`:"";
+    }
   }
   function detail(){
     const x=data.item;
-    $("content").innerHTML=`<div class="row">${btn("home","← 我的探索")}<span class="xp-fill"></span>${model()}</div>
-      <header class="view-head"><div class="xp-group"><h2 class="xp-fill">${esc(x.name||x.query)}</h2>
-        ${btn("rename","重命名")}${btn("refine","调整条件并新建")}${x.status==="running"?"":btn("update","更新检索","","")}</div>
-        <p class="lede">${modes[x.mode]} · ${esc(x.query)} ${esc(x.focus)}</p></header>
-      ${x.status==="running"?'<p class="xp-mark">正在检索，完成后自动刷新。可以返回查看其他记录。</p>':""}
-      ${data.intent?intentSummary(data.intent):""}
-      ${[x.error,...(data.warnings||[])].filter(Boolean).map(w=>`<div class="xp-warning">${esc(w)}</div>`).join("")}
+    const detailsOpen=$("criteria")?.open && $("criteria").dataset.id===String(id);
+    $("content").innerHTML=`<header class="view-head">
+        <div class="xp-group"><h2 class="xp-fill">${esc(x.name||x.query)}</h2>
+          ${x.status==="running"?'<span class="xp-mark">检索中…</span>':btn("update","更新检索","","")}
+        </div>
+        <details id="xp-criteria" data-id="${Number(id)}" ${detailsOpen?"open":""}>
+          <summary>${esc(modes[x.mode])} · 查看检索条件与管理${data.warnings?.length?" · "+data.warnings.length+" 条提示":""}</summary>
+          <p class="lede">${esc(x.query)} ${esc(x.focus)}</p>
+          <div class="xp-group">${btn("rename","重命名")}${btn("refine","调整条件并新建")}</div>
+          ${data.intent?intentSummary(data.intent):""}
+          ${(data.warnings||[]).filter(Boolean).map(w=>`<p class="xp-meta">${esc(w)}</p>`).join("")}
+        </details></header>
+      ${x.error?`<div class="xp-warning">${esc(x.error)}</div>`:""}
       <div class="xp-group"><select aria-label="版本" id="xp-version">
         ${data.versions.map(v=>`<option value="${Number(v.version)}" ${v.version==data.version?"selected":""}>版本 ${Number(v.version)} · ${date(v.created)} · ${Number(v.count)} 篇</option>`).join("")}
       </select><span class="xp-fill"></span><span class="xp-meta">服务运行时追踪</span>
@@ -271,26 +372,28 @@ const Explorer = (() => {
   function readingPage(){
     const job=data.reading;
     if(readFocus===null)readFocus=job?.focus||"";
-    $("body").innerHTML=`<section class="xp-box">
+    $("body").innerHTML=`<section class="xp-box xp-read-controls">
       <div class="xp-group"><strong>AI 统读</strong>
         <span class="xp-fill xp-meta" id="xp-readCount"></span>
         <select id="xp-readAI" aria-label="统读最低 AI 评分"><option value="">不限 AI 分</option>
           ${[5,6,7,8,9].map(n=>`<option value="${n}">AI 分 ≥ ${n}</option>`).join("")}</select>
-        ${readScope?btn("readAll","切换到全部"):""}
+        <button type="button" class="secondary small-btn" data-action="readAll" id="xp-readAll" hidden>切换到全部</button>
         <button type="button" data-action="readStart" id="xp-readStart">开始统读</button>
       </div>
-      <textarea rows="2" id="xp-readFocus" maxlength="1000" aria-label="统读要求" placeholder="可选 · 例如：每篇用了哪些大模型和模拟软件？是否开源？请区分计算预测和实验验证。">${esc(readFocus)}</textarea>
-      <div class="xp-meta">仅统读原文摘要。点击开始后向 ${esc(data.model||"当前模型")} 发送检索主题、要求、题名和摘要，分篇生成后再归纳，可能产生费用。相同条件复用已保存结果。</div>
+      <details ${job?"":"open"}><summary>自定义统读要求${readFocus?" · 已设置":""}</summary>
+      <textarea rows="2" id="xp-readFocus" maxlength="1000" aria-label="统读要求" placeholder="可选 · 例如：每篇用了哪些大模型和模拟软件？是否开源？请区分计算预测和实验验证。">${esc(readFocus)}</textarea></details>
+      <div class="xp-meta">开始后将主题、要求、题名及原文摘要发送至 ${esc(data.model||"当前模型")}，可能产生费用。相同条件复用结果。</div>
       <div id="xp-readProgress" aria-live="polite"></div>
     </section><div id="xp-readOutput"></div>`;
     $("readAI").value=minAI;
-    $("readAI").onchange=e=>{minAI=e.target.value;readCount();};
+    $("readAI").onchange=e=>{minAI=e.target.value;updateReading();};
     $("readFocus").oninput=e=>{readFocus=e.target.value;};
     updateReading();
   }
   function readCount(){
     const n=readPapers().length, size=readScope?.size??data.papers.length;
     $("readCount").textContent=`${readScope?"当前范围":"本版"} ${size} 篇 · 可统读 ${n} 篇 · 跳过 ${size-n} 篇`;
+    $("readAll").hidden=!readScope&&!minAI;
     $("readStart").disabled=!n||!!data.reading?.running;
     $("readStart").textContent=data.reading?.running?"统读中…":"开始统读";
   }
@@ -303,16 +406,19 @@ const Explorer = (() => {
     if(!j)return;
     const ps=readResults(), total=Object.keys(j.hashes).length;
     if(readState.token!==j.token)readState={token:j.token};
+    const eligible=new Set(readPapers().map(p=>p.key));
+    const scope=ps.filter(p=>eligible.has(p.key));
+    const limited=scope.length!==ps.length;
     $("readProgress").innerHTML=`<div class="xp-group">
       <b>${j.running?esc(j.phase):j.error||j.failed.length?"部分完成":"统读完成"} · ${ps.length} / ${total} 篇</b>
       <span class="xp-fill xp-meta">复用 ${j.reused} 篇 · ${esc(j.model)}</span>
       ${!j.running&&(j.error||j.failed.length)?btn("readRetry","继续上次统读"):""}
-      ${ps.length?btn("readMD","导出 Markdown")+btn("readExcel","导出 Excel"):""}
+      ${ps.length?btn("readMD","导出全部 Markdown")+btn("readExcel","导出全部 Excel"):""}
       </div>
       ${j.running?`<progress style="width:100%;accent-color:#12635d" value="${ps.length}" max="${total}"></progress>`:""}
       ${j.error||j.failed.length?`<p class="xp-warning">${esc(j.error)} ${j.failed.length?"未完成的文献编号 "+esc(j.failed.join("、")):""}</p>`:""}
-      <div class="xp-meta">下方为本次已生成的结果 · ${esc(j.focus||"通用统读")} · 仅基于摘要，推断需核对原文</div>`;
-    ReadView.render($("readOutput"),ps,j.overview,{journalLine,esc,state:readState,
+      <div class="xp-meta">${limited?`当前范围已生成 ${scope.length} 篇 · 清除筛选后查看全部已生成结果与整体归纳`:"本次已生成结果"} · ${esc(j.focus||"通用统读")} · 仅基于摘要，推断需核对原文</div>`;
+    ReadView.render($("readOutput"),scope,limited?[]:j.overview,{journalLine,esc,state:readState,
       pick:rank=>action("pick",data.papers.findIndex(p=>p.rank===rank))});
   }
   function readDownload(content,ext){
@@ -323,7 +429,7 @@ const Explorer = (() => {
   }
   async function readingAction(a){
     const j=data.reading;
-    if(a==="readAll"){readScope=null;readingPage();return;}
+    if(a==="readAll"){readScope=null;minAI="";readingPage();return;}
     if(a==="readExcel"){
       const res=await post("readExcel",{id,version:data.version});
       readDownload(Uint8Array.from(atob(res.file),c=>c.charCodeAt(0)),"xlsx");return;
@@ -393,13 +499,17 @@ const Explorer = (() => {
     const source=[p.title_model||p.model,p.title_time].filter(Boolean).join(" · ");
     return `<div class="xp-zh" title="${esc(source)}" lang="zh-CN">${esc(p.title_zh)}</div>`;
   }
+  function summaryLine(p){
+    const summary=data.reading?.cards?.[p.key]?.summary;
+    return summary?`<div class="xp-summary"><b>AI 统读</b> ${esc(summary)}</div>`:"";
+  }
   function row(p,i,selectable){
     return `<div class="xp-item ${selectable&&i===active?"active":""}" data-index="${i}">
       ${selectable?`<input type="checkbox" aria-label="选择第 ${i+1} 篇" data-check="${i}" ${selected.has(p.key)?"checked":""}>`:""}
       <div class="xp-fill">${journalLine(p)}<div class="xp-meta"><span class="xp-label">#${i+1} · ${Number(p.score).toFixed(1)}</span>
       ${p.ai_score!=null?`<span class="xp-mark">AI ${esc(p.ai_score)}</span>`:""} ${meta(p)}</div>
       ${btn("pick",p.title,i,"xp-text")}${translatedTitle(p)}
-      <div class="xp-meta">${esc(p.ai_reason||p.reason)}</div></div></div>`;
+      ${summaryLine(p)||`<div class="xp-meta xp-reason">${esc(p.ai_reason||p.reason)}</div>`}</div></div>`;
   }
   function papers(){
     const journals=[...new Set(data.papers.map(p=>p.journal).filter(Boolean))].sort();
@@ -480,7 +590,7 @@ const Explorer = (() => {
     const missing=data.papers.filter(p=>!hasAbstract(p)&&p.doi).length;
     bar.hidden=!data.papers.length;
     bar.innerHTML=`<b>原文摘要 ${count-descriptions} / ${data.papers.length}${descriptions?` · 文献描述 ${descriptions} 篇`:""}</b>
-      <span class="xp-meta">已译 ${data.papers.filter(p=>p.abstract_zh).length} 篇</span>
+      <span class="xp-meta">已译 ${data.papers.filter(p=>p.abstract_zh).length} 篇 · 川大分级 ${data.papers.filter(p=>p.scu_grade).length} 篇 · 已入库 ${data.papers.filter(p=>p.saved).length} 篇 · Zotero ${data.papers.filter(p=>p.zotero).length} 篇</span>
       <span class="xp-meta xp-fill">${job.running?`正在补全 ${Number(job.done)}/${Number(job.total)} · 已补 ${Number(job.found)} 篇`:esc(job.message||"")}</span>
       ${missing&&!job.running?btn("abstracts",`补全本版缺失摘要（${missing}）`):""}`;
   }
@@ -549,7 +659,7 @@ const Explorer = (() => {
       <div class="xp-group">${p.article_id?`<a href="/article/${Number(p.article_id)}" target="_blank" rel="noopener">文献库详情</a>`:btn("single","加入文献库")}
       ${p.zotero_key&&/^[A-Z0-9]{8}$/.test(p.zotero_key)?`<a href="zotero://select/library/items/${esc(p.zotero_key)}">打开 Zotero</a>`:""}
       ${!p.title_zh?btn("translateOne","翻译此标题"):""}${p.doi?btn("expand","以此篇继续探索"):""}</div>
-      <b>匹配依据</b><p>${esc(p.reason)}</p>
+      ${summaryLine(p)}<b>匹配依据</b><p>${esc(p.reason)}</p>
       ${p.ai_reason||p.summary_zh?`<b>AI 解读 · ${esc(p.model)} · ${esc(p.basis)} · ${date(p.evaluated_at)} UTC</b><p>${esc(p.ai_reason)}</p><p>${esc(p.difference)}</p><p>${esc(p.summary_zh)}</p>`:""}
       ${abstractView(p)}
       ${p.others?.length?`<div class="xp-meta">也出现于 ${esc(p.others.join("、"))}</div>`:""}`;
@@ -873,7 +983,8 @@ const Explorer = (() => {
         showView("settings");return;
       case "mode":switchMode(v);return;
       case "home":return open(0);
-      case "open":return open(v);
+      case "open":return open(v,0,"papers");
+      case "retryHistory":return refreshHistory();
       case "readAll":case "readStart":case "readRetry":case "readMD":case "readExcel":return readingAction(a);
       case "tab":
         rememberPapers();
@@ -881,8 +992,12 @@ const Explorer = (() => {
         tab=v;renderTab();return;
       case "star":case "archive":{
         const key=a==="star"?"starred":"archived";
-        await post("edit",{id:Number(v),[key]:!data.items.find(x=>x.id==v)[key]});
-        return refresh(true);
+        const target=historyItems.find(x=>x.id===Number(v));
+        if(!target)return refreshHistory();
+        await post("edit",{id:Number(v),[key]:!target[key]});
+        if(!id)return refresh(true);
+        if(id===target.id && key==="archived")return refresh();
+        return refreshHistory();
       }
       case "refine":{
         const x=data.item;
@@ -910,7 +1025,7 @@ const Explorer = (() => {
       case "pick":
         if(tab!=="papers"){tab="papers";renderTab();reveal(Number(v));}
         else {active=Number(v);renderList();}
-        if(matchMedia("(max-width:1000px)").matches) $("panel").scrollIntoView({block:"start"});
+        if($("list").offsetTop!==$("panel").offsetTop) $("panel").scrollIntoView({block:"start"});
         return;
       case "expand":{
         const doi=data.papers[active].doi;
