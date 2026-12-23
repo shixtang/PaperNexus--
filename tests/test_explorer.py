@@ -252,6 +252,46 @@ class ExplorerTest(unittest.TestCase):
             401,
         )
 
+    @patch("core.read_ai.overview")
+    @patch("core.read_ai.card")
+    def test_read_cache_and_retry(self, card, overview):
+        from openpyxl import load_workbook
+        import io, base64
+        self.ctx.config["llm"]["my"].update(base_url="http://localhost",api_key="fake")
+        self.search.return_value={"papers":[self.paper, dict(self.paper, doi="10.1234/other",
+            abstract_source="OpenAIRE · 文献描述")]}
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        opt=dict(id=eid,version=1,keys=["10.1234/test","10.1234/other"],focus="重点关注实验")
+        def run():
+            self.post("readBatch",**opt)
+            for _ in range(100):
+                j=self.get(id=eid)["reading"]
+                if not j["running"]:
+                    return j
+                time.sleep(.02)
+            self.fail("read job stalled")
+        card.return_value={k:"实验结果" for k in ("title_zh","topic","summary","problem",
+            "method","findings","insight","limits","focus_answer")}
+        overview.side_effect=[ValueError("secret"),[dict(section="关键进展",text="结论",ranks=[1])]]
+        first=run()
+        self.assertEqual(list(first["cards"]),["10.1234/test"])
+        self.assertNotIn("secret",first["error"])
+        self.assertTrue(first["error"])
+        self.assertEqual(run()["reused"],1)
+        self.assertEqual(run()["overview"][0]["ranks"],[1])
+        card.assert_called_once()
+        self.assertEqual(overview.call_count,2)
+        data=self.post("readExcel",id=eid,version=1)["file"]
+        book=load_workbook(io.BytesIO(base64.b64decode(data)))
+        self.assertEqual(book.active["I2"].value,"实验结果")
+        self.assertEqual(book.active.max_row,2)
+        opt["focus"]="新角度"
+        overview.side_effect=None
+        overview.return_value=[]
+        self.assertEqual(run()["reused"],0)
+        self.post("readBatch",400,id=eid,version=1,keys=["10.1234/other"])
+
     def test_guards(self):
         self.assertEqual(requests.get(self.url, timeout=4).status_code, 401)
         self.assertEqual(requests.post(self.url, json={}, timeout=4).status_code, 401)

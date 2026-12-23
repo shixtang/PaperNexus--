@@ -14,6 +14,7 @@ class ZoteroReliabilityTests(unittest.TestCase):
         c.zot = Mock()
         c.zot.everything.side_effect = lambda items: items
         c.zot.items.return_value = []
+        c.zot.item.side_effect = lambda key: {"data": {"key": key}}
         c.zot.children.return_value = []
         c.zot.item_template.side_effect = lambda kind, **kwargs: {"itemType": kind}
         c.zot.create_items.return_value = {"success": {"0": "PARENT01"}}
@@ -23,6 +24,24 @@ class ZoteroReliabilityTests(unittest.TestCase):
         c._resolve_pdf_url = Mock(return_value="https://example.org/a.pdf")
         c._attach_pdf = Mock()
         return c
+
+    @patch("time.sleep")
+    def test_permanent_delete_creates_and_saves_new_key(self, sleep):
+        from pyzotero.zotero_errors import ResourceNotFoundError
+        c=self.client()
+        c.include_note=c.attach_oa_pdf=False
+        c.zot.item.side_effect=ResourceNotFoundError("gone")
+        save=Mock(return_value=True)
+        result=c.sync_article({"zotero_key":"OLD00001","doi":"10.1234/demo"},save_key=save)
+        self.assertFalse(result["already"])
+        save.assert_called_once_with("PARENT01")
+
+    def test_unavailable_not_deleted(self):
+        c=self.client()
+        c.zot.item.side_effect=TimeoutError()
+        with self.assertRaises(ZoteroError):
+            c.sync_article({"zotero_key":"OLD00001","doi":"10.1234/demo"})
+        c.zot.create_items.assert_not_called()
 
     def test_existing_uppercase_doi_is_not_recreated(self):
         c = self.client()

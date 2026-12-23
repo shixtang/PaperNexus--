@@ -12,14 +12,14 @@ const Explorer = (() => {
     similar:"粘贴种子论文的 DOI、DOI 链接或完整论文标题",
     research:"描述研究问题，例如不同力场如何影响 MOF 的高通量筛选排名？"
   };
-  const tabs = {overview:"探索概览",papers:"文献列表",ai:"AI 调研",graph:"引文网络",log:"检索记录"};
+  const tabs = {overview:"探索概览",papers:"文献列表",reading:"AI 统读",ai:"AI 调研",graph:"引文网络",log:"检索记录"};
   const btn = (a,t,v="",cls="secondary small-btn") =>
     `<button type="button" data-action="${a}" data-value="${esc(v)}" class="${cls}">${esc(t)}</button>`;
   const tabbar = (action,names,current) => `<div class="xp-tabs">${Object.entries(names).map(([k,v]) =>
     `<button type="button" data-action="${action}" data-value="${k}" aria-pressed="${current===k}">${v}</button>`).join("")}</div>`;
   const empty = msg => `<div class="xp-muted">${esc(msg)}</div>`;
   const date = s => esc(String(s||"").replace("T"," ").slice(0,16));
-  const meta = p => [p.year,p.abstract_zh?"已译摘要":p.abstract_source?.startsWith("OpenAIRE")?"文献描述":hasAbstract(p)?"有摘要":"缺摘要",p.citations!=null ? `引用 ${p.citations}` : "",p.oa?"开放获取":"",p.saved?"已入库":"",p.zotero?"已在 Zotero":"",p.new?"新增":""].filter(Boolean).map(esc).join(" · ");
+  const meta = p => [p.year,p.abstract_zh?"已译摘要":p.abstract_source?.startsWith("OpenAIRE")?"文献描述":hasAbstract(p)?"有摘要":"缺摘要",p.citations!=null ? `引用 ${p.citations}` : "",p.oa?"开放获取":"",p.saved?"已入库":"",p.zotero?"已关联 Zotero":"",p.new?"新增":""].filter(Boolean).map(esc).join(" · ");
   const model = () => btn("settings","模型 API · "+(data.model||"前往设置"));
   let data={}, id=0, version=0, mode="keyword", tab="overview", active=0, filter="", busy=false, timer;
   const selected=new Set();
@@ -47,7 +47,7 @@ const Explorer = (() => {
     } catch(e) { notice(e.message,true); }
     finally {
       busy=false;
-      if (data.abstract_job?.running || (id?[data.item]:data.items||[]).some(x=>x?.status==="running")) {
+      if (data.reading?.running || data.abstract_job?.running || (id?[data.item]:data.items||[]).some(x=>x?.status==="running")) {
         timer=setTimeout(()=>{if(!root.hidden) task(()=>refresh(true),"");},3000);
       }
     }
@@ -55,14 +55,16 @@ const Explorer = (() => {
   async function refresh(poll=false) {
     const next=await API.get(endpoint+(id?`?id=${id}${version?"&version="+version:""}`:""));
     if(poll && id && next.version===data.version && next.item.id===data.item?.id &&
-       next.item.status===data.item.status && (next.abstract_job?.running || data.abstract_job?.running)){
+       next.item.status===data.item.status && (next.reading?.running || data.reading?.running || next.abstract_job?.running || data.abstract_job?.running)){
       data=next;
       renderAbstractStatus();
+      if(tab==="reading"&&$("readProgress"))updateReading();
       if(tab==="papers" && $("list")) redrawPapers();
       return;
     }
     if(next.version!==data.version || next.item?.id!==data.item?.id){
       selected.clear(); question=""; active=0;
+      readScope=null;readFocus=null;minAI="";readState={};
     }
     data=next;
     if (id) detail();
@@ -162,7 +164,7 @@ const Explorer = (() => {
         ${x.status==="running"?"检索中…":x.status==="error"?"检索失败":""}${x.interval?`<span class="xp-mark">每 ${Number(x.interval)} 天</span>`:""}
         <span class="xp-fill"></span>${btn("star",x.starred?"★ 已收藏":"☆ 收藏",x.id)}${btn("archive",x.archived?"恢复":"归档",x.id)}</div>
       ${btn("open",x.name||x.query,x.id,"xp-text")}
-      <div class="row"><span class="xp-meta xp-fill">${esc(x.count)} 篇候选 · ${Number(x.saved_count||0)} 已入库 · ${Number(x.zotero_count||0)} 已在 Zotero · 版本 ${Number(x.version)}</span>
+      <div class="row"><span class="xp-meta xp-fill">${esc(x.count)} 篇候选 · ${Number(x.saved_count||0)} 已入库 · ${Number(x.zotero_count||0)} 已关联 Zotero · 版本 ${Number(x.version)}</span>
       ${btn("open","查看结果 →",x.id)}</div></article>`).join("")||empty(data.items.length?"没有匹配的探索。":"还没有探索记录。上方输入关键词，或从 DOI 开始。");
   }
   function detail(){
@@ -206,6 +208,87 @@ const Explorer = (() => {
       ${r.concepts.map(g=>`<p><b>${esc(g.label)}</b> · ${esc(g.terms.join(" / "))}</p>`).join("")}
       <p class="xp-meta">${esc(r.model)} 生成检索条件。每组至少命中一个词，按检索时可用的题名和摘要判断。后续补查不会改变本版筛选结果。</p></details>`;
   }
+  let readState={}, readScope=null, readFocus=null, minAI="";
+  function readPapers(){
+    return data.papers.filter(p=>(!readScope||readScope.has(p.key)) && hasAbstract(p)
+      && !p.abstract_source?.startsWith("OpenAIRE") && (!minAI || p.ai_score>=Number(minAI)));
+  }
+  function readingPage(){
+    const job=data.reading;
+    if(readFocus===null)readFocus=job?.focus||"";
+    $("body").innerHTML=`<section class="xp-box">
+      <div class="xp-group"><strong>AI 统读</strong>
+        <span class="xp-fill xp-meta" id="xp-readCount"></span>
+        <select id="xp-readAI" aria-label="统读最低 AI 评分"><option value="">不限 AI 分</option>
+          ${[5,6,7,8,9].map(n=>`<option value="${n}">AI 分 ≥ ${n}</option>`).join("")}</select>
+        ${readScope?btn("readAll","切换到全部"):""}
+        <button type="button" data-action="readStart" id="xp-readStart">开始统读</button>
+      </div>
+      <textarea rows="2" id="xp-readFocus" maxlength="1000" aria-label="统读要求" placeholder="可选 · 例如：每篇用了哪些大模型和模拟软件？是否开源？请区分计算预测和实验验证。">${esc(readFocus)}</textarea>
+      <div class="xp-meta">仅统读原文摘要。点击开始后向 ${esc(data.model||"当前模型")} 发送检索主题、要求、题名和摘要，分篇生成后再归纳，可能产生费用。相同条件复用已保存结果。</div>
+      <div id="xp-readProgress" aria-live="polite"></div>
+    </section><div id="xp-readOutput"></div>`;
+    $("readAI").value=minAI;
+    $("readAI").onchange=e=>{minAI=e.target.value;readCount();};
+    $("readFocus").oninput=e=>{readFocus=e.target.value;};
+    updateReading();
+  }
+  function readCount(){
+    const n=readPapers().length, size=readScope?.size??data.papers.length;
+    $("readCount").textContent=`${readScope?"当前范围":"本版"} ${size} 篇 · 可统读 ${n} 篇 · 跳过 ${size-n} 篇`;
+    $("readStart").disabled=!n||!!data.reading?.running;
+    $("readStart").textContent=data.reading?.running?"统读中…":"开始统读";
+  }
+  function readResults(){
+    return data.papers.filter(p=>data.reading.cards[p.key]).map(p=>({...p,card:data.reading.cards[p.key]}));
+  }
+  function updateReading(){
+    readCount();
+    const j=data.reading;
+    if(!j)return;
+    const ps=readResults(), total=Object.keys(j.hashes).length;
+    if(readState.token!==j.token)readState={token:j.token};
+    $("readProgress").innerHTML=`<div class="xp-group">
+      <b>${j.running?esc(j.phase):j.error||j.failed.length?"部分完成":"统读完成"} · ${ps.length} / ${total} 篇</b>
+      <span class="xp-fill xp-meta">复用 ${j.reused} 篇 · ${esc(j.model)}</span>
+      ${!j.running&&(j.error||j.failed.length)?btn("readRetry","继续上次统读"):""}
+      ${ps.length?btn("readMD","导出 Markdown")+btn("readExcel","导出 Excel"):""}
+      </div>
+      ${j.running?`<progress style="width:100%;accent-color:#12635d" value="${ps.length}" max="${total}"></progress>`:""}
+      ${j.error||j.failed.length?`<p class="xp-warning">${esc(j.error)} ${j.failed.length?"未完成的文献编号 "+esc(j.failed.join("、")):""}</p>`:""}
+      <div class="xp-meta">下方为本次已生成的结果 · ${esc(j.focus||"通用统读")} · 仅基于摘要，推断需核对原文</div>`;
+    ReadView.render($("readOutput"),ps,j.overview,{journalLine,esc,state:readState,
+      pick:rank=>action("pick",data.papers.findIndex(p=>p.rank===rank))});
+  }
+  function readDownload(content,ext){
+    const url=URL.createObjectURL(new Blob([content],{type:"application/octet-stream"}));
+    const a=document.createElement("a");
+    a.download=`AI统读-${id}-v${data.version}.${ext}`;a.href=url;a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),5000);
+  }
+  async function readingAction(a){
+    const j=data.reading;
+    if(a==="readAll"){readScope=null;readingPage();return;}
+    if(a==="readExcel"){
+      const res=await post("readExcel",{id,version:data.version});
+      readDownload(Uint8Array.from(atob(res.file),c=>c.charCodeAt(0)),"xlsx");return;
+    }
+    if(a==="readMD"){
+      const lines=["# "+data.item.name,data.item.query,j.model+" · 仅基于摘要",j.focus,"## 整体归纳",
+        ...j.overview.map(r=>r.section+" · "+r.text+" ["+r.ranks.join(", ")+"]")];
+      for(const p of readResults()){
+        const c=p.card;
+        lines.push("## "+p.rank+". "+c.title_zh,p.title,[p.journal,p.year,p.doi].filter(Boolean).join(" · "),
+          c.summary,"研究问题 · "+c.problem,"研究方法 · "+c.method,"核心发现 · "+c.findings,
+          c.focus_answer,"AI 启发 · "+c.insight,"待核实 · "+c.limits);
+      }
+      readDownload(lines.filter(Boolean).join("\n\n"),"md");return;
+    }
+    const retry=a==="readRetry";
+    const keys=retry?Object.keys(j.hashes):readPapers().map(p=>p.key);
+    await post("readBatch",{id,version:data.version,keys,focus:retry?j.focus:readFocus});
+    await refresh();
+  }
   function chart(key,title){
     const counts=new Map();
     for(const x of data.papers) {
@@ -231,8 +314,9 @@ const Explorer = (() => {
       return;
     }
     if(!ps.length) {body.innerHTML=empty(data.item.status==="running"?"正在汇总候选文献…":"暂无结果。请查看检索记录或调整检索条件。");return;}
+    if(tab==="reading"){readingPage();return;}
     if(tab==="overview"){
-      body.innerHTML=`<div class="xp-strip">${[[data.total??ps.length,"去重后候选"],[ps.length,"本版保留"],[ps.filter(p=>p.new).length,"新增"],[ps.filter(p=>p.saved).length,"已入库"],[ps.filter(p=>p.zotero).length,"已在 Zotero"]].map(([n,t])=>`<div class="xp-box xp-meta"><strong>${Number(n)}</strong>${t}</div>`).join("")}</div>
+      body.innerHTML=`<div class="xp-strip">${[[data.total??ps.length,"去重后候选"],[ps.length,"本版保留"],[ps.filter(p=>p.new).length,"新增"],[ps.filter(p=>p.saved).length,"已入库"],[ps.filter(p=>p.zotero).length,"已关联 Zotero"]].map(([n,t])=>`<div class="xp-box xp-meta"><strong>${Number(n)}</strong>${t}</div>`).join("")}</div>
         <div class="row"><b class="xp-fill">优先阅读 · 按检索相关性</b>${btn("tab","全部文献 →","papers")}</div>
         ${ps.slice(0,5).map((p,i)=>row(p,i,false)).join("")}
         <div class="xp-layout">${chart("journal","主要期刊")}${chart("year","发表年份 · 按数量")}</div>
@@ -287,12 +371,12 @@ const Explorer = (() => {
         ${["A","A-","B","C","D","E"].map(g=>`<option value="${g}">川大 ${g}</option>`).join("")}
         <option value="none">川大未匹配</option></select>
       <select id="xp-abstractFilter" aria-label="摘要状态"><option value="">全部摘要状态</option><option value="available">有摘要或描述</option><option value="missing">缺摘要和描述</option><option value="translated">已译摘要</option><option value="pending">有摘要或描述待翻译</option></select>
-      <select id="xp-flags" aria-label="范围"><option value="">全部候选</option><option value="new">本版新增</option><option value="oa">开放获取</option><option value="saved">已入库</option><option value="zotero">已在 Zotero</option></select>
+      <select id="xp-flags" aria-label="范围"><option value="">全部候选</option><option value="new">本版新增</option><option value="oa">开放获取</option><option value="saved">已入库</option><option value="zotero">已关联 Zotero</option></select>
       <select id="xp-min" aria-label="最低检索相关性"><option value="0">全部分数</option><option value="5">≥ 5 分</option><option value="7">≥ 7 分</option><option value="8">≥ 8 分</option><option value="9">≥ 9 分</option></select>
       <select id="xp-sort" aria-label="排序"><option value="">检索相关性</option><option value="year">最新发表</option><option value="citations">被引最多</option><option value="ai_score">AI 评分</option><option value="impact_factor">影响因子</option></select>
       </div>
       <div class="row">${btn("all","全选筛选结果")}${btn("clear","清空选择")}<span class="xp-fill xp-meta" id="xp-count"></span>
-      ${btn("translate","翻译标题")}${btn("translateAbstract","翻译摘要")}${btn("save","加入文献库")}${btn("zotero","导入 Zotero")}${btn("tab","AI 调研","ai","")}</div>
+      ${btn("tab","AI 统读","reading")}${btn("translate","翻译标题")}${btn("translateAbstract","翻译摘要")}${btn("save","加入文献库")}${btn("zotero","导入 Zotero")}${btn("tab","AI 调研","ai","")}</div>
       <div class="xp-layout"><div class="xp-list" id="xp-list"></div><aside class="xp-panel xp-box" id="xp-panel"></aside></div>`;
     for(const key of ["term","journal","rank","scu","flags","sort","min","abstractFilter"]) $(key).oninput=renderList;
     renderList();
@@ -598,7 +682,7 @@ const Explorer = (() => {
           status:"timeout",
           reason:"timeout",
           message:"云端已保存，但桌面端在限定时间内尚未同步完成。",
-          hint:"Zotero 本地 API 暂不支持外部直接触发同步，请在 Zotero 桌面端右上角点击同步按钮（无需重启），再点击「重新检测」。云端记录已安全保存，无需重复导入。"
+          hint:"Zotero 本地 API 暂不支持外部直接触发同步，请在 Zotero 桌面端右上角点击同步按钮（无需重启），再点击「重新检测」。正常同步延迟无需重复导入。若刚在桌面端删除，请先完成同步，再重新导入。"
         };
         stopSyncPoll();
         renderSyncStatus();
@@ -668,7 +752,7 @@ const Explorer = (() => {
     if(!selected.size||selected.size>50) throw Error("请选择 1 至 50 篇论文。");
     const d=$("modal");
     d.innerHTML=`<h3>导入 Zotero · ${selected.size} 篇</h3>
-      <p>确认后将同时保存至本地文献库。已记录在 Zotero 的有 ${data.papers.filter(p=>selected.has(p.key)&&p.zotero).length} 篇。将按 DOI 查重。</p>
+      <p>确认后将同时保存至本地文献库。已关联 Zotero 的文献共 ${data.papers.filter(p=>selected.has(p.key)&&p.zotero).length} 篇。导入时核验云端条目并按 DOI 查重。回收站中的原件会保留。若刚在桌面端删除，请先同步。</p>
       <div class="xp-meta" id="xp-desktopNote" aria-live="polite"></div>
       <div class="xp-group"><b class="xp-fill">目标分类</b><button type="button" class="secondary small-btn" id="xp-addChild"></button></div>
       <details id="xp-picker"><summary id="xp-chosen"></summary>
@@ -720,7 +804,13 @@ const Explorer = (() => {
       case "mode":switchMode(v);return;
       case "home":return open(0);
       case "open":return open(v);
-      case "tab":tab=v;renderTab();return;
+      case "readAll":case "readStart":case "readRetry":case "readMD":case "readExcel":return readingAction(a);
+      case "tab":
+        if(v==="reading"&&tab!=="reading"){
+          readScope=selected.size?new Set(selected):tab==="papers"&&$("list")?new Set(matches().map(x=>x.p.key)):null;
+          if(readScope?.size===data.papers.length)readScope=null;
+        }
+        tab=v;renderTab();return;
       case "star":case "archive":{
         const key=a==="star"?"starred":"archived";
         await post("edit",{id:Number(v),[key]:!data.items.find(x=>x.id==v)[key]});
@@ -745,7 +835,7 @@ const Explorer = (() => {
         await post("update",{id});
         return open(id);
       case "delete":
-        if(confirm("永久删除该探索、各版本和 AI 问答？已保存的文献库与 Zotero 条目保留。")){
+        if(confirm("永久删除该探索、各版本、统读结果和 AI 问答？已保存的文献库与 Zotero 条目保留。")){
           await post("delete",{id});await open(0);
         }
         return;

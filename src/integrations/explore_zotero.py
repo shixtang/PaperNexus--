@@ -37,7 +37,7 @@ def _desktop_hint(status, reason=""):
     if status == "pending":
         return "Zotero 本地 API 暂不支持外部直接触发同步；若长时间未出现，请在 Zotero 桌面端右上角点击同步按钮（无需重启），再点击「重新检测」。"
     if status == "timeout":
-        return "Zotero 本地 API 暂不支持外部直接触发同步，请在 Zotero 桌面端右上角点击同步按钮（无需重启），再点击「重新检测」。云端记录已安全保存，无需重复导入。"
+        return "Zotero 本地 API 暂不支持外部直接触发同步，请在 Zotero 桌面端右上角点击同步按钮（无需重启），再点击「重新检测」。正常同步延迟无需重复导入。若刚在桌面端删除，请先完成同步，再重新导入。"
     if reason == "account_mismatch":
         return "请检查 Zotero 桌面端登录账号是否与 DailyPaper 设置中的云端账号一致。云端记录已安全保存。"
     if reason == "disabled":
@@ -161,10 +161,11 @@ def _create(zot, entry):
     return key
 
 
-def _file_existing(zot, key, collection, tag):
+def _file_existing(zot, key, collection, tag, data=None):
     if not (collection or tag):
         return
-    data = zot.item(key)["data"]
+    if data is None:
+        data = zot.item(key)["data"]
     changed = False
     if collection and collection not in data.setdefault("collections", []):
         data["collections"].append(collection)
@@ -421,7 +422,7 @@ def push_detailed(
     filed_item_keys = []
     for paper in papers:
         try:
-            key = paper.get("zotero_key") or client.find_item_by_doi(paper["doi"])
+            key, verified = client.resolve_existing(paper)
             created = not key
             if created:
                 article = dict(paper, pub_date=paper.get("pub_date") or paper.get("year"),
@@ -435,11 +436,11 @@ def push_detailed(
             continue
         if key and key not in item_keys:
             item_keys.append(key)
-        if not paper.get("zotero_key") and not db.update_article_fields(paper["article_id"], zotero_key=key):
+        if paper.get("zotero_key") != key and not db.update_article_fields(paper["article_id"], zotero_key=key):
             issues["本地同步标识保存失败"] += 1
         if not created:
             try:
-                _file_existing(client.zot, key, collection, tag)
+                _file_existing(client.zot, key, collection, tag, verified)
                 if collection and key not in filed_item_keys:
                     filed_item_keys.append(key)
             except Exception:
@@ -465,7 +466,7 @@ def push_detailed(
 
     if not (new or existing):
         raise ValueError("Zotero 导入失败，请检查网络与写入权限。")
-    report = f"Zotero 新增 {new} 篇，已存在 {existing} 篇"
+    report = f"Zotero 新增 {new} 篇，云端已存在 {existing} 篇"
     if issues:
         report += "。部分未完成，" + "，".join(f"{label} {n} 篇" for label, n in issues.items())
 

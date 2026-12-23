@@ -151,7 +151,7 @@ class ExploreZoteroTests(unittest.TestCase):
         get.return_value.content = b"%PDF" + b"0" * 1200
         p = dict(self.p, ai_reason="<test>", fulltext_url="https://example.org/paper.pdf")
         report = push(self.config, self.options, [p], self.db)
-        self.assertEqual(report, "Zotero 新增 1 篇，已存在 0 篇")
+        self.assertEqual(report, "Zotero 新增 1 篇，云端已存在 0 篇")
         article, note, att = [call.args[0][0] for call in self.zot.create_items.call_args_list]
         self.assertEqual(article["collections"], ["COLL0002"])
         self.assertEqual(article["date"], "2023")
@@ -160,6 +160,33 @@ class ExploreZoteroTests(unittest.TestCase):
         self.assertEqual(att["parentItem"], "ABCD1234")
         self.zot.upload_attachments.assert_called_once()
         self.db.update_article_fields.assert_called_once_with(5, zotero_key="ABCD1234")
+
+    def test_reimport_trashed_replaces_key_and_sync_target(self):
+        old = {"data":dict(key="TRASH001", DOI=self.p["doi"], deleted=1)}
+        self.zot.item.return_value = old
+        self.zot.items.return_value = [old]
+        self.zot.create_items.return_value = {"success":{"0":"NEWI0001"}}
+        paper = dict(self.p, zotero_key="TRASH001")
+        result = push_detailed(self.config, {"collection":"探索"}, [paper], self.db)
+        self.assertEqual((result["new"], result["existing"]), (1,0))
+        self.assertEqual(result["target"]["item_keys"], ["NEWI0001"])
+        self.db.update_article_fields.assert_called_once_with(5,zotero_key="NEWI0001")
+        self.zot.update_item.assert_not_called()
+
+    def test_permanent_delete_relinks_live_doi(self):
+        from pyzotero.zotero_errors import ResourceNotFoundError
+        self.zot.item.side_effect = ResourceNotFoundError("gone")
+        self.zot.items.return_value = [{"data":dict(key="LIVE0001", DOI=self.p["doi"])}]
+        result = push_detailed(self.config, {}, [dict(self.p,zotero_key="GONE0001")],self.db)
+        self.assertEqual(result["existing"],1)
+        self.db.update_article_fields.assert_called_once_with(5,zotero_key="LIVE0001")
+        self.zot.create_items.assert_not_called()
+
+    def test_remove_from_collection_only_refiles(self):
+        self.zot.item.return_value={"data":dict(key="LIVE0001",collections=["OTHER001"])}
+        push(self.config,{"collection":"探索"},[dict(self.p,zotero_key="LIVE0001")],self.db)
+        self.assertEqual(self.zot.update_item.call_args.args[0]["collections"],["OTHER001","COLL0001"])
+        self.zot.create_items.assert_not_called()
 
     def test_partial_failure_and_cache(self):
         self.zot.items.side_effect = RuntimeError("fake-key")
@@ -415,7 +442,8 @@ class ExploreZoteroTests(unittest.TestCase):
         self.local.items["OLDI0002"] = {"collections": []}
         out = push_detailed(self.config, {"collection": "探索"}, [p1, p2], self.db, check_sync=True)
         self.assertIn("部分未完成", out["report"])
-        self.assertEqual(out["target"]["item_keys"], ["NEWI0001", "OLDI0002"])
+        self.assertEqual(out["target"]["item_keys"], ["NEWI0001"])
+        self.assertEqual(out["existing"], 0)
         self.assertEqual(out["target"]["filed_item_keys"], ["NEWI0001"])
         self.assertEqual(out["sync"]["status"], "synced")
 

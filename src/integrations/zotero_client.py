@@ -207,7 +207,7 @@ class ZoteroLocalClient:
                 self._verify_library(obj, uid)
                 data = obj.get("data") or {}
                 k = str(data.get("key") or obj.get("key") or "")
-                if k:
+                if k and not _deleted(obj):
                     colls = [str(c) for c in (data.get("collections") or []) if isinstance(c, str)]
                     found[k] = {"key": k, "collections": colls}
         return found
@@ -241,6 +241,14 @@ def _parse_creators(article: dict) -> list[dict[str, str]]:
             else:
                 creators.append({"creatorType": "author", "lastName": name, "firstName": ""})
     return creators
+
+
+def _doi(value):
+    return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", str(value or "").strip().lower())
+
+
+def _deleted(item):
+    return any(row.get("deleted") in (1, "1", True) for row in (item, item.get("data") or {}))
 
 
 class ZoteroClient:
@@ -299,6 +307,30 @@ class ZoteroClient:
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
 
     # ── 查重 ────────────────────────────────────────────────────
+    def resolve_existing(self, article: dict) -> tuple[Optional[str], Optional[dict]]:
+        """A local key is only a hint. Never create on a failed remote lookup."""
+        from pyzotero.zotero_errors import ResourceNotFoundError
+
+        key = article.get("zotero_key")
+        doi = _doi(article.get("doi"))
+        if key:
+            try:
+                item = self.zot.item(key)
+            except ResourceNotFoundError:
+                pass  # Confirmed 404. A replacement may already exist under another key.
+            except Exception as exc:
+                raise ZoteroError("无法核验原 Zotero 条目，已暂停导入以免重复。") from exc
+            else:
+                if not isinstance(item, dict) or not isinstance(item.get("data"), dict):
+                    raise ZoteroError("Zotero 条目响应无效。")
+                data = item["data"]
+                if (data.get("key") or item.get("key") or key) != key:
+                    raise ZoteroError("Zotero 返回的条目标识不匹配。")
+                remote = _doi(data.get("DOI") or data.get("doi"))
+                if not _deleted(item) and not (doi and remote and doi != remote):
+                    return key, data
+        return self.find_item_by_doi(doi), None
+
     def find_item_by_doi(self, doi: str) -> Optional[str]:
         """按 DOI 查已有条目，返回 item key；Zotero 端幂等的关键。
 
@@ -307,7 +339,7 @@ class ZoteroClient:
         """
         if not doi:
             return None
-        doi = doi.strip().lower()
+        doi = _doi(doi)
         for attempt in range(2):
             try:
                 items = self.zot.everything(self.zot.items(q=doi, qmode="everything", limit=100))
@@ -316,9 +348,13 @@ class ZoteroClient:
                 raise ZoteroError(f"Zotero DOI 查重失败，已中止本次推送: {e}") from e
             for item in items:
                 data = item.get("data", {})
-                remote = str(data.get("DOI") or data.get("doi") or "").strip().lower()
-                if re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", remote) == doi:
-                    return data.get("key") or item.get("key")
+                if _deleted(item) or data.get("itemType") in ("note", "attachment", "annotation"):
+                    continue
+                if _doi(data.get("DOI") or data.get("doi")) == doi:
+                    key = data.get("key") or item.get("key")
+                    if not key:
+                        raise ZoteroError("Zotero 查重结果缺少条目标识。")
+                    return key
             if attempt == 0:
                 import time
                 time.sleep(1.5)  # 等搜索索引跟上
@@ -332,7 +368,7 @@ class ZoteroClient:
     def sync_article(self, article: dict, collection: Optional[str] = None,
                      save_key: Optional[Callable[[str], bool]] = None) -> dict:
         """先保存父条目标识，再按远端子条目补齐笔记/PDF；重试不重建父条目。"""
-        key = article.get("zotero_key") or self.find_item_by_doi(article.get("doi") or "")
+        key, _ = self.resolve_existing(article)
         already = bool(key)
         if not key:
             key = self._create_article(article, collection)

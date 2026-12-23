@@ -87,7 +87,7 @@ const Detail = {
         ${a.score_status === 'failed' ? `<span class="ev-badge ev-unknown" title="${API.esc(a.score_error || '评分失败')}">评分失败·将重试</span>` : ''}
         <a class="ext-link" href="/article/${a.id}" target="_blank">📖 完整阅读页</a>
         ${a.zotero_key
-          ? `<a class="ext-link" href="https://www.zotero.org/users/${Settings._zUserId || '0'}/items/${API.esc(a.zotero_key)}" target="_blank" title="${API.esc(a.zotero_key)}">Zotero ✓</a>`
+          ? `<a class="ext-link" href="https://www.zotero.org/users/${Settings._zUserId || '0'}/items/${API.esc(a.zotero_key)}" target="_blank" title="${API.esc(a.zotero_key)}">Zotero 链接</a><a class="ext-link" onclick="Detail.pushZotero()">核验并重新导入</a>`
           : `<a class="ext-link" onclick="Detail.pushZotero()">推送 Zotero</a>`}
         <label class="small"><input type="checkbox" id="watchSeed" ${Detail.watched ? "checked" : ""} onchange="Detail.toggleWatch(this.checked)" /> 关注新引用</label>
         <a class="ext-link" onclick="Detail.reanalyze('abstract_translation')" title="把原摘要重新翻译为一段中文译文">${a.analysis_status === 'failed' ? '⚠️ 重新翻译摘要' : '🔄 重新翻译摘要'}</a>
@@ -206,7 +206,7 @@ const Detail = {
       if (resp.ok) {
         this.article.zotero_key = resp.key;
         this.render(this.article);
-        alert(resp.already ? "该文献已在 Zotero 中" : "已推送到 Zotero ✓");
+        alert(resp.already ? "Zotero 云端已有此文献。若刚在桌面端删除，请先同步再导入。" : "已推送到 Zotero ✓");
       } else alert(resp.error || "推送失败");
     } catch (e) { alert("推送失败: " + e.message); }
   },

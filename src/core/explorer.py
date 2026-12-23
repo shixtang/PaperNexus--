@@ -9,7 +9,7 @@ import threading
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 
-from core import explore_abstracts, explore_ai, explore_intent, explore_search
+from core import explore_abstracts, explore_ai, explore_read, explore_intent, explore_search
 from utils.explore_ranks import annotate, name_key, ranks, scu_ranks
 from core.db import _compute_title_hash
 
@@ -100,12 +100,13 @@ class Explorer:
         self.library_lock = threading.Lock()
         self.stopped = threading.Event()
         self.abstracts = explore_abstracts.AbstractJobs(self)
+        self.readings = explore_read.ReadJobs(self)
         with self.connection() as db:
             if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='explore_abstracts'"
+                "SELECT 1 FROM sqlite_master WHERE name='explore_readings'"
             ).fetchone():
                 ctx.db._backup_before_migration(db)
-            db.executescript(SCHEMA + explore_abstracts.SCHEMA)
+            db.executescript(SCHEMA + explore_abstracts.SCHEMA + explore_read.SCHEMA)
             db.execute("""UPDATE explorations SET status='error',error='服务重启，请重新检索'
                        WHERE status='running'""")
 
@@ -241,6 +242,7 @@ class Explorer:
                 answer = dict(r)
                 answer["keys"] = json.loads(answer.pop("selection"))
                 result["answers"].append(answer)
+            result["reading"] = self.readings.status(db, eid, version)
             index = ranks(self.ctx.db_path)
             scu = scu_ranks(self.ctx.db_path)
             result["scu_available"] = bool(scu)
@@ -474,10 +476,12 @@ class Explorer:
             return dict(
                 ok=True, message="已删除探索记录" if action == "delete" else "已更新"
             )
-        if action not in ("score", "ask", "save", "zotero", "translate", "abstracts", "translateAbstract"):
+        if action == "readExcel":
+            return explore_read.spreadsheet(self.read(eid, int(data.get("version") or 0)))
+        if action not in ("readBatch", "score", "ask", "save", "zotero", "translate", "abstracts", "translateAbstract"):
             raise ValueError("不支持的操作")
         keys = data.get("keys")
-        limit = {"abstracts": 200, "translateAbstract": 3, "translate": 10, "ask": 20, "score": 20, "zotero": 50, "save": 200}[
+        limit = {"readBatch": 200, "abstracts": 200, "translateAbstract": 3, "translate": 10, "ask": 20, "score": 20, "zotero": 50, "save": 200}[
             action
         ]
         if (
@@ -495,6 +499,8 @@ class Explorer:
         if len(papers) != len(selected):
             raise ValueError("论文与检索版本不匹配，请刷新")
         config = copy.deepcopy(self.ctx.config)
+        if action == "readBatch":
+            return self.readings.start(details, papers, config, data.get("focus"))
         if action == "abstracts":
             return self.abstracts.start(eid, version, papers, config)
         if action == "translateAbstract":

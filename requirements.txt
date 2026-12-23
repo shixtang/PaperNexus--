@@ -12,6 +12,8 @@ PyMuPDF>=1.23.0
 ruamel.yaml>=0.18.6
 pyzotero>=1.5.0
 
+openpyxl>=3.1
+
 # ---- 以下为开发 / 测试依赖（生产部署可忽略；setup.py 不读取本段）----
 pytest>=8.3.5
 build>=1.2
