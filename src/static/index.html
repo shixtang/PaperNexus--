@@ -7,32 +7,44 @@
   <link rel="stylesheet" href="/static/css/style.css" />
   <link rel="stylesheet" href="/static/css/explorer.css" />
   <link rel="stylesheet" href="/static/css/read_view.css" />
+  <link rel="stylesheet" href="/static/css/workspace.css" />
 </head>
 <body>
 <div class="shell">
-  <aside class="sidebar">
-    <div class="brand">
-      <span class="mark">Daily Paper Digest<i>.</i></span>
-      <span class="sub">文献库 · 控制台</span>
+  <button id="menuToggle" aria-label="打开导航" aria-controls="workspaceNav" aria-expanded="false">☰ Daily Paper</button>
+  <div id="menuShade" hidden></div>
+  <aside class="sidebar" id="workspaceNav">
+    <div class="brand"><span class="mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M2 8 16 1l14 7-14 7zM2 12l14 7 14-7v5l-14 7-14-7zM2 21l14 7 14-7v4l-14 7-14-7z"/></svg>Daily Paper</span>
+      <button id="menuClose" aria-label="关闭导航">×</button>
     </div>
-    <nav>
-      <a class="nav-item" data-view="today" id="nav-today"><span class="idx">01</span> 今日精选</a>
-      <a class="nav-item" data-view="explorer" id="nav-explorer" href="#explorer"><span class="idx">02</span> 文献探索</a>
-      <a class="nav-item" data-view="database" id="nav-database"><span class="idx">03</span> 文献库</a>
-      <a class="nav-item" data-view="reading" id="nav-reading"><span class="idx">04</span> 阅读清单</a>
-      <a class="nav-item" data-view="topics" id="nav-topics"><span class="idx">05</span> 研究专题</a>
-      <a class="nav-item" data-view="trends" id="nav-trends"><span class="idx">06</span> 趋势</a>
-      <a class="nav-item" data-view="reports" id="nav-reports"><span class="idx">07</span> 日报与周报</a>
-      <div class="nav-divider"></div>
-      <a class="nav-item nav-secondary" data-view="tracking" id="nav-tracking"><span class="idx">08</span> 追踪</a>
-      <a class="nav-item nav-secondary" data-view="subscriptions" id="nav-subscriptions"><span class="idx">09</span> 订阅管理</a>
-      <a class="nav-item nav-secondary" data-view="tasks" id="nav-tasks"><span class="idx">10</span> 运行任务</a>
-      <a class="nav-item nav-secondary" data-view="settings" id="nav-settings"><span class="idx">11</span> 设置</a>
-      <div class="nav-divider"></div>
-      <button type="button" class="nav-item nav-secondary nav-danger" id="nav-shutdown" onclick="App.shutdownServer()" title="结束当前 Daily Paper Digest 网页服务进程"><span class="idx">⏻</span> 停止服务</button>
+    <nav aria-label="科研工作台">
+      <details open id="dailyNav">
+        <summary>自动化文献日报</summary>
+        <a class="nav-item" data-view="today" id="nav-today" href="#today">日报总览 <span id="navSchedule"></span></a>
+        <a class="nav-item" data-view="subscriptions" id="nav-subscriptions" href="#subscriptions">订阅管理</a>
+        <a class="nav-item" data-view="tracking" id="nav-tracking" href="#tracking">作者与引文追踪</a>
+        <a class="nav-item" data-view="tasks" id="nav-tasks" href="#tasks">采集与评分 <span id="navRun"></span></a>
+        <a class="nav-item" data-view="reports" id="nav-reports" href="#reports">日报与周报</a>
+        <a class="nav-item" data-view="trends" id="nav-trends" href="#trends">文献趋势</a>
+        <a class="nav-item" data-view="delivery" id="nav-delivery" href="#delivery">定时与推送</a>
+      </details>
+      <details open id="exploreNav">
+        <summary>文献探索</summary>
+        <a class="nav-item" data-view="explorer" id="nav-explorer" href="#explorer">新建与历史</a>
+        <a class="nav-item" data-view="papers" href="#papers">文献列表</a>
+        <a class="nav-item" data-view="read-ai" href="#read-ai">AI 统读</a>
+        <div id="recentTopics" aria-label="最近探索"></div>
+      </details>
+      <details open>
+        <summary>我的研究</summary>
+        <a class="nav-item" data-view="database" id="nav-database" href="#database">文献库</a>
+        <a class="nav-item" data-view="reading" id="nav-reading" href="#reading">阅读清单</a>
+        <a class="nav-item" data-view="topics" id="nav-topics" href="#topics">研究专题</a>
+      </details>
     </nav>
     <div class="sidebar-foot">
-      <span class="small muted foot-brand">Daily Paper Digest</span>
+      <a class="nav-item" data-view="settings" id="nav-settings" href="#settings">设置与管理</a>
+      <button type="button" class="nav-item nav-danger" id="nav-shutdown" onclick="App.shutdownServer()">停止服务</button>
     </div>
   </aside>
 
@@ -40,12 +52,25 @@
     <!-- ══ 01 今日精选 ══ -->
     <section class="view" id="view-explorer" hidden></section>
     <section class="view" id="view-today" hidden>
+      <section class="digest-home" aria-label="自动化文献日报">
+        <div class="digest-head">
+          <div><h1>自动化文献日报</h1><p id="digestSchedule">正在读取定时设置…</p></div>
+          <div class="row"><button class="secondary" data-go="delivery">定时与推送</button><button data-go="tasks">运行任务 →</button></div>
+        </div>
+        <div class="digest-flow">
+          <button data-go="subscriptions"><span>01</span><b>订阅采集</b><small id="digestSources">读取中…</small></button>
+          <button data-go="scoring"><span>02</span><b>AI 评分</b><small id="digestScore">读取中…</small></button>
+          <button data-go="reports"><span>03</span><b>生成日报</b><small>查看日报与周报</small></button>
+          <button data-go="delivery"><span>04</span><b>自动推送</b><small id="digestChannels">读取中…</small></button>
+        </div>
+        <div class="digest-last"><span id="digestLast">正在获取任务状态…</span><button data-go="tasks">查看详情 →</button></div>
+      </section>
       <div class="view-head" style="display:flex; justify-content:space-between; align-items:flex-end; gap:16px;">
         <div>
           <h2 id="todayTitle">今日精选</h2>
           <p class="lede">围绕你的研究方向筛选：先读优先，其余快速略过。</p>
         </div>
-        <input id="todayDate" type="date" class="today-date" onchange="Today.load()" />
+        <input id="todayDate" type="date" class="today-date" onchange="Today.load(false)" />
       </div>
 
       <section id="xp-today" class="xp-box" hidden></section>
@@ -414,6 +439,11 @@
         <h2>设置</h2>
         <p class="lede">直接修改配置并写回 config.yaml（保留注释），保存后立即生效，无需重启。</p>
       </div>
+      <div id="dailySettingsBar" hidden>
+        <div class="row"><button class="secondary" data-go="today">← 日报总览</button>
+          <button class="secondary" data-go="delivery">定时调度</button><button class="secondary" data-go="channels">邮件与飞书</button>
+          <button class="secondary" data-go="scoring">方向与评分</button><button data-go="save-settings">前往保存</button></div>
+      </div>
       <div class="settings-grid" id="settingsContent"></div>
       <div class="card">
         <h3>期刊指标</h3>
@@ -468,6 +498,7 @@
 <script src="/static/js/settings.js"></script>
 <script src="/static/js/read_view.js"></script>
 <script src="/static/js/explorer.js"></script>
+<script src="/static/js/workspace.js"></script>
 <script src="/static/js/app.js"></script>
 </body>
 </html>

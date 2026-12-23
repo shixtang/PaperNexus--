@@ -23,6 +23,18 @@ const Explorer = (() => {
   const model = () => btn("settings","模型 API · "+(data.model||"前往设置"));
   let data={}, id=0, version=0, mode="keyword", tab="overview", active=0, filter="", busy=false, timer;
   const selected=new Set();
+  const listFields=["term","journal","rank","scu","flags","sort","min","abstractFilter"];
+  const paperViews=new Map();
+  let route=null;
+  const viewKey=()=>data.item && data.item.id+":"+data.version;
+  function rememberPapers(){
+    if(!$("list")||!data.item)return;
+    const fields=Object.fromEntries(listFields.map(k=>[k,$(k).value]));
+    paperViews.set(viewKey(),{fields,active,top:$("list").scrollTop,panel:$("panel").scrollTop});
+  }
+  function announce(page){
+    root.dispatchEvent(new CustomEvent("explorer:tab",{bubbles:true,detail:page}));
+  }
   let question="",draft=null;
   let syncState=null, syncTimer=null, syncSeq=0;
   const SYNC_POLL_MS=1500, SYNC_TIMEOUT_MS=15000;
@@ -47,6 +59,7 @@ const Explorer = (() => {
     } catch(e) { notice(e.message,true); }
     finally {
       busy=false;
+      if(route)queueMicrotask(load);
       if (data.reading?.running || data.abstract_job?.running || (id?[data.item]:data.items||[]).some(x=>x?.status==="running")) {
         timer=setTimeout(()=>{if(!root.hidden) task(()=>refresh(true),"");},3000);
       }
@@ -62,18 +75,55 @@ const Explorer = (() => {
       if(tab==="papers" && $("list")) redrawPapers();
       return;
     }
-    if(next.version!==data.version || next.item?.id!==data.item?.id){
+    rememberPapers();
+    const changed=next.version!==data.version || next.item?.id!==data.item?.id;
+    if(changed){
       selected.clear(); question=""; active=0;
       readScope=null;readFocus=null;minAI="";readState={};
     }
     data=next;
+    if(changed && id && tab==="reading" && paperViews.has(viewKey()))setReadScope();
     if (id) detail();
     else if(poll && $("history")) historyList();
     else home();
   }
   function load() {
     if (!$("content")) root.innerHTML='<div id="xp-notice" role="status"></div><div id="xp-content"></div><dialog class="xp-dialog" id="xp-modal"></dialog>';
-    task(()=>refresh());
+    if(busy)return;
+    const requested=route;
+    route=null;
+    task(async()=>{
+      if(!requested)return refresh();
+      const {page,target,hit,returning}=requested;
+      if(page==="home")return open(0);
+      if(hit){
+        await open(hit.id,hit.version,"papers");
+        reveal(hit.rank-1);
+        return;
+      }
+      if(id && (!target||target===id) && data.papers?.length){
+        if(returning)await refresh();
+        await action("tab",page);
+        root.scrollIntoView({block:"start"});
+        return;
+      }
+      let next=target;
+      if(!next){
+        const history=await API.get(endpoint);
+        const recent=history.items.filter(x=>!x.archived&&x.count>0)
+          .sort((a,b)=>String(b.updated).localeCompare(String(a.updated))||b.id-a.id);
+        next=recent[0]?.id;
+      }
+      if(!next){
+        await open(0);
+        return "还没有可用的探索结果，请先创建探索。";
+      }
+      await open(next,0,page);
+    });
+  }
+  function navigate(page,target,hit){
+    route={page,target:Number(target)||0,hit,returning:root.hidden};
+    showView("explorer");
   }
   async function open(n,v=0,page="overview") {
     const prev=[id,version,tab];
@@ -83,7 +133,7 @@ const Explorer = (() => {
     try { await refresh(); }
     catch(e) { [id,version,tab]=prev; throw e; }
 
-    root.scrollIntoView();
+    root.scrollIntoView({block:"start"});
   }
   function home() {
     $("content").innerHTML=`<header class="view-head row"><div class="xp-fill"><h2>文献探索</h2>
@@ -146,6 +196,7 @@ const Explorer = (() => {
       },"正在提取 DOI…");
     };
     historyList();
+    announce("home");
   }
   function switchMode(value) {
     mode=value;
@@ -209,6 +260,10 @@ const Explorer = (() => {
       <p class="xp-meta">${esc(r.model)} 生成检索条件。每组至少命中一个词，按检索时可用的题名和摘要判断。后续补查不会改变本版筛选结果。</p></details>`;
   }
   let readState={}, readScope=null, readFocus=null, minAI="";
+  function setReadScope(){
+    readScope=selected.size?new Set(selected):new Set(matches().map(x=>x.p.key));
+    if(readScope.size===data.papers.length)readScope=null;
+  }
   function readPapers(){
     return data.papers.filter(p=>(!readScope||readScope.has(p.key)) && hasAbstract(p)
       && !p.abstract_source?.startsWith("OpenAIRE") && (!minAI || p.ai_score>=Number(minAI)));
@@ -304,6 +359,7 @@ const Explorer = (() => {
   }
   function renderTab(){
     const ps=data.papers;
+    announce(tab);
     $("tabs").innerHTML=tabbar("tab",tabs,tab);
     const body=$("body");
     if(tab==="log"){
@@ -325,20 +381,7 @@ const Explorer = (() => {
     else if(tab==="ai") ai();
     else if(tab==="graph") graph();
   }
-  function journalLine(p){
-    const badges=[];
-    const zone=Number(p.cas_zone);
-    const local=p.metric_source!=="cas2025";
-    if([1,2,3,4].includes(zone)) badges.push(`<span class="xp-badge xp-z${zone}">中科院 ${zone}区</span>`);
-    if(p.cas_top) badges.push('<span class="xp-badge xp-top">TOP</span>');
-    if(/^Q[1-4]$/.test(p.jcr)) badges.push(`<span class="xp-badge xp-jcr">JCR ${esc(p.jcr)}</span>`);
-    if(Number.isFinite(p.impact_factor)) badges.push(`<span class="xp-badge xp-if">IF ${esc(p.impact_factor)}</span>`);
-    if(local && badges.length) badges.push('<span class="xp-meta">本地参考</span>');
-    if(p.scu_grade) badges.unshift(`<span class="xp-badge xp-scu" title="四川大学 · ${esc(p.scu_field||"学科未注明")} · 目录第 ${Number(p.scu_page)} 页">川大 ${esc(p.scu_grade)}</span>`);
-    const tip=local ? "本地期刊指标 · "+date(p.metric_date) : "2025 版 · 中科院大类分区及 Top · JCR 最佳分区与影响因子 · journal-rank-data";
-    return `<div class="xp-publication"><strong>${esc(p.journal||"未提供刊名")}</strong>
-      ${badges.length?`<span class="xp-badges" title="${tip}">${badges.join("")}</span>`:'<span class="xp-badge">分区未匹配</span>'}</div>`;
-  }
+  const journalLine=API.journalLine;
   function rankMatch(p,filter){
     if(!filter)return true;
     if(filter==="top")return p.cas_top;
@@ -378,11 +421,38 @@ const Explorer = (() => {
       <div class="row">${btn("all","全选筛选结果")}${btn("clear","清空选择")}<span class="xp-fill xp-meta" id="xp-count"></span>
       ${btn("tab","AI 统读","reading")}${btn("translate","翻译标题")}${btn("translateAbstract","翻译摘要")}${btn("save","加入文献库")}${btn("zotero","导入 Zotero")}${btn("tab","AI 调研","ai","")}</div>
       <div class="xp-layout"><div class="xp-list" id="xp-list"></div><aside class="xp-panel xp-box" id="xp-panel"></aside></div>`;
-    for(const key of ["term","journal","rank","scu","flags","sort","min","abstractFilter"]) $(key).oninput=renderList;
+    const previous=paperViews.get(viewKey());
+    for(const key of listFields){
+      const field=$(key);
+      if(previous&&!field.disabled){
+        field.value=previous.fields[key];
+        if(field.selectedIndex===-1)field.selectedIndex=0;
+      }
+      field.oninput=renderList;
+    }
+    if(previous)active=previous.active;
     renderList();
+    if(previous){
+      $("list").scrollTop=previous.top;
+      if(active===previous.active)$("panel").scrollTop=previous.panel;
+    }
+  }
+  function reveal(index){
+    if(!data.papers[index])return;
+    if(!matches().some(x=>x.i===index)){
+      // A link from the graph or overview may point outside the current filters.
+      for(const key of listFields){
+        if(key==="term")$(key).value="";
+        else if(key!=="sort")$(key).selectedIndex=0;
+      }
+    }
+    active=index;
+    renderList();
+    $("list").querySelector(".active")?.scrollIntoView({block:"nearest"});
   }
   function matches(){
-    const val=k=>$(k).value;
+    const fields=paperViews.get(viewKey())?.fields;
+    const val=k=>tab==="papers"&&$("list")?$(k).value:fields?.[k]||"";
     const term=val("term").trim().toLowerCase(), journal=val("journal"), rank=val("rank"), flag=val("flags"), sort=val("sort");
     const state=val("abstractFilter"), scu=val("scu");
     const accepts=p=>!state || ({available:hasAbstract(p),missing:!hasAbstract(p),translated:p.abstract_zh,pending:hasAbstract(p)&&!p.abstract_zh})[state];
@@ -806,10 +876,8 @@ const Explorer = (() => {
       case "open":return open(v);
       case "readAll":case "readStart":case "readRetry":case "readMD":case "readExcel":return readingAction(a);
       case "tab":
-        if(v==="reading"&&tab!=="reading"){
-          readScope=selected.size?new Set(selected):tab==="papers"&&$("list")?new Set(matches().map(x=>x.p.key)):null;
-          if(readScope?.size===data.papers.length)readScope=null;
-        }
+        rememberPapers();
+        if(v==="reading"&&tab!=="reading")setReadScope();
         tab=v;renderTab();return;
       case "star":case "archive":{
         const key=a==="star"?"starred":"archived";
@@ -840,9 +908,8 @@ const Explorer = (() => {
         }
         return;
       case "pick":
-        active=Number(v);
-        if(tab!=="papers"){tab="papers"; renderTab(); $("list").querySelector(".active")?.scrollIntoView({block:"nearest"});}
-        else renderList();
+        if(tab!=="papers"){tab="papers";renderTab();reveal(Number(v));}
+        else {active=Number(v);renderList();}
         if(matchMedia("(max-width:1000px)").matches) $("panel").scrollIntoView({block:"start"});
         return;
       case "expand":{
@@ -903,12 +970,6 @@ const Explorer = (() => {
     if(e.target.checked)selected.add(key);else selected.delete(key);
     $("count").textContent=`匹配 ${matches().length} 篇 · 共选 ${selected.size} 篇`;
   });
-  function showHit(hit){
-    if(busy)return;
-    id=hit.id;version=hit.version;tab="papers";active=hit.rank-1;
-    selected.clear();question="";
-    data={version,item:{id}};
-    showView("explorer");
-  }
-  return {load,showHit};
+  return {load,showHit:hit=>navigate("papers",hit.id,hit),
+    openHome:()=>navigate("home"),openReading:id=>navigate("reading",id),openPapers:id=>navigate("papers",id)};
 })();

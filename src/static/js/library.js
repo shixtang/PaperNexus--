@@ -189,17 +189,6 @@ const Library = {
     finally { if (btn) { btn.disabled = false; btn.textContent = "译标题"; } }
   },
 
-  journalMeta(a) {
-    const parts = [];
-    parts.push(API.esc(a.journal || "未知期刊"));
-    if (a.impact_factor != null && a.impact_factor !== "") {
-      parts.push(`IF ${Number(a.impact_factor).toFixed(1)}`);
-    }
-    const zone = API.casZoneLabel(a.cas_zone);
-    if (zone) parts.push(`中科院 ${API.esc(zone)}`);
-    return parts;
-  },
-
   refresh() {
     if (document.getElementById("view-database").hidden) return;
     this.load();
@@ -309,9 +298,7 @@ const Library = {
         <div class="feed-card-head">
           <div class="feed-card-score ${scoreClass}">★ ${score.toFixed(1)}</div>
           <div class="feed-card-meta">
-            <span class="journal-tag">${this.journalMeta(a).map((p, i) =>
-              i === 0 ? p : `<span class="jmetric">${p}</span>`
-            ).join(" ")}</span>
+            ${API.journalLine(a)}
             <span class="topic-tag">${API.esc(a.topic || "未分类")}</span>
             <span class="date-tag">${API.esc(a.pub_date || "")}</span>
             ${this.statusChip(a)}
@@ -366,9 +353,7 @@ const Library = {
           title="${a.starred ? "取消收藏" : "收藏"}">${a.starred ? "★" : "☆"}</button></td>
         <td>${Number(a.relevance || 0).toFixed(1)}</td>
         <td>${API.esc(a.topic || "")}</td>
-        <td>${API.esc(a.journal || "")}${a.impact_factor != null && a.impact_factor !== ""
-          ? `<div class="small muted">IF ${Number(a.impact_factor).toFixed(1)}${API.casZoneLabel(a.cas_zone) ? " · 中科院 " + API.esc(API.casZoneLabel(a.cas_zone)) : ""}</div>`
-          : ""}</td>
+        <td>${API.journalLine(a)}</td>
         <td><span class="title-link" data-id="${a.id}">${
           a.title_zh ? `<div class="title-zh">${API.esc(a.title_zh)}</div>` : ""
         }${API.esc(API.cleanTitle(a.title || ""))}</span></td>

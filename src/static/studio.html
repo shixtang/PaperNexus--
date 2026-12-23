@@ -6,6 +6,12 @@
 <link rel="stylesheet" href="css/studio.css">
 </head>
 <body>
+<script>
+  // The old standalone preview address now leads to the full local app.
+  if (location.origin === "http://127.0.0.1:8091" && location.hash !== "#demo") {
+    location.replace("http://127.0.0.1:8080/");
+  }
+</script>
 <aside id="rail"></aside><div id="shade" data-act="toggle"></div>
 <main><header id="bar"></header><div id="page"></div></main>
 <dialog id="modal"></dialog><div id="toast" role="status"></div>

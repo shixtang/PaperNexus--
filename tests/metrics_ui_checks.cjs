@@ -41,12 +41,15 @@ vm.runInContext(`${trendsSource}\nglobalThis.Trends = Trends;`, context);
   assert.equal(context.API.casZoneLabel(2), '2区');
   assert.equal(context.API.casZoneLabel('4'), '4区');
   assert.equal(context.API.casZoneLabel('Q2'), '');
-  const journal = context.Library.journalMeta({
+  const journal = context.API.journalLine({
     journal: 'Digital Discovery', impact_factor: 7.1, cas_zone: 2,
-  }).join(' ');
+  });
   assert.match(journal, /中科院 2区/);
   assert.doesNotMatch(journal, /Q2/);
 
+  const ranked = context.API.journalLine({journal: "A & B", cas_zone: 1, scu_grade: "A-", scu_page: 12, jcr: "Q1", cas_top: true, metric_source: "cas2025"});
+  for (const label of ["A &amp; B", "中科院 1区", "川大 A-", "JCR Q1", "TOP"]) assert.ok(ranked.includes(label));
+  assert.match(context.API.journalLine({journal:"arXiv"}), /分区未匹配/);
   await context.Trends.load();
   assert.match(elements.get('trendMonthly').innerHTML, /模型相关 1\/2/);
   assert.match(elements.get('trendMonthly').innerHTML, /手动 1/);

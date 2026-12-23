@@ -76,22 +76,16 @@ const VIEW_LOADERS = {
   settings: () => Settings.load(),
 };
 
-function showView(name) {
-  if (name !== "explorer" && location.hash === "#explorer") history.replaceState(null, "", location.pathname + location.search);
-  document.querySelectorAll(".view").forEach((v) => { v.hidden = true; });
+function showView(name, route = name) {
   const target = document.getElementById("view-" + name);
-  if (target) target.hidden = false;
-  document.querySelectorAll(".nav-item[data-view]").forEach((n) => {
-    n.classList.toggle("active", n.dataset.view === name);
-  });
-  const loader = VIEW_LOADERS[name];
-  if (loader) loader();
+  if (!target) return;
+  document.querySelectorAll(".view").forEach(v => { v.hidden = v !== target; });
+  Workspace.change(route);
+  return VIEW_LOADERS[name]?.();
 }
 
 function init() {
-  document.querySelectorAll(".nav-item[data-view]").forEach((n) => {
-    n.addEventListener("click", () => showView(n.dataset.view));
-  });
+  Workspace.init();
   document.getElementById("drawerOverlay").addEventListener("click", () => Detail.close());
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !document.getElementById("articleDrawer").hidden) Detail.close();
@@ -106,7 +100,7 @@ function init() {
   if (location.hash.length > 1 && document.getElementById("view-database")) {
     const params = new URLSearchParams(location.hash.slice(1));
     if (params.has("q")) {
-      showView("database");
+
       document.getElementById("q").value = params.get("q") || "";
       document.getElementById("journal").value = params.get("journal") || "";
       document.getElementById("topic").value = params.get("topic") || "";
@@ -124,7 +118,8 @@ function init() {
     }
   }
 
-  showView(location.hash === "#explorer" ? "explorer" : "today");
+  const hash = location.hash.slice(1);
+  if (!hash.startsWith("digest_version=")) Workspace.go(hash.startsWith("q=") ? "database" : hash || "today");
   Topics.loadTopicOptions();
   App._topicsTimer = setInterval(() => Topics.loadTopicOptions(), 60000);
   Tasks.loadStatus();

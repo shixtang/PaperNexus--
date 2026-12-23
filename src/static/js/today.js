@@ -8,10 +8,11 @@ const Today = {
     // 使用本地日期（toISOString 是 UTC，跨午夜时会与库中 localtime 日期错位一天）
     const d = new Date();
     const local = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    this.localDay = local;
     document.getElementById("todayDate").value = local;
   },
 
-  async load() {
+  async load(fallback = true) {
     const errEl = document.getElementById("todayError");
     errEl.hidden = true;
     let date = document.getElementById("todayDate").value;
@@ -19,10 +20,42 @@ const Today = {
     const highlights = document.getElementById("xp-today");
     highlights.hidden = true;
     const requested = date;
-    highlights.dataset.day = requested;
-    API.get("/api/explore?highlights="+encodeURIComponent(requested)).then(({items})=>{
-      if(highlights.dataset.day!==requested || !items?.length) return;
-      highlights.innerHTML = '<h3>追踪新增 · '+API.esc(requested)+'</h3>';
+    const request = this.request = (this.request || 0) + 1;
+    try {
+      data = await API.get("/api/today?date=" + encodeURIComponent(date));
+      // 跨天/当天未运行时今天为空：自动回退到最近一个有精选的日期（最多回看 7 天）
+      if (request !== this.request) return;
+      if (fallback && requested === this.localDay && (data.total || 0) === 0) {
+        for (let i = 1; i <= 7 && (data.total || 0) === 0; i++) {
+          const d = new Date();
+          d.setDate(d.getDate() - i);
+          const cand = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          data = await API.get("/api/today?date=" + encodeURIComponent(cand));
+          if (request !== this.request) return;
+          if ((data.total || 0) > 0) {
+            date = cand;
+            document.getElementById("todayDate").value = cand;
+          }
+        }
+      }
+      if (!data.total && date === requested) data = {...data, date};
+      this.loadHighlights(date, request);
+      this.previousDate = date !== requested;
+      this.data = data;
+      this.render();
+    } catch (e) {
+      if (request !== this.request) return;
+      errEl.textContent = "今日数据加载失败: " + e.message;
+      errEl.hidden = false;
+    }
+  },
+
+  loadHighlights(date, request) {
+    const highlights = document.getElementById("xp-today");
+    highlights.dataset.day = date;
+    API.get("/api/explore?highlights="+encodeURIComponent(date)).then(({items})=>{
+      if(request!==this.request || highlights.dataset.day!==date || !items?.length) return;
+      highlights.innerHTML = '<h3>追踪新增 · '+API.esc(date)+'</h3>';
       for(const hit of items){
         const b = document.createElement("button");
         b.className="xp-text";
@@ -31,30 +64,9 @@ const Today = {
         highlights.append(b,document.createElement("br"));
       }
       highlights.hidden=false;
-    }).catch(()=>{ if(highlights.dataset.day===requested) {
+    }).catch(()=>{ if(highlights.dataset.day===date) {
       highlights.textContent="暂时无法加载追踪结果"; highlights.hidden=false;
     }});
-    try {
-      data = await API.get("/api/today?date=" + encodeURIComponent(date));
-      // 跨天/当天未运行时今天为空：自动回退到最近一个有精选的日期（最多回看 7 天）
-      if ((data.total || 0) === 0) {
-        for (let i = 1; i <= 7 && (data.total || 0) === 0; i++) {
-          const d = new Date();
-          d.setDate(d.getDate() - i);
-          const cand = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-          data = await API.get("/api/today?date=" + encodeURIComponent(cand));
-          if ((data.total || 0) > 0) {
-            date = cand;
-            document.getElementById("todayDate").value = cand;
-          }
-        }
-      }
-      this.data = data;
-      this.render();
-    } catch (e) {
-      errEl.textContent = "今日数据加载失败: " + e.message;
-      errEl.hidden = false;
-    }
   },
 
   evidenceBadge(a) {
@@ -92,12 +104,12 @@ const Today = {
 
   render() {
     const d = this.data;
-    document.getElementById("todayTitle").textContent = `今日精选 · ${d.date}`;
+    document.getElementById("todayTitle").textContent = `${this.previousDate ? "最近入库" : d.date === this.localDay ? "今日精选" : "文献精选"} · ${d.date}`;
 
     const c = d.counts || {};
     const task = d.task || {};
     document.getElementById("todayOverview").innerHTML = `
-      <div class="today-stat"><b>${d.total}</b><span>今日入库</span></div>
+      <div class="today-stat"><b>${d.total}</b><span>当日入库</span></div>
       <div class="today-stat top"><b>${c.top || 0}</b><span>优先阅读</span></div>
       <div class="today-stat"><b>${c.notable || 0}</b><span>值得关注</span></div>
       <div class="today-stat"><b>${c.browse || 0}</b><span>快速浏览</span></div>
@@ -136,7 +148,7 @@ const Today = {
           <div class="today-card-head">
             <div class="feed-card-score ${score >= 8 ? "high" : "mid"}">★ ${score.toFixed(1)}</div>
             <div class="feed-card-meta">
-              <span class="journal-tag">${API.esc(a.journal || "未知期刊")}</span>
+              ${API.journalLine(a)}
               <span class="topic-tag">${API.esc(a.topic || "未分类")}</span>
               ${this.statusChip(a)}
             </div>
@@ -164,7 +176,7 @@ const Today = {
         row.innerHTML = `
           <span class="small muted">${score ? score.toFixed(1) : "—"}</span>
           <a class="today-row-title" href="/article/${a.id}" target="_blank">${API.esc(API.cleanTitle(a.title || ""))}</a>
-          <span class="journal-tag">${API.esc(a.journal || "")}</span>
+          ${API.journalLine(a)}
           ${a.score_status === "failed" ? '<span class="ev-badge ev-unknown">评分失败·将重试</span>' : holdChip}
         `;
         el.appendChild(row);

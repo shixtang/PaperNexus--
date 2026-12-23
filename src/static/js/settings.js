@@ -563,6 +563,7 @@ const Settings = {
         let msg = `已保存：${(data.changed || []).join(", ")}`;
         if (data.warning) msg += `（注意：${data.warning}）`;
         if (newToken) API.setToken(newToken);
+        if (typeof Workspace !== "undefined") Workspace.overview();
         msgEl.innerHTML = `<span class="ok">${API.esc(msg)}</span>`;
         await this.load();
       } else {

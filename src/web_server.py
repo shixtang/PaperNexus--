@@ -32,6 +32,7 @@ from digest.service import DigestError, DigestService
 from main import (DEFAULT_SCHEDULER_TIMEZONE, get_scheduler_timezone, load_config,
                   load_config_from_obj, run_once, setup_logging, validate_config,
                   validate_scheduler_time, RunBusyError, RunLock)
+from utils.explore_ranks import annotate_articles
 from utils.paths import resolve_against_root, resolve_config_file
 
 logger = logging.getLogger("web")
@@ -408,6 +409,8 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
             item["has_fulltext"] = item.get("evidence_level") == "FULLTEXT"
             page.append(item)
 
+        if page:
+            annotate_articles(page, ctx.db_path, conn)
         journal_rows = conn.execute(
             "SELECT DISTINCT journal FROM articles WHERE journal IS NOT NULL AND journal != '' ORDER BY journal"
         ).fetchall()
@@ -436,6 +439,12 @@ def _today_view(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, Any]:
     """今日精选：按评分分桶（优先阅读 / 值得关注 / 快速浏览）+ 处理中队列。"""
     date = (query.get("date", [""])[0] or "").strip() or datetime.now().strftime("%Y-%m-%d")
     rows = ctx.db.list_articles_by_created_date(date, limit=500)
+    if rows:
+        conn = ctx.connect_db()
+        try:
+            annotate_articles(rows, ctx.db_path, conn)
+        finally:
+            conn.close()
     buckets: dict[str, list[dict[str, Any]]] = {"top": [], "notable": [], "browse": []}
     processing: list[dict[str, Any]] = []
 

@@ -20,6 +20,7 @@ const Tasks = {
       const errors = [s.last_error, stats.score_abort_error, s.digest_error, ...(stats.digest_errors || [])].filter(Boolean);
       const status = s.running ? "running" : (s.last_status || (s.last_error ? "failed" : "idle"));
       const statusText = {running:"运行中", success:"成功", partial:"部分失败", failed:"失败", idle:"空闲"}[status] || status;
+      if (typeof Workspace !== "undefined") Workspace.status(s, statusText);
       const statusClass = status === "success" || status === "running" ? "green" : status === "partial" ? "amber" : status === "failed" ? "red" : "muted";
       box.innerHTML = `
         <span class="badge ${statusClass}">${statusText}</span>
@@ -49,6 +50,7 @@ const Tasks = {
         actions.appendChild(link);
       }
     } catch (error) {
+      if (typeof Workspace !== "undefined") Workspace.status(null);
       box.innerHTML = `<span class="err">状态获取失败：${API.esc(API.errorMessage(error))}</span> <button class="secondary">重试加载</button>`;
       box.querySelector("button").onclick = () => this.loadStatus();
     } finally { this.loading = false; }

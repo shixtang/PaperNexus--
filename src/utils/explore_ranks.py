@@ -108,3 +108,21 @@ def _scu(path, modified):
 def scu_ranks(db_path):
     path = Path(db_path).with_name("scu-ranks.json")
     return _scu(path, path.stat().st_mtime_ns) if path.is_file() else {}
+
+
+def annotate_articles(rows, db_path, conn):
+    """Decorate UI results without changing the journal value used by library filters."""
+    if not rows:
+        return
+    index, scu = ranks(db_path), scu_ranks(db_path)
+    metrics = {
+        name_key(k): m
+        for m in conn.execute("SELECT * FROM journal_metrics")
+        for k in (m["name"], m["full_name"])
+        if k
+    }
+    for row in rows:
+        fields = {"journal": row.get("journal")}
+        annotate(fields, index, metrics, scu)
+        fields.pop("journal")
+        row.update(fields)

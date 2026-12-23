@@ -137,6 +137,22 @@ const API = {
     }[ch]));
   },
 
+  journalLine(p){
+    const esc=API.esc;
+    const badges=[];
+    const zone=Number(p.cas_zone);
+    const local=p.metric_source!=="cas2025";
+    if([1,2,3,4].includes(zone)) badges.push(`<span class="xp-badge xp-z${zone}">中科院 ${zone}区</span>`);
+    if(p.cas_top) badges.push('<span class="xp-badge xp-top">TOP</span>');
+    if(/^Q[1-4]$/.test(p.jcr)) badges.push(`<span class="xp-badge xp-jcr">JCR ${esc(p.jcr)}</span>`);
+    if(Number.isFinite(p.impact_factor)) badges.push(`<span class="xp-badge xp-if">IF ${esc(p.impact_factor)}</span>`);
+    if(local && badges.length) badges.push('<span class="xp-meta">本地参考</span>');
+    if(p.scu_grade) badges.unshift(`<span class="xp-badge xp-scu" title="四川大学 · ${esc(p.scu_field||"学科未注明")} · 目录第 ${Number(p.scu_page)} 页">川大 ${esc(p.scu_grade)}</span>`);
+    const tip=local ? "本地期刊指标 · "+esc(String(p.metric_date||"").slice(0,10)) : "2025 版 · 中科院大类分区及 Top · JCR 最佳分区与影响因子 · journal-rank-data";
+    return `<div class="xp-publication"><strong>${esc(p.journal||"未提供刊名")}</strong>
+      ${badges.length?`<span class="xp-badges" title="${tip}">${badges.join("")}</span>`:'<span class="xp-badge">分区未匹配</span>'}</div>`;
+  },
+
   casZoneLabel(zone) {
     const value = Number(zone);
     return Number.isInteger(value) && value >= 1 && value <= 4 ? `${value}区` : "";

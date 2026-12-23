@@ -9,7 +9,7 @@ function loadToday(extra = {}) {
   }
   const ctx = {document: {getElementById: id => els.get(id),
     createElement: () => ({textContent:'', innerHTML:'', className:'', children: [], appendChild(c){ this.children.push(c); }})},
-    API: {esc: s => String(s), cleanTitle: t => String(t), errorMessage: e => String(e)},
+    API: {journalLine: a => a.journal, esc: s => String(s), cleanTitle: t => String(t), errorMessage: e => String(e)},
     Detail: {}, location: {origin: 'http://127.0.0.1'}, console};
   ctx.data = {date: '2026-09-15', total: 386,
     counts: {top: 12, notable: 13, browse: 100, processing: 261, queued: 45, failed: 143, quarantined: 73},
