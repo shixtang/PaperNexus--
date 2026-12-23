@@ -8,8 +8,10 @@
   <link rel="stylesheet" href="/static/css/explorer.css" />
   <link rel="stylesheet" href="/static/css/read_view.css" />
   <link rel="stylesheet" href="/static/css/workspace.css" />
+  <link rel="stylesheet" href="/static/css/contrast.css" />
 </head>
 <body>
+<a class="skip-link" href="#workspaceMain">跳到主要内容</a>
 <div class="shell">
   <button id="menuToggle" aria-label="打开导航" aria-controls="workspaceNav" aria-expanded="false">☰ Daily Paper</button>
   <div id="menuShade" hidden></div>
@@ -19,7 +21,7 @@
     </div>
     <nav aria-label="科研工作台">
       <details open id="dailyNav">
-        <summary>自动化文献日报</summary>
+        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h13v16H5a2 2 0 0 1-2-2V4z M17 9h4v9a2 2 0 0 1-2 2h-3 M7 9h6 M7 14h6"/></svg>自动化文献日报</summary>
         <a class="nav-item" data-view="today" id="nav-today" href="#today">日报总览 <span id="navSchedule"></span></a>
         <a class="nav-item" data-view="subscriptions" id="nav-subscriptions" href="#subscriptions">订阅管理</a>
         <a class="nav-item" data-view="tracking" id="nav-tracking" href="#tracking">作者与引文追踪</a>
@@ -29,14 +31,14 @@
         <a class="nav-item" data-view="delivery" id="nav-delivery" href="#delivery">定时与推送</a>
       </details>
       <details open id="exploreNav">
-        <summary>文献探索</summary>
+        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6"/></svg>文献探索</summary>
         <a class="nav-item" data-view="explorer" id="nav-explorer" href="#explorer">新建与历史</a>
         <a class="nav-item" data-view="papers" href="#papers">文献列表</a>
         <a class="nav-item" data-view="read-ai" href="#read-ai">AI 统读</a>
         <div id="recentTopics" aria-label="最近探索"></div>
       </details>
       <details open>
-        <summary>我的研究</summary>
+        <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v12H3z"/></svg>我的研究</summary>
         <a class="nav-item" data-view="database" id="nav-database" href="#database">文献库</a>
         <a class="nav-item" data-view="reading" id="nav-reading" href="#reading">阅读清单</a>
         <a class="nav-item" data-view="topics" id="nav-topics" href="#topics">研究专题</a>
@@ -48,14 +50,25 @@
     </div>
   </aside>
 
-  <main>
+  <main id="workspaceMain" tabindex="-1">
     <!-- ══ 01 今日精选 ══ -->
     <section class="view" id="view-explorer" hidden></section>
     <section class="view" id="view-today" hidden>
       <section class="digest-home" aria-label="自动化文献日报">
         <div class="digest-head">
-          <div><h1>自动化文献日报</h1><p id="digestSchedule">正在读取定时设置…</p></div>
-          <div class="row"><button class="secondary" data-go="delivery">定时与推送</button><button data-go="tasks">运行任务 →</button></div>
+          <div class="digest-copy"><div class="digest-kicker" aria-hidden="true">DAILY PAPER DIGEST</div><h1>自动化文献日报</h1><p id="digestSchedule">正在读取定时设置…</p>
+          <div class="row"><button class="secondary" data-go="delivery">定时与推送</button><button data-go="tasks">运行任务 →</button></div></div>
+          <svg class="digest-art" aria-hidden="true" viewBox="0 0 300 166">
+            <rect x="24" y="14" width="155" height="118" rx="7" fill="#005bc4"/>
+            <rect x="102" y="62" width="169" height="98" rx="7" fill="#101010"/>
+            <rect x="60" y="27" width="184" height="121" rx="13" stroke="#ffb300" stroke-width="5" fill="none"/>
+            <rect x="70" y="37" width="164" height="101" rx="5" stroke="#005bc4" stroke-width="3" fill="white"/>
+            <path d="M86 55h57m-57 12h39m-39 12h47" stroke="#111" stroke-width="5"/>
+            <path d="M86 110h52m-52 9h40" stroke="#abb5c2" stroke-width="3"/>
+            <path d="M160 91l21-29 27 14-4 32-33 6zM160 91l44 17-23-46" stroke="#005bc4" stroke-width="2.5" fill="none"/>
+            <g fill="#005bc4"><circle cx="160" cy="91" r="7"/><circle cx="181" cy="62" r="7"/><circle cx="208" cy="76" r="6"/><circle cx="171" cy="114" r="5"/></g>
+            <circle cx="204" cy="108" r="9" fill="#ffb300" stroke="#111" stroke-width="2"/>
+          </svg>
         </div>
         <div class="digest-flow">
           <button data-go="subscriptions"><span>01</span><b>订阅采集</b><small id="digestSources">读取中…</small></button>
@@ -70,7 +83,7 @@
           <h2 id="todayTitle">今日精选</h2>
           <p class="lede">围绕你的研究方向筛选：先读优先，其余快速略过。</p>
         </div>
-        <input id="todayDate" type="date" class="today-date" onchange="Today.load(false)" />
+        <input aria-label="选择入库日期" id="todayDate" type="date" class="today-date" onchange="Today.load(false)" />
       </div>
 
       <section id="xp-today" class="xp-box" hidden></section>
@@ -79,19 +92,19 @@
       <div id="todayError" class="err" style="margin:12px 0;" hidden></div>
 
       <div id="todayTopWrap">
-        <h3 class="bucket-title">🎯 优先阅读</h3>
+        <h3 class="bucket-title">优先阅读</h3>
         <div id="todayTop" class="today-list"></div>
       </div>
       <div id="todayNotableWrap">
-        <h3 class="bucket-title">👍 值得关注</h3>
+        <h3 class="bucket-title">值得关注</h3>
         <div id="todayNotable" class="today-list"></div>
       </div>
       <div id="todayBrowseWrap">
-        <h3 class="bucket-title">👀 快速浏览</h3>
+        <h3 class="bucket-title">快速浏览</h3>
         <div id="todayBrowse" class="today-compact"></div>
       </div>
       <div id="todayProcessingWrap" hidden>
-        <h3 class="bucket-title">⏳ 处理中 / 失败待重试</h3>
+        <h3 class="bucket-title">处理中 / 失败待重试</h3>
         <div id="todayProcessing" class="today-compact"></div>
         <p class="small muted">这些文章尚未完成评分，将在下次运行时自动重试。</p>
       </div>

@@ -108,6 +108,10 @@ const Workspace = (() => {
   }
 
   function init(){
+    document.querySelector(".skip-link").onclick=e=>{
+      e.preventDefault();
+      el("workspaceMain").focus();
+    };
     el("menuToggle").onclick=()=>menu(true);
     el("menuClose").onclick=el("menuShade").onclick=()=>menu(false);
     document.addEventListener("keydown",e=>{if(e.key==="Escape")menu(false)});
