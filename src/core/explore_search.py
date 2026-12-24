@@ -10,16 +10,22 @@ from urllib.parse import quote, unquote
 
 import requests
 
+from core import explore_identity, explore_scope
 from core.rate_limiter import get_domain_limiter
 from integrations import openalex, crossref
 
 _URL = dict(openalex=openalex.OPENALEX_URL, crossref='https://api.crossref.org/works',
             s2='https://api.semanticscholar.org/graph/v1/paper')
+_EXTRA = explore_scope.EXTRA_SOURCES
+_ALL_SOURCES = set(_URL) | set(_EXTRA)
 _OA = ('id,doi,title,publication_year,abstract_inverted_index,referenced_works,is_retracted,'
        'authorships,primary_location,cited_by_count,open_access,type')
 _S2 = 'externalIds,title,venue,year,authors,abstract,citationCount,isOpenAccess,publicationTypes,url'
 _DOI = re.compile(r'\b10\.\d{4,9}/[^\s<>"?#]+', re.I)
 _STOP = set('a an and the in of for with by to at on or from is are as using via through this that we our its these it be was were has have can into their which'.split())
+_MAX_DEEP_REQUESTS = 30
+_MAX_COMPONENT_LOOKUPS = 5
+_PAGE_SIZE = 100
 
 
 def _dois(text):
@@ -47,26 +53,64 @@ def _norm(text):
     return ' '.join(re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', text or '').casefold()))
 
 
+def _stem(w):
+    if len(w) > 4 and w.endswith('ies'):
+        return w[:-3] + 'y'
+    if len(w) > 5 and w.endswith(('ches', 'shes', 'sses', 'xes', 'zes')):
+        return w[:-2]
+    if len(w) > 4 and w.endswith('s') and not w.endswith(('ss', 'is', 'us', 'ics')):
+        return w[:-1]
+    if len(w) > 6 and w.endswith('ing'):
+        base = w[:-3]
+        if len(base) >= 4 and base[-1] == base[-2] and base[-1] not in 'lsz':
+            base = base[:-1]
+        return base
+    if len(w) > 5 and w.endswith('ed') and not w.endswith(('eed', 'ied')):
+        return w[:-2]
+    return w
+
+
 def _tokens(text):
-    return [w[:-1] if len(w) > 4 and w.endswith('s') and not w.endswith(('ss', 'is', 'us')) else w
-            for w in _norm(text).split() if w not in _STOP]
+    return [_stem(w) for w in _norm(text).split() if w not in _STOP]
+
+
+def _raw_issns(values):
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, (list, tuple, set)):
+        return []
+    return explore_scope.normalize_issns(list(values))
 
 
 def _paper(src, w):
+    journal_issns = []
+    component, parent_doi = False, ''
     if src == 'openalex':
+        source = ((w.get('primary_location') or {}).get('source') or {})
+        journal_issns = _raw_issns(source.get('issn'))
         a = openalex._normalize_work(w)
         a.update(authors=', '.join(a['authors']), year=w.get('publication_year'),
                  citations=w.get('cited_by_count'), oa=(w.get('open_access') or {}).get('is_oa'),
                  type=w.get('type'), _id=w.get('id'), _refs=w.get('referenced_works') or [],
                  _related=w.get('related_works') or [])
     elif src == 'crossref':
+        component = explore_identity.is_component_item(w)
+        if component:
+            parent_doi = explore_identity.component_parent(w)
+        raw_issns = list(w.get('ISSN') or [])
+        for entry in w.get('issn-type') or []:
+            if isinstance(entry, dict) and entry.get('value'):
+                raw_issns.append(entry['value'])
+        journal_issns = _raw_issns(raw_issns)
         a = crossref._normalize_item(w)
         date = (w.get('issued') or w.get('published') or {}).get('date-parts') or [[]]
         a.update(year=(date[0] or [0])[0], citations=w.get('is-referenced-by-count'),
                  type='article' if w.get('type') == 'journal-article' else w.get('type'))
     else:
         types = w.get('publicationTypes') or []
-        a = dict(doi=(w.get('externalIds') or {}).get('DOI'), title=w.get('title'), year=w.get('year'),
+        external = w.get('externalIds') or {}
+        journal_issns = _raw_issns(external.get('ISSN') or w.get('ISSN') or [])
+        a = dict(doi=external.get('DOI'), title=w.get('title'), year=w.get('year'),
                  authors=', '.join(x.get('name') or '' for x in w.get('authors') or []),
                  journal=w.get('venue') or '', citations=w.get('citationCount'), url=w.get('url'),
                  abstract=w.get('abstract'), oa=w.get('isOpenAccess'),
@@ -74,15 +118,71 @@ def _paper(src, w):
     a.update(doi=(a.get('doi') or '').lower(), title=(a.get('title') or '').strip(),
              year=int(a.get('year') or 0), abstract=a.get('abstract') or '', type=a.get('type') or '',
              citations=int(a.get('citations') or 0), oa=bool(a.get('oa')), sources=[src],
+             journal_issns=journal_issns,
              shared_refs=0, cites_seed=False, in_seed_refs=False, reason='', score=0)
+    if component:
+        a['_is_component'] = True
+        if parent_doi:
+            a['_parent_doi'] = parent_doi
     if a['doi']:
         a['url'] = 'https://doi.org/' + a['doi']
     elif not re.match(r'^https?://', a.get('url') or '', re.I):
         a['url'] = ''
     if a['abstract']:
-        a.update(abstract_source={'openalex':'OpenAlex','crossref':'Crossref','s2':'Semantic Scholar'}.get(src,src),
+        a.update(abstract_source={'openalex': 'OpenAlex', 'crossref': 'Crossref',
+                                  's2': 'Semantic Scholar'}.get(src, src),
                  abstract_url=a['url'])
     return a
+
+
+def _extra_paper(src, item):
+    raw = dict(item) if isinstance(item, dict) else {}
+    authors = raw.get('authors')
+    if isinstance(authors, (list, tuple)):
+        authors = ', '.join(str(x.get('name') if isinstance(x, dict) else x or '') for x in authors)
+    doi = str(raw.get('doi') or '').lower().strip()
+    journal_issns = _raw_issns(
+        raw.get('journal_issns') or raw.get('issns') or raw.get('issn') or raw.get('ISSN') or [])
+    try:
+        year = int(raw.get('year') or raw.get('publication_year') or 0)
+    except (TypeError, ValueError):
+        year = 0
+    try:
+        citations = int(raw.get('citations', raw.get('citationCount',
+                        raw.get('cited_by_count'))) or 0)
+    except (TypeError, ValueError):
+        citations = 0
+    abstract = str(raw.get('abstract') or '')
+    url = raw.get('url') or ''
+    if doi:
+        url = 'https://doi.org/' + doi
+    elif not re.match(r'^https?://', str(url), re.I):
+        url = ''
+    sources = raw.get('sources')
+    if isinstance(sources, list):
+        sources = list(dict.fromkeys([*[str(x) for x in sources if x], src]))
+    else:
+        sources = [src]
+    a = dict(raw)
+    a.update(doi=doi, title=str(raw.get('title') or '').strip(), year=year,
+             authors=authors if isinstance(authors, str) else str(authors or ''),
+             journal=str(raw.get('journal') or raw.get('venue') or ''),
+             citations=citations, oa=bool(raw.get('oa', raw.get('isOpenAccess'))),
+             abstract=abstract, type=str(raw.get('type') or ''), url=url,
+             journal_issns=journal_issns, sources=sources,
+             shared_refs=raw.get('shared_refs', 0), cites_seed=raw.get('cites_seed', False),
+             in_seed_refs=raw.get('in_seed_refs', False), reason=raw.get('reason', ''),
+             score=raw.get('score', 0))
+    if abstract and not a.get('abstract_source'):
+        a.update(abstract_source={'pubmed': 'PubMed', 'europepmc': 'Europe PMC',
+                                  'arxiv': 'arXiv', 'scopus': 'Elsevier Scopus API'}.get(src, src),
+                 abstract_url=url)
+    return a
+
+
+def _extra_module():
+    from core import explore_extra_sources
+    return explore_extra_sources
 
 
 def _get(source, path, params, api_key):
@@ -116,30 +216,120 @@ def _get(source, path, params, api_key):
                 raise ValueError('连接失败或响应无效') from None
 
 
-def _rank(rows, seed, text):
-    """similar-papers weighting, with monotonic display scaling to 0–10."""
-    vectors = [Counter(_tokens(p['title'])*4 + _tokens(p['abstract'])) for p in [seed or dict(title=text, abstract='')]+rows]
-    df = Counter(t for v in vectors for t in v)
+def _recency_score_delta(year, current_year):
+    """Post-curve score adjustment (0..10 scale) for prefer_recent=True on topical papers.
+    Applied outside exp-saturation so recent 2022-2026 top-relevant papers genuinely surface
+    ahead of 1980s-2000s classics without ever promoting irrelevant papers."""
+    if not year or not current_year:
+        return 0.0
+    if year >= current_year - 2:
+        return 0.90
+    if year >= current_year - 4:
+        return 0.50
+    if year >= current_year - 7:
+        return 0.15
+    if year < current_year - 10:
+        return -0.35
+    return 0.0
+
+
+def _quality_bonus(paper, rank_index, current_year):
+    """Modest, bounded quality signal (0..0.13) for already-topical candidates."""
+    bonus = 0.0
+    if rank_index:
+        from utils.explore_ranks import name_key
+        info = rank_index.get(name_key(paper.get('journal') or ''))
+        if not info:
+            for issn in (paper.get('journal_issns') or paper.get('issns') or []):
+                info = rank_index.get(str(issn).strip()) or rank_index.get(str(issn).strip().upper())
+                if info:
+                    break
+        if isinstance(info, dict):
+            cas = info.get('cas_zone')
+            jcr = str(info.get('jcr') or '').upper()
+            if info.get('cas_top') or cas == 1:
+                bonus += 0.07
+            elif cas == 2 or jcr == 'Q1':
+                bonus += 0.045
+            elif cas == 3 or jcr == 'Q2':
+                bonus += 0.02
+    try:
+        cites = max(0, int(paper.get('citations') or 0))
+    except (TypeError, ValueError):
+        cites = 0
+    if cites > 0:
+        bonus += min(0.04, 0.014 * math.log1p(cites))
+    try:
+        year = int(paper.get('year') or 0)
+    except (TypeError, ValueError):
+        year = 0
+    if year and current_year and year >= current_year - 2:
+        bonus += 0.03
+    return min(0.13, bonus)
+
+
+def _rank(rows, seed, text, *, title_floor=False, query_list=None, db_path='', quality_boost=False, prefer_recent=False):
+    """similar-papers weighting with multi-branch anti-dilution and optional quality/recency signal."""
+    branches = [str(q).strip() for q in (query_list or []) if str(q or '').strip()]
+    if not branches:
+        branches = [str(text or '')]
+    seed_doc = seed or dict(title=text, abstract='')
+    row_vectors = [Counter(_tokens(p['title'])*4 + _tokens(p['abstract'])) for p in rows]
+    branch_raw = [Counter(_tokens(b)*4) for b in branches] if not seed and len(branches) > 1 else [Counter(_tokens(seed_doc['title'])*4 + _tokens(seed_doc['abstract']))]
+    all_vectors = branch_raw + row_vectors
+    df = Counter(t for v in all_vectors for t in v)
+    n_docs = len(all_vectors)
 
     def unit(v):
-        z = {k: math.log1p(n)*(1+math.log((len(vectors)+1)/(df[k]+1))) for k, n in v.items()}
+        z = {k: math.log1p(n)*(1+math.log((n_docs+1)/(df[k]+1))) for k, n in v.items()}
         length = math.hypot(*z.values()) or 1
         return {k: x/length for k, x in z.items()}
 
-    target = unit(vectors[0])
-    terms = set(_tokens(text))
+    targets = [unit(v) for v in branch_raw]
+    branch_term_sets = [set(_tokens(b)) for b in branches if _tokens(b)] or [set(_tokens(text))]
+    all_terms = set().union(*branch_term_sets)
     pairs = [set(_tokens(s)) for s in re.findall(r'\b\w+/\w+\b', unicodedata.normalize('NFKC', text))]
     refs = set(seed.get('_refs', []))
-    for a, vector in zip(rows, vectors[1:]):
-        hits = terms.intersection(_tokens(a['title']))
-        cos = sum(target.get(k, 0)*x for k, x in unit(vector).items())
+
+    rank_index = {}
+    current_year = time.gmtime().tm_year
+    if quality_boost and db_path:
+        try:
+            from utils.explore_ranks import ranks
+            rank_index = ranks(db_path) or {}
+        except Exception:
+            rank_index = {}
+
+    denom = 1.25 if quality_boost else 1.12
+    for a, vector in zip(rows, row_vectors):
+        title_toks = _tokens(a['title'])
+        title_set = set(title_toks)
+        hits = all_terms.intersection(title_set)
+        hit_ratio = max(len(bt & title_set) / max(1, len(bt)) for bt in branch_term_sets)
+        uvec = unit(vector)
+        cos = max((sum(tgt.get(k, 0)*x for k, x in uvec.items()) for tgt in targets), default=0.0)
+        # A longer abstract must not dilute an otherwise identical title match
+        # before the agent chooses its limited set of candidates to inspect.
+        if title_floor and a.get('abstract'):
+            title_vector = unit(Counter(title_toks * 4))
+            tcos = max((sum(tgt.get(k, 0)*x for k, x in title_vector.items()) for tgt in targets), default=0.0)
+            cos = max(cos, tcos)
         links = set(a.get('_refs', []))
         shared = len(links & refs)
         graph = shared / math.sqrt(max(1, len(links)*len(refs)))
         a.update(shared_refs=shared, cites_seed=seed.get('_id') in links, in_seed_refs=a.get('_id') in refs)
-        score = (.45*cos + .4*len(hits)/max(1, len(terms)) + .12*graph +
-                 .03*(a['cites_seed'] or a['in_seed_refs']) + .12*any(len(p)==2 and p <= hits for p in pairs))
-        a['score'] = round(10*(1-math.exp(-3*score))/(1-math.exp(-3*1.12)), 3)
+        q_bonus = _quality_bonus(a, rank_index, current_year) if (quality_boost and (cos > 0.05 or hits)) else 0.0
+        raw_score = (.45*cos + .4*hit_ratio + .12*graph +
+                     .03*(a['cites_seed'] or a['in_seed_refs']) + .12*any(len(p)==2 and p <= hits for p in pairs) +
+                     q_bonus)
+        base_score = 10*(1-math.exp(-3*raw_score))/(1-math.exp(-3*denom))
+        if prefer_recent and (cos > 0.05 or hits) and base_score >= 3.5:
+            try:
+                yr = int(a.get('year') or 0)
+            except (TypeError, ValueError):
+                yr = 0
+            base_score = min(9.99, max(0.0, base_score + _recency_score_delta(yr, current_year)))
+        a['score'] = round(base_score, 3)
         reasons = []
         if hits:
             reasons.append('标题匹配 ' + ', '.join(sorted(hits)[:8]))
@@ -153,7 +343,7 @@ def _rank(rows, seed, text):
     rows.sort(key=lambda x: -x['score'])
 
 
-def search(params: dict) -> dict:
+def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) -> dict:
     mode = params.get('mode', 'keyword')
     query = str(params.get('query') or '').strip()
     focus = str(params.get('focus') or '').strip()
@@ -161,28 +351,112 @@ def search(params: dict) -> dict:
     sources = params.get('sources', ['openalex', 'crossref'])
     kind = params.get('type') or ''
     start, end = (int(params.get(k) or 0) for k in ('year_from', 'year_to'))
-    limit = max(1, min(200, int(params.get('limit') or 50)))
-    if not isinstance(sources, list) or not sources or any(not isinstance(x, str) or x not in _URL for x in sources):
+    deep = params.get('deep') is True
+    prefer_recent = params.get('prefer_recent') is True
+    current_year = time.gmtime().tm_year
+    recent_start = current_year - 4
+    use_recent_pass = bool(
+        prefer_recent
+        and (not start or start < recent_start)
+        and (not end or end >= recent_start)
+    )
+    raw_limit = params.get('limit', 50)
+    if raw_limit is None or raw_limit == '':
+        limit = 0
+    else:
+        limit = max(0, int(raw_limit))
+    unlimited = limit == 0
+    default_pause = 500 if (unlimited or resume_state is not None) else 0
+    raw_pause = params.get('pause_every', default_pause)
+    pause_every = max(0, int(default_pause if raw_pause in (None, '') else raw_pause))
+    default_secs = 120 if (unlimited or resume_state is not None) else 0
+    raw_secs = params.get('pause_seconds', default_secs)
+    pause_seconds = max(0, int(default_secs if raw_secs in (None, '') else raw_secs))
+    if not isinstance(sources, list) or not sources or any(not isinstance(x, str) or x not in _ALL_SOURCES for x in sources):
         raise ValueError('请选择有效数据库')
     if (mode not in ('keyword', 'similar', 'research') or kind not in ('', 'article', 'review')
             or not query or max(map(len, (query, focus, keywords))) > 3000
             or any(y and not 1000 <= y <= 9999 for y in (start, end)) or start and end and start > end):
         raise ValueError('请检查模式、检索词和年份范围')
-    warnings, queries, pool, seed = [], [], [], {}
+    if mode == 'similar' and not any(s in explore_scope.LEGACY_SOURCES for s in sources):
+        raise ValueError('请至少选择 OpenAlex、Crossref 或 Semantic Scholar 中的一项来识别种子论文')
+    warnings, queries, pool, seed, components = [], [], [], {}, []
     successful = 0
     excluded = set()
+    scope = params.get('journal_scope')
+    resolved = explore_scope.resolve_scope(scope, params.get('db_path')) if scope else None
+    issns = list(resolved['issns']) if resolved else []
+    can_oa_push = bool(resolved and len(issns) <= explore_scope.MAX_PUSH_ISSNS
+                       and len('|'.join(issns)) <= 1200)
+    can_cr_push = bool(resolved and len(issns) <= explore_scope.MAX_PUSH_ISSNS
+                       and len(','.join('issn:' + x for x in issns)) <= 1200)
+    if resolved:
+        warnings.extend(resolved['warnings'])
+        if len(issns) > explore_scope.MAX_PUSH_ISSNS and {'pubmed','europepmc'}.intersection(sources):
+            warnings.append('期刊范围较大，PubMed 和 Europe PMC 仅对取回的候选做本地筛选，非全库筛选')
+        if 'openalex' in sources and not can_oa_push:
+            warnings.append('期刊范围较大，OpenAlex 仅对取回的候选做本地筛选（非全库筛选）')
+        if 'crossref' in sources and not can_cr_push:
+            warnings.append('期刊范围较大，Crossref 仅对取回的候选做本地筛选（非全库筛选）')
+        if 's2' in sources:
+            warnings.append('Semantic Scholar 仅对取回的候选做本地筛选（非全库筛选）')
+        if 'arxiv' in sources:
+            warnings.append('arXiv 不支持期刊范围匹配，已跳过')
+    requests_left = int(params['max_requests']) if params.get('max_requests') else None
+    budget_warned = False
+    started_at = time.monotonic()
 
-    def fetch(src, label, path='', single=False, **args):
+    def is_cancelled():
+        return cancel is not None and cancel.is_set()
+
+    def take_budget():
+        nonlocal requests_left, budget_warned
+        if requests_left is None:
+            return True
+        if requests_left <= 0:
+            if not budget_warned:
+                warnings.append('检索达到单次请求上限，已保留已获取结果')
+                budget_warned = True
+            return False
+        requests_left -= 1
+        return True
+
+    def log_query(src, label, path, args):
+        shown = {}
+        for k, v in args.items():
+            if k in ('select', 'fields'):
+                continue
+            if k == 'filter' and isinstance(v, str) and 'issn:' in v:
+                v = re.sub(r'issn:[^,]+', 'issn:<期刊范围>', v)
+            shown[k] = v
+        queries.append(f'{src} · {label} · {path} ' + ' '.join(f'{k}={v}' for k, v in shown.items()))
+
+    def fetch_raw(src, label, path='', single=False, **args):
         nonlocal successful
-        queries.append(f'{src} · {label} · {path} ' + ' '.join(f'{k}={v}' for k, v in args.items() if k not in ('select', 'fields')))
+        if not take_budget():
+            return [], {}
+        log_query(src, label, path, args)
         try:
-            data = _get(src, path, args, params.get('openalex_api_key') if src == 'openalex' else None)
+            raw = _get(src, path, args, params.get('openalex_api_key') if src == 'openalex' else None)
+            meta = {}
             if src == 'crossref':
-                data = data['message']
+                msg = raw['message']
+                if isinstance(msg, dict) and msg.get('next-cursor'):
+                    meta['next_cursor'] = msg['next-cursor']
+                data = msg
+            else:
+                if src == 'openalex' and isinstance(raw, dict):
+                    nc = (raw.get('meta') or {}).get('next_cursor')
+                    if nc:
+                        meta['next_cursor'] = nc
+                data = raw
             items = [data] if single else data[dict(openalex='results', crossref='items', s2='data')[src]]
             out = []
             for item in items:
                 a = _paper(src, item)
+                if a.get('_is_component') or a.get('_parent_doi'):
+                    components.append(a)
+                    continue
                 if item.get('is_retracted'):
                     if a['doi']:
                         excluded.add(a['doi'])
@@ -190,13 +464,57 @@ def search(params: dict) -> dict:
                     out.append(a)
             if label not in ('种子', '题名确认'):
                 successful += 1
-            return out
+            return out, meta
         except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
             error = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(('HTTP ', '本地请求', '连接失败')) else '响应格式错误'
             warnings.append(f'{src} {label}：{error}')
-            return []
+            return [], {}
 
-    n = min(100, max(50, limit))
+    def fetch(src, label, path='', single=False, **args):
+        out, _ = fetch_raw(src, label, path, single=single, **args)
+        return out
+
+    def extra_fetch(src, text, offset, page_size, cursor_state=None, start_override=None):
+        nonlocal successful
+        if resolved and src == 'arxiv':
+            return [], False
+        if src == 'scopus' and not params.get('elsevier_api_key'):
+            msg = 'Scopus 检索需要配置 Elsevier API Key，已跳过'
+            if msg not in warnings:
+                warnings.append(msg)
+            return [], False
+        if not take_budget():
+            return [], False
+        eff_size = min(25, page_size) if src == 'scopus' else page_size
+        eff_start = start_override if start_override is not None else start
+        label = '近5年优先' if start_override is not None else '主题检索'
+        queries.append(f'{src} · {label} · offset={offset} limit={eff_size}')
+        try:
+            extra_kw = {}
+            if src in ('europepmc', 'scopus') and cursor_state is not None:
+                extra_kw['state'] = cursor_state
+            if src == 'scopus':
+                extra_kw['api_key'] = params.get('elsevier_api_key') or ''
+                extra_kw['inst_token'] = params.get('elsevier_inst_token') or ''
+            items, has_more = _extra_module().search_page(
+                src, text, start=eff_start, end=end, kind=kind,
+                offset=offset, limit=eff_size,
+                issns=issns if len(issns) <= explore_scope.MAX_PUSH_ISSNS else [],
+                **extra_kw)
+            out = []
+            for item in items or []:
+                a = _extra_paper(src, item)
+                if a['title']:
+                    out.append(a)
+            successful += 1
+            return out, bool(has_more)
+        except Exception as exc:
+            error = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(('HTTP ', '本地请求', '连接失败', 'Elsevier', '未配置')) else '响应格式错误'
+            warnings.append(f'{src} 主题检索：{error}')
+            return [], False
+
+    n = _PAGE_SIZE if unlimited else min(100, max(50, limit))
+    page_size = _PAGE_SIZE
     oa_filters, cr_filters = [], []
     for year, side, md in [(start, 'from', '-01-01'), (end, 'until', '-12-31')]:
         if year:
@@ -205,36 +523,347 @@ def search(params: dict) -> dict:
             cr_filters.append(f'{side}-pub-date:{year}{md}')
     if kind:
         oa_filters.append('type:'+kind)
+    if resolved and can_oa_push:
+        oa_filters.append('primary_location.source.issn:' + '|'.join(issns))
+    if resolved and can_cr_push:
+        cr_filters.extend('issn:' + x for x in issns)
 
-    def oa(label, filt='', **kw):
-        filters = ','.join(x for x in oa_filters+[filt] if x)
+    def oa(label, filt='', start_override=None, **kw):
+        base = (
+            [f for f in oa_filters if not f.startswith('from_publication_date:')]
+            + [f'from_publication_date:{start_override}-01-01']
+            if start_override is not None
+            else oa_filters
+        )
+        filters = ','.join(x for x in base + [filt] if x)
         if filters:
             kw['filter'] = filters
         return fetch('openalex', label, select=_OA, per_page=100, **kw)
 
-    def lookup(src, text, resolve=False):
-        label = '题名确认' if resolve else '主题检索'
+    def oa_raw(label, filt='', start_override=None, **kw):
+        base = (
+            [f for f in oa_filters if not f.startswith('from_publication_date:')]
+            + [f'from_publication_date:{start_override}-01-01']
+            if start_override is not None
+            else oa_filters
+        )
+        filters = ','.join(x for x in base + [filt] if x)
+        if filters:
+            kw['filter'] = filters
+        return fetch_raw('openalex', label, select=_OA, per_page=100, **kw)
+
+    def cr_filter_str(start_override=None):
+        base = (
+            [f for f in cr_filters if not f.startswith('from-pub-date:')]
+            + [f'from-pub-date:{start_override}-01-01']
+            if start_override is not None
+            else cr_filters
+        )
+        return ','.join(base)
+
+    def lookup(src, text, resolve=False, start_override=None):
+        label = '题名确认' if resolve else ('近5年优先' if start_override is not None else '主题检索')
         if src == 'openalex':
             if resolve:
                 return fetch(src, label, search=text, select=_OA+',related_works', per_page=5)
-            return oa(label, search=text)
+            return oa(label, search=text, start_override=start_override)
         if src == 'crossref':
-            extra = {'filter': ','.join(cr_filters)} if cr_filters and not resolve else {}
+            cr_f = cr_filter_str(start_override)
+            extra = {'filter': cr_f} if cr_f and not resolve else {}
             return fetch(src, label, rows=5 if resolve else n, **{'query.title': text}, **extra)
-        extra = {'year': f'{start or ""}-{end or ""}'} if (start or end) and not resolve else {}
+        eff_start = start_override if start_override is not None else start
+        extra = {'year': f'{eff_start or ""}-{end or ""}'} if (eff_start or end) and not resolve else {}
         return fetch(src, label, '/search', query=text, fields=_S2, limit=5 if resolve else n, **extra)
 
-    def expand():
+    def expand(directions=('cites', 'refs', 'related')):
         if not seed.get('_id'):
             warnings.append('无 OpenAlex 种子记录，仅进行文本检索')
             return
-        pool.extend(oa('引用种子的论文', 'cites:'+seed['_id'].split('/')[-1]))
-        for key, label in [('_refs', '参考文献'), ('_related', '关联论文')]:
+        if 'cites' in directions:
+            pool.extend(oa('引用种子的论文', 'cites:'+seed['_id'].split('/')[-1]))
+        for key, label, direction in [('_refs', '参考文献', 'refs'), ('_related', '关联论文', 'related')]:
+            if direction not in directions:
+                continue
             ids = [x.split('/')[-1] for x in seed[key][:100]]
+            if not ids:
+                if internal_only:
+                    warnings.append(f'种子论文没有{label}记录')
+                continue
             for i in range(0, len(ids), 40):
                 pool.extend(oa(label, 'openalex:'+'|'.join(ids[i:i+40])))
 
-    if mode == 'similar':
+    def _paper_passes(a):
+        if not a.get('title') or a.get('doi') in excluded or explore_identity.excluded(a):
+            return False
+        if resolved and not explore_scope.matches_paper(a, resolved):
+            return False
+        if start and a.get('year', 0) < start:
+            return False
+        if end and not (0 < a.get('year', 0) <= end):
+            return False
+        if kind and a.get('type') != kind:
+            return False
+        return True
+
+    def _paper_key(a):
+        return a.get('doi') or _norm(a.get('title') or '')
+
+    pagination_out = {}
+    has_more_out = False
+    paused_reason = ''
+
+    def collect_paginated(active_sources, texts):
+        nonlocal has_more_out, paused_reason
+        use_oa_cursor = bool(params.get('openalex_api_key'))
+        saved_cursors = (resume_state or {}).get('cursors') or {}
+        existing_keys = set((resume_state or {}).get('existing_keys') or ())
+        existing_count = int((resume_state or {}).get('existing_count') or len(existing_keys))
+        seen_keys = set(existing_keys)
+        for a in pool:
+            if _paper_passes(a):
+                seen_keys.add(_paper_key(a))
+        batch_new = 0
+        raw_fetched = 0
+        streams = []
+        # Promote scopus (returns full abstracts directly) and interleave by query index
+        # so multi-query batches never starve later sources before hitting pause_every.
+        ordered_sources = (
+            (['scopus'] + [s for s in active_sources if s != 'scopus'])
+            if 'scopus' in active_sources
+            else list(active_sources)
+        )
+        def _make_stream_state(sid, src):
+            prev = saved_cursors.get(sid)
+            if isinstance(prev, dict):
+                st = dict(prev)
+                st['cursor_state'] = dict(prev.get('cursor_state') or {})
+                st['seen_fp'] = set()
+                return st
+            return dict(
+                page=1,
+                offset=0,
+                cursor='*' if (src == 'openalex' and use_oa_cursor) or src == 'crossref' else '',
+                use_cursor=(src == 'openalex' and use_oa_cursor) or src == 'crossref',
+                cursor_state={},
+                done=False,
+                seen_fp=set(),
+            )
+
+        if use_recent_pass:
+            # Recent-window streams (last 5 years) run ahead of all-years streams in every batch
+            # so cutting-edge papers stay prioritized across both Batch 1 and continue-loading.
+            for t_idx, text in enumerate(texts):
+                for src in ordered_sources:
+                    if src == 'openalex' and mode == 'similar' and not focus and 'crossref' in sources and pool and resume_state is None:
+                        continue
+                    if resolved and src == 'arxiv':
+                        continue
+                    sid = f'{src}:{t_idx}:recent'
+                    streams.append((sid, src, text, _make_stream_state(sid, src), recent_start, False))
+
+        for t_idx, text in enumerate(texts):
+            for src in ordered_sources:
+                if src == 'openalex' and mode == 'similar' and not focus and 'crossref' in sources and pool and resume_state is None:
+                    continue
+                if resolved and src == 'arxiv':
+                    continue
+                sid = f'{src}:{t_idx}'
+                streams.append((sid, src, text, _make_stream_state(sid, src), None, False))
+
+        # Soft raw-page guard when pause_every > 0 and filters are very selective,
+        # so the user gets a checkpoint instead of waiting silently forever.
+        max_raw_pages = max(20, (pause_every // 25) + 12) if pause_every > 0 else 0
+        pages_this_batch = 0
+        sources_ran_in_batch = set()
+        target_new = 0
+        if resume_state is not None:
+            target_new = pause_every or 500
+        elif limit > 0:
+            target_new = max(1, limit - max(0, len(seen_keys) - existing_count))
+            if pause_every > 0:
+                target_new = min(target_new, pause_every)
+        elif pause_every > 0:
+            target_new = pause_every
+
+        def _all_sources_sampled():
+            return all(st['done'] or s in sources_ran_in_batch for _, s, _, st, _, _ in streams)
+
+        while any(not st['done'] for _, _, _, st, _, _ in streams):
+            progressed = False
+            for sid, src, text, st, start_ov, one_shot in streams:
+                if st['done']:
+                    continue
+                # Scopus COMPLETE returns max 25 items/page vs 100 for OpenAlex/Crossref;
+                # pull up to 3 sub-pages (75 items; 2 for one-shot recent) per turn for balanced share.
+                max_sc = 2 if one_shot else 3
+                subpages = (
+                    (max(1, min(max_sc, math.ceil(target_new / 25))) if target_new > 0 else max_sc)
+                    if src == 'scopus'
+                    else 1
+                )
+                req_label = '近5年优先' if start_ov is not None else '主题检索'
+                for _ in range(subpages):
+                    if st['done']:
+                        break
+                    if is_cancelled():
+                        paused_reason = 'stopped'
+                        break
+                    if pause_seconds > 0 and pages_this_batch > 0 and (time.monotonic() - started_at) >= pause_seconds:
+                        paused_reason = 'checkpoint_time'
+                        break
+                    if target_new > 0 and batch_new >= target_new and _all_sources_sampled():
+                        paused_reason = 'checkpoint_count' if (unlimited or resume_state is not None or (pause_every > 0 and target_new == pause_every and (limit == 0 or existing_count + batch_new < limit))) else 'limit_reached'
+                        break
+                    if max_raw_pages > 0 and pages_this_batch >= max_raw_pages and _all_sources_sampled():
+                        paused_reason = 'checkpoint_count'
+                        break
+
+                    before_warn = len(warnings)
+                    items = []
+                    meta = {}
+                    source_has_more = False
+                    if src in _EXTRA:
+                        step = min(25, page_size) if src == 'scopus' else page_size
+                        items, source_has_more = extra_fetch(src, text, st['offset'], step, st['cursor_state'], start_override=start_ov)
+                        if len(warnings) > before_warn or (not items and not source_has_more):
+                            st['done'] = True
+                        else:
+                            st['offset'] += step
+                            if not source_has_more:
+                                st['done'] = True
+                    elif src == 'openalex':
+                        if st.get('use_cursor'):
+                            items, meta = oa_raw(req_label, search=text, start_override=start_ov, cursor=st['cursor'])
+                            if len(warnings) > before_warn or not items:
+                                st['done'] = True
+                            else:
+                                nc = meta.get('next_cursor') or ''
+                                if nc and nc != st['cursor'] and len(items) >= page_size:
+                                    st['cursor'] = nc
+                                else:
+                                    st['done'] = True
+                        else:
+                            items, meta = oa_raw(req_label, search=text, start_override=start_ov, page=st['page'])
+                            if len(warnings) > before_warn or not items:
+                                st['done'] = True
+                            else:
+                                st['page'] += 1
+                                if len(items) < page_size:
+                                    st['done'] = True
+                                elif st['page'] > 100:
+                                    st['done'] = True
+                                    warnings.append('OpenAlex 无 API Key 时页码翻页上限为 10000 篇；配置免费 OpenAlex Key 后可启用游标继续全量翻页')
+                    elif src == 'crossref':
+                        cr_f = cr_filter_str(start_ov)
+                        extra = {'filter': cr_f} if cr_f else {}
+                        if st.get('use_cursor'):
+                            items, meta = fetch_raw(src, req_label, rows=page_size, cursor=st['cursor'], **{'query.title': text}, **extra)
+                            if len(warnings) > before_warn or not items:
+                                st['done'] = True
+                            else:
+                                nc = meta.get('next_cursor') or ''
+                                if nc and nc != st['cursor'] and len(items) >= page_size:
+                                    st['cursor'] = nc
+                                elif not nc and len(items) >= page_size:
+                                    # Mock/legacy response without next-cursor: fall back to offset
+                                    st['use_cursor'] = False
+                                    st['offset'] += page_size
+                                else:
+                                    st['done'] = True
+                        else:
+                            items, _ = fetch_raw(src, req_label, rows=page_size, offset=st['offset'], **{'query.title': text}, **extra)
+                            if len(warnings) > before_warn or not items:
+                                st['done'] = True
+                            else:
+                                st['offset'] += page_size
+                                if len(items) < page_size or st['offset'] >= 10000:
+                                    st['done'] = True
+                    else:
+                        eff_s = start_ov if start_ov is not None else start
+                        extra = {'year': f'{eff_s or ""}-{end or ""}'} if (eff_s or end) else {}
+                        items, _ = fetch_raw(src, req_label, '/search', query=text, fields=_S2, limit=page_size, offset=st['offset'], **extra)
+                        if len(warnings) > before_warn or not items:
+                            st['done'] = True
+                        else:
+                            st['offset'] += page_size
+                            if len(items) < page_size or st['offset'] >= 1000:
+                                st['done'] = True
+
+                    pages_this_batch += 1
+                    sources_ran_in_batch.add(src)
+                    progressed = True
+                    if items:
+                        fp = tuple(a.get('doi') or a.get('_id') or _norm(a['title']) for a in items)
+                        if fp in st['seen_fp']:
+                            st['done'] = True
+                        else:
+                            st['seen_fp'].add(fp)
+                            raw_fetched += len(items)
+                            pool.extend(items)
+                            for a in items:
+                                if _paper_passes(a):
+                                    k = _paper_key(a)
+                                    if k and k not in seen_keys:
+                                        seen_keys.add(k)
+                                        batch_new += 1
+                    if progress_cb is not None:
+                        try:
+                            progress_cb(raw_fetched, len(seen_keys), src, any(not s[3]['done'] for s in streams))
+                        except Exception:
+                            pass
+                    if target_new > 0 and batch_new >= target_new and _all_sources_sampled():
+                        paused_reason = 'checkpoint_count' if (unlimited or resume_state is not None or (pause_every > 0 and target_new == pause_every and (limit == 0 or existing_count + batch_new < limit))) else 'limit_reached'
+                        break
+                    if pause_seconds > 0 and (time.monotonic() - started_at) >= pause_seconds:
+                        paused_reason = 'checkpoint_time'
+                        break
+                    if is_cancelled():
+                        paused_reason = 'stopped'
+                        break
+                if one_shot and not paused_reason:
+                    st['done'] = True
+                if paused_reason:
+                    break
+            if paused_reason or not progressed:
+                break
+
+        has_more_out = any(not st['done'] for _, _, _, st, _, _ in streams)
+        if not has_more_out:
+            paused_reason = ''
+        for sid, _, _, st, _, _ in streams:
+            pagination_out[sid] = dict(
+                page=st.get('page', 1),
+                offset=st.get('offset', 0),
+                cursor=st.get('cursor', ''),
+                use_cursor=bool(st.get('use_cursor')),
+                cursor_state=dict(st.get('cursor_state') or {}),
+                done=bool(st.get('done')),
+            )
+
+    internal_seed = params.get('internal_seed')
+    internal_only = False
+    if internal_seed is not None:
+        if not isinstance(internal_seed, dict) or set(internal_seed) - {'doi', 'direction'}:
+            raise ValueError('无效的种子参数')
+        direction = internal_seed.get('direction')
+        doi = str(internal_seed.get('doi') or '').strip().lower()
+        if (direction not in ('cites', 'references')
+                or not re.fullmatch(r'10\.\d{4,9}/[^\s<>"?#]+', doi)
+                or len(doi) > 250 or any(c.isspace() for c in doi)):
+            raise ValueError('无效的种子参数')
+        if 'openalex' not in sources:
+            raise ValueError('引用扩展需要选择 OpenAlex 来源')
+        matches = fetch('openalex', '种子', '/doi:' + quote(doi, safe='/'), True,
+                        select=_OA + ',related_works')
+        match = next((a for a in matches if a['doi'] == doi), None)
+        if not match:
+            raise ValueError('无法确认种子论文。' + ' '.join(warnings))
+        seed = match
+        keywords = seed['title'] or keywords
+        internal_only = True
+        expand(('cites',) if direction == 'cites' else ('refs',))
+
+    if mode == 'similar' and not internal_only and resume_state is None:
         found = _dois(query)
         if len(found) > 1:
             raise ValueError('请提供单篇论文的 DOI')
@@ -257,35 +886,118 @@ def search(params: dict) -> dict:
             raise ValueError('无法确认种子，请核对 DOI 或完整题名。' + ' '.join(warnings))
         keywords = focus or seed['title']
         expand()
-    for src in _URL:
-        if src not in sources:
-            continue
-        if src == 'openalex' and mode == 'similar' and not focus and 'crossref' in sources and pool:
-            continue
-        items = lookup(src, keywords)
-        for alternative in params.get("extra_queries", []):
-            items.extend(lookup(src, alternative))
-        if src == 'crossref' and mode == 'similar' and 'openalex' in sources:
-            ids = [a['doi'] for a in items if a['doi'] and not re.search(r'[,|]', a['doi'])]
-            for i in range(0, len(ids), 40):
-                pool.extend(oa('题名补全', 'doi:'+'|'.join(ids[i:i+40])))
-        pool.extend(items)
-    if not successful:
+    if not internal_only:
+        texts = [keywords, *params.get('extra_queries', [])]
+        use_paginated = deep or unlimited or limit > page_size or resume_state is not None
+        if use_paginated:
+            active_sources = [s for s in sources if not (resolved and s == 'arxiv')]
+            collect_paginated(active_sources, texts)
+        else:
+            for src in list(_URL) + list(_EXTRA):
+                if src not in sources:
+                    continue
+                if src == 'openalex' and mode == 'similar' and not focus and 'crossref' in sources and pool:
+                    continue
+                if src in _EXTRA:
+                    if resolved and src == 'arxiv':
+                        continue
+                    items = []
+                    if use_recent_pass:
+                        if src == 'scopus':
+                            sc_state = {}
+                            for p_idx in range(min(2, max(1, math.ceil(n / 25)))):
+                                more, has_more = extra_fetch(src, keywords, p_idx * 25, 25, sc_state, start_override=recent_start)
+                                items.extend(more)
+                                if not has_more or not more:
+                                    break
+                        else:
+                            more, _ = extra_fetch(src, keywords, 0, n, start_override=recent_start)
+                            items.extend(more)
+                    for qtext in [keywords, *params.get('extra_queries', [])]:
+                        if src == 'scopus':
+                            sc_pages = max(1, min(3, math.ceil(n / 25)))
+                            sc_state = {}
+                            for p_idx in range(sc_pages):
+                                more, has_more = extra_fetch(src, qtext, p_idx * 25, 25, sc_state)
+                                items.extend(more)
+                                if not has_more or not more:
+                                    break
+                        else:
+                            more, _ = extra_fetch(src, qtext, 0, n)
+                            items.extend(more)
+                else:
+                    items = []
+                    if use_recent_pass:
+                        items.extend(lookup(src, keywords, start_override=recent_start))
+                    items.extend(lookup(src, keywords))
+                    for alternative in params.get('extra_queries', []):
+                        items.extend(lookup(src, alternative))
+                if src == 'crossref' and mode == 'similar' and 'openalex' in sources:
+                    ids = [a['doi'] for a in items if a['doi'] and not re.search(r'[,|]', a['doi'])]
+                    for i in range(0, len(ids), 40):
+                        pool.extend(oa('题名补全', 'doi:'+'|'.join(ids[i:i+40])))
+                pool.extend(items)
+    if not successful and not internal_only and resume_state is None and not is_cancelled():
         raise ValueError('检索失败。' + ' '.join(warnings))
-    if mode == 'research' and 'openalex' in sources:
+    if components:
+        by_doi = {a['doi']: a for a in pool if a.get('doi')}
+        tried, skipped = set(), 0
+        for comp in list(components):
+            parent = comp.get('_parent_doi') or ''
+            if not parent:
+                skipped += 1
+                continue
+            if parent in by_doi:
+                continue
+            if parent in tried:
+                skipped += 1
+                continue
+            if len(tried) >= _MAX_COMPONENT_LOOKUPS:
+                skipped += 1
+                if '附件父论文回查达到上限，已跳过部分附件' not in warnings:
+                    warnings.append('附件父论文回查达到上限，已跳过部分附件')
+                continue
+            tried.add(parent)
+            found = fetch(
+                'crossref', '附件正文', '/' + quote(parent, safe='/'), True
+            )
+            parent_paper = next(
+                (
+                    a
+                    for a in found
+                    if a.get('doi') == parent
+                    and not a.get('_is_component')
+                    and not a.get('_parent_doi')
+                ),
+                None,
+            )
+            if parent_paper:
+                if parent not in by_doi:
+                    pool.append(parent_paper)
+                    by_doi[parent] = parent_paper
+            else:
+                skipped += 1
+        if skipped and '部分附件无法回查正文，已跳过' not in warnings:
+            warnings.append('部分附件无法回查正文，已跳过')
+    if resolved:
+        pool = [a for a in pool if explore_scope.matches_paper(a, resolved)]
+    if mode == 'research' and not internal_only and resume_state is None and 'openalex' in sources and not is_cancelled():
         # Expand the strongest topical result, keeping it in the results as well.
         candidates = [a for a in pool if a.get('_id')]
         if candidates:
             _rank(candidates, {}, keywords)
             seed = candidates[0].copy()
             expand()
+            if resolved:
+                pool = [a for a in pool if explore_scope.matches_paper(a, resolved)]
     rows, by_doi, by_title = [], {}, {}
     for a in pool:
         title, doi = _norm(a['title']), a['doi']
-        if (not title or doi in excluded or (mode == 'similar' and
-                (title == _norm(seed['title']) or doi and doi == seed['doi']))):
+        if (not title or doi in excluded or explore_identity.excluded(a)
+                or (mode == 'similar' and
+                    (title == _norm(seed['title']) or doi and doi == seed['doi']))):
             continue
-        old = by_doi.get(doi) or by_title.get(title)
+        old = by_doi.get(doi) if doi else by_title.get(title)
         if old:
             for key, value in a.items():
                 if not old.get(key):
@@ -303,8 +1015,24 @@ def search(params: dict) -> dict:
             and (not kind or a['type'] == kind)]
     if kind == 'review' and 'crossref' in sources:
         warnings.append('Crossref 期刊元数据未细分综述，仅保留其他来源明确标注的综述')
-    _rank(rows, seed, ' '.join([keywords, *params.get('extra_queries', [])]))
+    all_q = [keywords, *params.get('extra_queries', [])]
+    _rank(
+        rows,
+        seed,
+        ' '.join(all_q),
+        title_floor=not seed and (params.get('agent') is True or 'extra_queries' in params),
+        query_list=all_q,
+        db_path=str(params.get('db_path') or ''),
+        quality_boost=bool(params.get('agent') is True or 'extra_queries' in params),
+        prefer_recent=prefer_recent,
+    )
     for a in rows+[seed]:
-        for k in ('_id', '_refs', '_related'):
+        for k in ('_id', '_refs', '_related', '_parent_doi', '_is_component'):
             a.pop(k, None)
-    return dict(seed=seed, papers=rows if "extra_queries" in params else rows[:limit], total=len(rows), queries=queries, warnings=warnings)
+    out_papers = rows if ('extra_queries' in params or unlimited or resume_state is not None) else rows[:limit]
+    result = dict(seed=seed, papers=out_papers,
+                  total=len(rows), queries=queries, warnings=warnings,
+                  pagination=pagination_out, has_more=has_more_out, paused_reason=paused_reason)
+    if params.get('agent') is True:
+        result['pool'] = rows
+    return result

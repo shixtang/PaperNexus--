@@ -30,6 +30,7 @@ setup(
     include_package_data=False,
     package_data={
         "utils": ["journal_catalog.json.gz"],
+        "core": ["research/SKILL.md"],
         "webassets": ["*.html", "*.ico", "css/*", "js/*"],
         "dpd_resources": ["config_template.yaml"],
     },

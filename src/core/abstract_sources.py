@@ -8,7 +8,42 @@ import requests
 
 from core.explore_search import _get
 from core.rate_limiter import get_domain_limiter
-from integrations import crossref, openalex
+from integrations import crossref, elsevier, openalex
+
+
+_TERMINAL_PUNCT = (".", "!", "?", "。", "！", "？", ")", "]", '"', "'", "”", "’")
+
+
+def _clearly_truncated(text):
+    """元数据层/探索层的截断识别，不得误伤短测试桩（"one two"、"Text"）。"""
+    t = (text or "").strip()
+    if not t:
+        return True
+    if t.endswith(("...", "…", ". . .")):
+        return True
+    words = t.split()
+    if words and len(words[-1]) > 40:
+        return True
+    if len(t) >= 80 and not t.endswith(_TERMINAL_PUNCT):
+        return True
+    return False
+
+
+def _is_better_abstract(new_text, old_text):
+    """new_text 是否优于 old_text（旧为空/截断时替换，绝不因同样完整而替换）。"""
+    new_text = (new_text or "").strip()
+    old_text = (old_text or "").strip()
+    if not new_text:
+        return False
+    if not old_text:
+        return True
+    new_trunc = _clearly_truncated(new_text)
+    old_trunc = _clearly_truncated(old_text)
+    if old_trunc and not new_trunc:
+        return True
+    if old_trunc and new_trunc and len(new_text) > len(old_text):
+        return True
+    return False
 
 
 def _doi(value):
@@ -109,9 +144,11 @@ def _batch(source, batch, output, key):
         if not isinstance(ids, dict):
             continue
         doi = _doi(ids.get("doi") or ids.get("DOI"))
-        if doi not in batch or output[doi]["abstract"]:
+        if doi not in batch:
             continue
         entry = output[doi]
+        if entry["abstract"] and not _clearly_truncated(entry["abstract"]):
+            continue
         try:
             if source == "OpenAlex":
                 if record.get("is_retracted"):
@@ -136,13 +173,15 @@ def _batch(source, batch, output, key):
                 "n/a",
                 "[removed]",
             }:
-                entry.update(abstract=text, abstract_source=source, abstract_url=url)
+                if _is_better_abstract(text, entry["abstract"]):
+                    entry.update(abstract=text, abstract_source=source, abstract_url=url)
         except (ValueError, TypeError, KeyError, AttributeError, IndexError):
             entry["errors"].append(f"{source} 响应格式错误")
 
 
 def lookup(papers, config):
     """Return only candidates without abstracts. No storage or model calls."""
+    config = config or {}
     output = {}
     for p in papers:
         doi = _doi(p.get("doi"))
@@ -155,7 +194,8 @@ def lookup(papers, config):
         pending = [
             d
             for d, item in output.items()
-            if not item["abstract"] and "OpenAlex 已撤稿" not in item["errors"]
+            if (not item["abstract"] or _clearly_truncated(item["abstract"]))
+            and "OpenAlex 已撤稿" not in item["errors"]
         ]
         batch = []
         for doi in pending:
@@ -170,4 +210,23 @@ def lookup(papers, config):
             batch.append(doi)
         if batch:
             _batch(source, batch, output, key)
+
+    # 免费源之后接入 Elsevier：仅对有 Key、Elsevier DOI、未撤稿且仍缺/截断摘要的条目
+    els_key = elsevier.api_key(config)
+    if els_key:
+        els_inst = elsevier.inst_token(config)
+        for doi, entry in output.items():
+            if "OpenAlex 已撤稿" in entry["errors"]:
+                continue
+            if not elsevier.is_elsevier_doi(doi):
+                continue
+            if entry["abstract"] and not _clearly_truncated(entry["abstract"]):
+                continue
+            hit = elsevier.fetch_abstract(doi, els_key, els_inst)
+            if _is_better_abstract(hit["abstract"], entry["abstract"]):
+                entry["abstract"] = hit["abstract"]
+                entry["abstract_source"] = hit["abstract_source"]
+                entry["abstract_url"] = hit["abstract_url"]
+            elif hit["error"]:
+                entry["errors"].append(hit["error"])
     return output

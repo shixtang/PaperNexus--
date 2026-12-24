@@ -150,6 +150,16 @@ def _apply_env_overrides(cfg: dict) -> dict:
         cfg.setdefault("openalex", {})["api_key"] = env_openalex_key
         logger.info("已从环境变量 OPENALEX_API_KEY 读取 OpenAlex API Key")
 
+    # Elsevier API Key / Insttoken：优先读取环境变量（配置位于 elsevier 下）
+    env_els_key = os.environ.get("ELSEVIER_API_KEY")
+    if env_els_key:
+        cfg.setdefault("elsevier", {})["api_key"] = env_els_key
+        logger.info("已从环境变量 ELSEVIER_API_KEY 读取 Elsevier API Key")
+    env_els_inst = os.environ.get("ELSEVIER_INST_TOKEN")
+    if env_els_inst:
+        cfg.setdefault("elsevier", {})["inst_token"] = env_els_inst
+        logger.info("已从环境变量 ELSEVIER_INST_TOKEN 读取 Elsevier Insttoken")
+
     # Feishu Webhook：优先读取环境变量 FEISHU_WEBHOOK_URL（配置位于 output.feishu 下）
     env_feishu = os.environ.get("FEISHU_WEBHOOK_URL")
     if env_feishu:
@@ -763,14 +773,31 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
                 if not a.get("doi"):
                     continue
                 abs_txt = (a.get("abstract") or "").strip()
-                if abs_txt and not looks_truncated_abstract(abs_txt):
+                if abs_txt and not looks_truncated_abstract(abs_txt) and len(abs_txt) >= 500:
                     continue
                 try:
-                    completed = get_dedup_abstract(a["doi"], email=unpaywall_email)
+                    completed = get_dedup_abstract(
+                        a["doi"], email=unpaywall_email, config=config
+                    )
                 except Exception as e:
                     logger.debug(f"  摘要补全查询失败 ({a['doi']}): {e}")
                     completed = None
-                if completed and len(completed) > len(abs_txt):
+                better = bool(completed) and (
+                    not abs_txt
+                    or (
+                        looks_truncated_abstract(abs_txt)
+                        and (
+                            not looks_truncated_abstract(completed)
+                            or len(completed) > len(abs_txt)
+                        )
+                    )
+                    or (
+                        not looks_truncated_abstract(abs_txt)
+                        and not looks_truncated_abstract(completed)
+                        and len(completed) > len(abs_txt)
+                    )
+                )
+                if better:
                     a["abstract"] = completed
                     db.update_article_fields(a["id"], abstract=completed)
                     stats["abstract_completed"] += 1

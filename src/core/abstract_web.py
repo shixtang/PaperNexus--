@@ -16,13 +16,55 @@ from core.rate_limiter import get_domain_limiter
 from fetchers.oa_fetcher import looks_truncated_abstract
 
 _PDF_LOCK = threading.Lock()
+_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_TRUSTED_PUBLISHER_HOSTS = frozenset(
+    {
+        "doi.org",
+        "dx.doi.org",
+        "linkinghub.elsevier.com",
+        "www.sciencedirect.com",
+        "pubs.acs.org",
+        "pubs.rsc.org",
+        "link.springer.com",
+        "onlinelibrary.wiley.com",
+        "www.nature.com",
+        "science.org",
+        "www.science.org",
+        "www.tandfonline.com",
+        "ieeexplore.ieee.org",
+        "dl.acm.org",
+        "www.mdpi.com",
+        "academic.oup.com",
+        "www.cell.com",
+        "www.jbc.org",
+        "www.pnas.org",
+        "pubs.aip.org",
+        "www.frontiersin.org",
+        "journals.plos.org",
+    }
+)
+_PII_PATTERN = re.compile(
+    r"S(?:[0-9]{4}-[0-9]{4}\([0-9]{2}\)[0-9]{5}-[0-9A-Z]|[0-9A-Z]{10,24})"
+)
 
 
 class Unavailable(Exception):
     pass
 
 
-def _download(url, limit):
+def _elsevier_canonical(parts, host):
+    if host != "linkinghub.elsevier.com":
+        return None
+    match = re.fullmatch(r"/retrieve/pii/([^/]+)/?", parts.path)
+    if not match or not _PII_PATTERN.fullmatch(match[1]):
+        return None
+    return (
+        "https://www.sciencedirect.com/science/article/abs/pii/"
+        + quote(match[1], safe="()-")
+    )
+
+
+def _download(url, limit, trusted_hosts=None):
     deadline = time.monotonic() + 20
     for _ in range(6):
         parts = urlsplit(url)
@@ -35,13 +77,36 @@ def _download(url, limit):
             or "\\" in url
         ):
             raise Unavailable("链接不受支持")
-        host = parts.hostname.encode("idna").decode("ascii")
+        try:
+            host = parts.hostname.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise Unavailable("链接不受支持")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise Unavailable("链接不受支持")
+        if trusted_hosts is not None and host in trusted_hosts:
+            canonical = _elsevier_canonical(parts, host)
+            if canonical:
+                url = canonical
+                parts = urlsplit(url)
+                host = parts.hostname
+                if host not in trusted_hosts:
+                    raise Unavailable("链接不受支持")
         addresses = [
             ipaddress.ip_address(x[4][0])
             for x in socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
         ]
-        if not addresses or any(
-            not ip.is_global or ip.is_multicast or ip.is_reserved for ip in addresses
+        if not addresses:
+            raise Unavailable("地址非公网")
+        # A TUN resolver may synthesize A records but return public AAAA records.
+        allow_fake = trusted_hosts is not None and host in trusted_hosts
+        if any(
+            not (allow_fake and ip in _FAKE_IP_NETWORK)
+            and (not ip.is_global or ip.is_multicast or ip.is_reserved)
+            for ip in addresses
         ):
             raise Unavailable("地址非公网")
         if time.monotonic() > deadline or not get_domain_limiter().acquire(
@@ -106,6 +171,31 @@ def _clean(text):
     return ""
 
 
+def _noise_marker(node):
+    values = []
+    for attr in ("class", "id", "aria-label"):
+        value = node.get(attr)
+        if isinstance(value, (list, tuple)):
+            values.extend(str(item) for item in value)
+        elif value:
+            values.append(str(value))
+    marker = " ".join(values).lower()
+    return "graphical" in marker or "highlight" in marker
+
+
+def _inside_noise(node, stop):
+    current = node
+    while current is not None:
+        if getattr(current, "name", None) in ("figure", "figcaption"):
+            return True
+        if hasattr(current, "get") and _noise_marker(current):
+            return True
+        if current is stop:
+            break
+        current = current.parent
+    return False
+
+
 def _html(data, doi, title):
     soup = BeautifulSoup(data, "html.parser")
     meta = {}
@@ -129,13 +219,19 @@ def _html(data, doi, title):
         "section.abstract, .abstractSection, #Abs1-content, div.abstract, div.Abstracts, #abstract, "
         '.abstract-content, section[class*="abstract"]'
     ):
-        if "graphical" in " ".join(node.get("class", [])).lower():
+        if _noise_marker(node):
             continue
         paragraphs = node.find_all("p")
-        text = _clean(" ".join(p.get_text(" ", strip=True) for p in paragraphs))
+        text = _clean(
+            " ".join(
+                p.get_text(" ", strip=True)
+                for p in paragraphs
+                if not _inside_noise(p, node)
+            )
+        )
         if text:
             return text
-    for key in ("citation_abstract", "dc.description.abstract", "dcterms.abstract"):
+    for key in ("citation_abstract", "dc.description.abstract", "dcterms.abstract", "dc.description"):
         text = _clean(
             BeautifulSoup(meta.get(key, ""), "html.parser").get_text(" ", strip=True)
         )
@@ -176,14 +272,18 @@ def lookup(paper: dict, oa_pdf: str = "") -> dict:
         result["errors"].append("缺少有效 DOI")
         return result
     link = "https://doi.org/" + quote(doi, safe="/")
-    for label, url, parser, limit in [
-        ("出版社网页", link, _html, 4 << 20),
-        ("开放 PDF", oa_pdf, _pdf, 15 << 20),
+    for label, url, parser, limit, trusted_hosts in [
+        ("出版社网页", link, _html, 4 << 20, _TRUSTED_PUBLISHER_HOSTS),
+        ("开放 PDF", oa_pdf, _pdf, 15 << 20, None),
     ]:
         if not url:
             continue
         try:
-            abstract = parser(_download(url, limit), doi, paper.get("title", ""))
+            abstract = parser(
+                _download(url, limit, trusted_hosts=trusted_hosts),
+                doi,
+                paper.get("title", ""),
+            )
             if abstract:
                 result.update(
                     abstract=abstract,

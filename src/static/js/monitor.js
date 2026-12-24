@@ -11,6 +11,8 @@ const Monitor = (() => {
   let sequence=0, saving=false, currentItems=[], lastToday="", searchTimer=null;
   const chosen=new Set();
   let reading=null;
+  let zoteroPicker=null, zoteroPending=null, zoteroBusy=false, zoteroContext=null;
+  const ZOTERO_TARGET_KEY="dailyPaper.zoteroTarget.v1.";
   const readLimit=10;
   const canRead=a=>!!a.abstract?.trim()&&!a.reading;
 
@@ -198,6 +200,295 @@ ${warning}开始 AI 统读吗？`))return;
         (targets.length>done+failed?`，剩余 ${targets.length-done-failed} 篇可再次点击继续。`:""),!!failed);
     }finally{abstractBusy=false;syncChecks()}
   }
+  function zoteroFullPath(path){
+    const value=String(path||"").trim();
+    if(!value)return "";
+    return value.startsWith("我的文库")?value:`我的文库 / ${value}`;
+  }
+  function zoteroStorageKey(userId){return ZOTERO_TARGET_KEY+String(userId||"")}
+  function readRememberedZotero(userId){
+    if(!userId)return null;
+    try{
+      const raw=JSON.parse(localStorage.getItem(zoteroStorageKey(userId))||"null");
+      if(!raw||typeof raw!=="object")return null;
+      const collection_key=typeof raw.collection_key==="string"?raw.collection_key:"";
+      const new_collection=typeof raw.new_collection==="string"?raw.new_collection:"";
+      if(!collection_key&&!new_collection)return null;
+      return {collection_key,new_collection,path:typeof raw.path==="string"?raw.path:""};
+    }catch{return null}
+  }
+  function rememberZoteroTarget(userId,target){
+    if(!userId)return;
+    try{localStorage.setItem(zoteroStorageKey(userId),JSON.stringify(target))}catch{/* storage may be blocked */}
+  }
+  function forgetZoteroTarget(userId){
+    if(!userId)return;
+    try{localStorage.removeItem(zoteroStorageKey(userId))}catch{/* storage may be blocked */}
+  }
+  function resolveRememberedZotero(remembered,rows){
+    if(!remembered)return {kind:"none"};
+    const list=Array.isArray(rows)?rows:[];
+    if(remembered.new_collection){
+      const matches=list.filter(r=>r.parent===String(remembered.collection_key||"")&&r.name===remembered.new_collection);
+      if(matches.length===1)return {kind:"row",row:matches[0]};
+      return {kind:matches.length>1?"ambiguous":"missing"};
+    }
+    if(remembered.collection_key){
+      const row=list.find(r=>r.key===remembered.collection_key);
+      return row?{kind:"row",row}:{kind:"missing"};
+    }
+    return {kind:"none"};
+  }
+  function zoteroError(message=""){
+    const box=el("ztError");
+    if(!box)return;
+    box.hidden=!message;
+    box.textContent=message;
+  }
+  function zoteroStatus(message=""){
+    const box=el("ztStatus");
+    if(box)box.textContent=message;
+  }
+  function updateZoteroDialog(state){
+    const st=state||zoteroPicker?.getState();
+    if(!el("ztTarget"))return;
+    const d=zoteroContext?.defaultTarget;
+    const fallbackPath=(d&&d.status==="ok")
+      ?((d.kind==="library"||(!d.path&&!d.collection_key))?"我的文库 / 未分类条目":zoteroFullPath(d.path||d.collection_name||""))
+      :"请选择目标分类";
+    let target=fallbackPath;
+    if(st?.childVisible){
+      const parent=st.current?.path?zoteroFullPath(st.current.path):"我的文库";
+      target=`${parent} / ${st.newName||"请输入新分类名"}（确认时创建，同级同名则复用）`;
+    }else if(st?.current){
+      target=zoteroFullPath(st.current.path);
+    }
+    el("ztTarget").textContent=target;
+    if(el("ztDefault")){
+      if(!d)el("ztDefault").textContent="正在读取默认分类…";
+      else if(d.status!=="ok")el("ztDefault").textContent=d.message||"默认分类不可用，请选择目标分类。";
+      else if(d.kind==="library")el("ztDefault").textContent=d.message||"未配置默认分类，将使用「我的文库 / 未分类条目」。";
+      else el("ztDefault").textContent="已配置默认分类："+zoteroFullPath(d.path||d.collection_name||"");
+    }
+    if(el("ztCount"))el("ztCount").textContent=zoteroPending?`将处理 ${zoteroPending.ids.length} 篇文献。`:"";
+    const confirm=el("ztConfirm");
+    if(confirm){
+      const pickerState=zoteroPicker?.getState();
+      confirm.disabled=!zoteroContext?.userId||!d||zoteroBusy||!pickerState||!pickerState.loaded||!!pickerState.error||
+        (pickerState.childVisible? !pickerState.newName :
+          !pickerState.current&&(!d||d.status!=="ok"||(zoteroContext?.invalidRemembered&&!zoteroContext?.touched)));
+      confirm.textContent=zoteroBusy?(zoteroPending?.saved?"正在提交任务…":"正在保存并提交…"):(zoteroPending?.saved?"重试提交":"确认推送");
+    }
+  }
+  function setZoteroBusy(busy){
+    zoteroBusy=busy;
+    const dialog=el("zoteroTargetDialog");
+    if(dialog)dialog.setAttribute("aria-busy",String(busy));
+    for(const id of ["ztClose","ztCancel","ztAddChild"]){
+      const button=el(id);
+      if(button)button.disabled=busy;
+    }
+    if(zoteroPicker)zoteroPicker.update();
+  }
+  function initZoteroDialog(){
+    const dialog=el("zoteroTargetDialog");
+    if(!dialog||!el("ztTree")||typeof ZoteroPicker==="undefined")return;
+    zoteroPicker=ZoteroPicker.create({
+      els:{
+        picker:el("ztPicker"),tree:el("ztTree"),search:el("ztSearch"),child:el("ztChild"),
+        addChild:el("ztAddChild"),chosen:el("ztChosen"),destination:el("ztDestination"),
+        desktopNote:el("ztDesktopNote"),confirm:el("ztConfirm"),
+      },
+      destinationText:()=>"",
+      rootLabel:"使用默认分类",
+      newParentLabel:"我的文库",
+      emptyTarget:"default",
+      loadCollections:()=>{zoteroError("");return API.post("/api/explore",{action:"zoteroCollections"});},
+      canConfirm:state=>{
+        if(!zoteroContext?.userId||!zoteroContext.defaultTarget||!state.loaded||state.loading||state.error||zoteroBusy)return false;
+        if(state.childVisible)return !!state.newName;
+        if(state.current)return true;
+        const def=zoteroContext.defaultTarget;
+        if(!def||def.status!=="ok")return false;
+        return !(zoteroContext.invalidRemembered&&!zoteroContext.touched);
+      },
+      onChange:state=>updateZoteroDialog(state),
+      onSelect:()=>{
+        if(zoteroContext){
+          zoteroContext.touched=true;
+          if(zoteroContext.invalidRemembered){zoteroContext.invalidRemembered=false;zoteroError("");}
+        }
+        if(zoteroPicker)zoteroPicker.update();
+      },
+      onAddChild:()=>{
+        if(zoteroContext){
+          zoteroContext.touched=true;
+          if(zoteroContext.invalidRemembered){zoteroContext.invalidRemembered=false;zoteroError("");}
+        }
+        if(zoteroPicker)zoteroPicker.update();
+      },
+      onError:()=>zoteroError("读取分类失败，请检查连接和读取权限。"),
+      onLoaded:(result,api)=>{
+        if(el("ztDesktopNote")&&result.desktop?.reachable)el("ztDesktopNote").textContent="本机 Zotero 已连接，云端写入后桌面同步可能稍有延迟。";
+        const userId=String(result.user_id||"");
+        zoteroContext.userId=userId;
+        zoteroContext.defaultTarget=result.default_target||null;
+        if(!userId||!zoteroContext.defaultTarget){
+          zoteroStatus("");
+          zoteroError("当前服务尚未加载分类推送功能，请重启 PaperNexus 服务并刷新页面后再推送。");
+          api.update();
+          return;
+        }
+        zoteroContext.invalidRemembered=false;
+        zoteroContext.touched=true;
+        zoteroStatus("");
+        const remembered=readRememberedZotero(userId);
+        if(remembered){
+          const resolved=resolveRememberedZotero(remembered,result.collections);
+          if(resolved.kind==="row"){
+            api.selectKey(resolved.row.key);
+            zoteroStatus(`已恢复上次选择：${api.getState().current.path}`);
+          }else{
+            zoteroContext.invalidRemembered=true;
+            zoteroContext.touched=false;
+            api.selectKey("");
+            forgetZoteroTarget(userId);
+            zoteroError(resolved.kind==="ambiguous"
+              ?"上次选择的新分类对应多个同名分类，请重新选择目标分类。"
+              :"上次选择的分类已不存在，请重新选择目标分类。");
+          }
+        }else{
+          zoteroStatus("请选择目标分类，或直接使用默认分类。");
+        }
+        api.update();
+      },
+    });
+    el("ztClose").onclick=()=>closeZoteroDialog();
+    el("ztCancel").onclick=()=>closeZoteroDialog();
+    el("ztConfirm").onclick=()=>confirmZoteroDialog();
+    dialog.addEventListener("cancel",event=>{event.preventDefault();closeZoteroDialog();});
+  }
+  let activePush="";
+  async function showPushResult(task){
+    if(!task?.task_id)return;
+    const box=el("monitorZoteroResult");
+    const id=activePush=task.task_id;
+    box.hidden=false;
+    for(let i=0;activePush===id;i++){
+      if(task.status!=="running"||i>=120){
+        const rows=Array.isArray(task.results)?task.results:[];
+        box.innerHTML=`<div class="card small"><strong>Zotero · ${task.status==="running"?"仍在处理":task.status==="success"?"推送完成":task.status==="partial"?"部分完成":"请核对任务"}</strong>
+          <button class="link-btn" data-go="tasks">查看全部结果</button>
+          <button class="link-btn" data-hide-push>收起</button>
+          ${rows.slice(0,3).map(r=>`<p>${esc(r.title||"文献")} · ${BatchTasks.zoteroResultHtml(r)}</p>`).join("")}</div>`;
+        box.querySelector("[data-hide-push]").onclick=()=>{box.hidden=true;};
+        return;
+      }
+      box.textContent=`Zotero 推送中 · 已处理 ${Number(task.completed)||0} / ${Number(task.total)||0} 篇`;
+      await new Promise(resolve=>setTimeout(resolve,2500));
+      if(activePush!==id)return;
+      try{
+        const res=await API.get("/api/batch-tasks/"+encodeURIComponent(id));
+        if(!res.task)throw Error();
+        task=res.task;
+      }catch{
+        if(activePush===id)box.textContent="暂时无法读取推送进度，请到运行记录查看。";
+        return;
+      }
+    }
+  }
+  function openZoteroDialog(ids){
+    if(!zoteroPicker)return notice("Zotero 目标选择器未就绪，请刷新页面后重试。",true);
+    const dialog=el("zoteroTargetDialog");
+    if(!dialog)return;
+    zoteroPending={ids:[...ids],profileId:filters.profile_id,saved:false};
+    zoteroContext={userId:"",defaultTarget:null,invalidRemembered:false,touched:true};
+    zoteroError("");
+    zoteroStatus("正在读取 Zotero 分类…");
+    if(el("ztChild")){el("ztChild").hidden=true;el("ztChild").value="";}
+    if(el("ztSearch"))el("ztSearch").value="";
+    if(el("ztPicker"))el("ztPicker").open=false;
+    zoteroPicker.selectKey("");
+    setZoteroBusy(false);
+    updateZoteroDialog(zoteroPicker.getState());
+    dialog.showModal();
+    zoteroPicker.load();
+  }
+  function closeZoteroDialog(){
+    if(zoteroBusy)return;
+    const dialog=el("zoteroTargetDialog");
+    if(dialog&&dialog.open)dialog.close();
+    if(zoteroPicker)zoteroPicker.destroy();
+    const pending=zoteroPending;
+    zoteroPending=null;
+    if(pending?.saved&&pending.profileId===filters.profile_id){
+      notice("本地已入库，Zotero 任务提交未确认，请检查后台任务或重新推送。",true);
+      pending.ids.forEach(id=>chosen.delete(id));
+      load();
+    }
+  }
+  async function confirmZoteroDialog(){
+    if(zoteroBusy||!zoteroPending||!zoteroPicker||!zoteroContext?.userId||!zoteroContext.defaultTarget)return;
+    let target;
+    try{target=zoteroPicker.read();}catch(e){zoteroError(API.errorMessage(e));return;}
+    const def=zoteroContext?.defaultTarget;
+    let chosenDefault=false;
+    if(!target.collection_key&&!target.new_collection){
+      if(zoteroContext?.invalidRemembered&&!zoteroContext.touched){
+        zoteroError("上次选择的分类已不存在，请重新选择目标分类。");
+        return;
+      }
+      if(!def||def.status!=="ok"){
+        zoteroError(def?.message||"默认分类不可用，请选择目标分类。");
+        return;
+      }
+      chosenDefault=true;
+      target={collection_key:String(def.collection_key||""),new_collection:""};
+    }
+    const state=zoteroPicker.getState();
+    const current=state.current;
+    const targetPath=state.childVisible
+      ?(current?.path?zoteroFullPath(current.path)+" / "+state.newName:zoteroFullPath(state.newName))
+      :(current?.path?zoteroFullPath(current.path):"");
+    const remembered=chosenDefault?null:{collection_key:target.collection_key||"",new_collection:target.new_collection||"",path:targetPath};
+    const options={...target};
+    if(zoteroContext?.userId)options.user_id=zoteroContext.userId;
+    const pending=zoteroPending;
+    setZoteroBusy(true);
+    zoteroError("");
+    zoteroStatus(pending.saved?"正在提交 Zotero 后台任务…":"正在保存至本地文献库…");
+    try{
+      if(!pending.saved){
+        const result=await API.post("/api/candidates",{action:"save",ids:pending.ids,profile_id:pending.profileId});
+        if(!result.ok)throw new Error(API.errorMessage(result.error));
+        pending.saved=true;
+        zoteroStatus("本地已入库，正在提交 Zotero 后台任务…");
+        updateZoteroDialog(zoteroPicker.getState());
+      }
+      const submitted=await BatchTasks.submit("zotero",pending.ids,options);
+      void showPushResult(submitted);
+      const userId=zoteroContext?.userId||"";
+      if(remembered&&(remembered.collection_key||remembered.new_collection))rememberZoteroTarget(userId,remembered);
+      else forgetZoteroTarget(userId);
+      el("zoteroTargetDialog").close();
+      if(zoteroPicker)zoteroPicker.destroy();
+      zoteroPending=null;
+      setZoteroBusy(false);
+      if(pending.profileId===filters.profile_id){
+        notice(`已保存至本地，已提交 ${pending.ids.length} 篇至 Zotero 后台任务。可在本页提示或「运行记录 → 后台推送与翻译」查看进度。`);
+        el("candidateNotice").insertAdjacentHTML("beforeend",'<button class="link-btn" data-go="tasks">查看进度</button>');
+        pending.ids.forEach(id=>chosen.delete(id));
+        await load();
+      }
+    }catch(e){
+      const message=(pending.saved?"本地已入库，Zotero 任务提交未确认，请重试提交或检查后台任务。":"操作未完成。")+API.errorMessage(e);
+      zoteroError(message);
+      zoteroStatus(pending.saved?"本地已保存，可重试提交。":"");
+      setZoteroBusy(false);
+    }finally{
+      if(zoteroPending===pending)updateZoteroDialog(zoteroPicker.getState());
+    }
+  }
   function candidate(a){
     const id=Number(a.id);
     const saved=inLibrary(a),hidden=ignored(a);
@@ -234,7 +525,9 @@ ${warning}开始 AI 统读吗？`))return;
       <div class="candidate-actions ni-card-actions">
         ${saved?'<span class="candidate-saved">已入库</span>':`<button data-candidate="save" data-id="${id}">${a.library_removed_at?"恢复入库":"加入文献库"}</button>`}
         ${canRead(a)?`<button class="secondary" data-read="${id}">AI 统读</button>`:""}
-        <button class="secondary" data-candidate="zotero" data-id="${id}">推送 Zotero</button>
+        <button class="secondary" data-candidate="zotero" data-id="${id}">${zotero?"选择 Zotero 分类":"推送 Zotero"}</button>
+        ${(a.doi||a.title)?`<button type="button" class="link-btn" data-explore-similar="${esc(a.doi||a.title)}" title="以这篇论文为种子发起相似论文探索">探索相似</button>`:""}
+        ${/^[A-Z0-9]{8}$/.test(a.zotero_key||"")?`<a class="link-btn" href="zotero://select/library/items/${a.zotero_key}">在 Zotero 中打开</a>`:""}
         <div><button class="link-btn" data-detail="${id}">${filters.profile_id?"原始详情":"详情"}</button>
         <button class="link-btn" data-candidate="${hidden?"restore":"ignore"}" data-id="${id}">${hidden?"恢复":"忽略"}</button></div>
       </div>
@@ -246,16 +539,15 @@ ${warning}开始 AI 统读吗？`))return;
     const ids=action==="archive"?[]:id?[Number(id)]:[...chosen];
     if(!ids.length&&action!=="archive")return;
     if(action==="archive"&&!confirm("归档本主题中采集超过 90 天且未入库的候选？此操作覆盖全部时段和筛选条件，可在「已忽略」中恢复。"))return;
-    if(action==="zotero"&&!confirm(`将 ${ids.length} 篇文献保存至本地文献库并推送到 Zotero？将调用已配置的 Zotero 服务。`))return;
+    if(action==="zotero"){openZoteroDialog(ids);return;}
     let saved=false;
     saving=true;
     syncChecks();
     notice("正在处理…");
     try{
-      const result=await API.post("/api/candidates",{action:action==="zotero"?"save":action,ids,profile_id});
+      const result=await API.post("/api/candidates",{action,ids,profile_id});
       if(!result.ok)throw new Error(API.errorMessage(result.error));
       saved=true;
-      if(action==="zotero")await BatchTasks.submit("zotero",ids);
       if(profile_id!==filters.profile_id)return;
       const n=Number(result.changed);
       const messages={
@@ -263,12 +555,12 @@ ${warning}开始 AI 统读吗？`))return;
         ignore:`已忽略 ${n} 篇，可在「已忽略」中恢复。已保存的文献不受影响。`,
         restore:`已恢复 ${n} 篇候选文献。`,
         archive:`已归档 ${n} 篇旧候选，可在「已忽略」中恢复。`,
-        zotero:`已保存至本地，已提交 ${ids.length} 篇至 Zotero 后台任务。`
+
       };
       notice(messages[action]);
-      if(action==="zotero")el("candidateNotice").insertAdjacentHTML("beforeend",'<button class="link-btn" data-go="tasks">查看进度</button>');
+
     }catch(e){
-      if(profile_id===filters.profile_id)notice((saved?"本地已入库，Zotero 任务提交未确认，请检查后台任务。":"操作未完成。")+API.errorMessage(e),true);
+      if(profile_id===filters.profile_id)notice("操作未完成。"+API.errorMessage(e),true);
     }finally{
       saving=false;
       if(saved&&profile_id===filters.profile_id){
@@ -321,6 +613,26 @@ ${warning}开始 AI 统读吗？`))return;
   function hasActiveFilters(){
     return !!(filters.q||filters.journal||filters.rank||filters.scu||filters.abstract||
       filters.library||filters.min_score||filters.topic||filters.publisher);
+  }
+  function secondaryFilterCount(){
+    return [filters.journal,filters.rank,filters.scu,filters.abstract,filters.library,filters.min_score,filters.publisher].filter(Boolean).length;
+  }
+  let historySnapshot=null, moreFiltersOpen=false;
+  function syncFilterPanel(){
+    const count=secondaryFilterCount();
+    const btn=el("niMoreFiltersBtn");
+    const box=el("niCombo");
+    if(count>0)moreFiltersOpen=true;
+    if(box)box.hidden=!moreFiltersOpen;
+    if(btn){
+      btn.setAttribute("aria-expanded",String(moreFiltersOpen));
+      btn.textContent=count?`更多筛选 (${count})`:"更多筛选";
+    }
+    const inHist=filters.scope==="saved"&&filters.period==="all";
+    const banner=el("niHistoryBanner");
+    if(banner)banner.hidden=!inHist;
+    const histBtn=el("niHistory");
+    if(histBtn)histBtn.setAttribute("aria-pressed",String(inHist));
   }
   function emptyHtml(d){
     const actions=[];
@@ -422,6 +734,7 @@ ${warning}开始 AI 统读吗？`))return;
       第 ${Math.floor(d.offset/d.limit)+1} / ${Math.ceil(d.total/d.limit)} 页
       <button type="button" class="secondary" data-step="1" ${d.offset+d.limit>=d.total?"disabled":""}>下一页</button>`:"";
     syncChecks();
+    syncFilterPanel();
     el("trackData").hidden=false;
   }
   async function load(){
@@ -540,7 +853,9 @@ ${warning}开始 AI 统读吗？`))return;
     }catch{el("trackRuns").textContent="运行记录读取失败，请重新打开此页。"}
   }
   function init(){
+    initZoteroDialog();
     el("candidateBatch").insertAdjacentHTML("afterbegin",'<button class="secondary" data-abs="fetch">补全摘要</button><button class="secondary" data-abs="translate">翻译摘要</button><button class="secondary" id="candidateReadBatch" data-read="">AI 统读</button>');
+    el("candidateBatch").insertAdjacentHTML("beforeend",'<button class="secondary" data-export="doi">复制 DOI</button><button class="secondary" data-export="dialog">导出 / Zotero 文件</button>');
     el("candidateNotice").insertAdjacentHTML("afterend",`<div id="candidateProgress" hidden>
       <span id="candidateReadStatus" role="status"></span>
       <button class="link-btn" id="candidateReadStop">停止后续统读</button>
@@ -570,8 +885,47 @@ ${warning}开始 AI 统读吗？`))return;
       const b=e.target.closest("button");
       if(!b||b.closest("#trackProfiles"))return;
       if(b.dataset.abs)return abstracts(b.dataset.abs,b.dataset.id);
+      if(b.dataset.export){
+        if(typeof ExportDialog==="undefined")return;
+        const ids=chosen.size?[...chosen]:currentItems.map(a=>a.id);
+        if(!ids.length){notice("当前没有可导出的文献");return;}
+        const fetchByIds=(list,opts)=>API.post("/api/articles/export",{ids:list,...opts});
+        if(b.dataset.export==="doi"){
+          ExportDialog.quickCopyDoi({label:`已选 ${ids.length} 篇`,fetchExport:opts=>fetchByIds(ids,opts)})
+            .then(m=>notice(m)).catch(err=>notice(API.errorMessage(err),true));
+        }else{
+          ExportDialog.open({
+            title:"导出新刊文献 · DOI 与 Zotero 格式",
+            defaultScope:chosen.size?"selected":"page",
+            scopes:[
+              {id:"selected",label:"已勾选文献",count:chosen.size,fetchExport:opts=>fetchByIds([...chosen],opts)},
+              {id:"page",label:"当前页全部文献",count:currentItems.length,fetchExport:opts=>fetchByIds(currentItems.map(a=>a.id),opts)},
+            ],
+          });
+        }
+        return;
+      }
       if(b.hasAttribute("data-read"))return readPapers(b.dataset.read);
       if(b.dataset.candidate)return act(b.dataset.candidate,b.dataset.id);
+      if(b.dataset.exploreSimilar){
+        if(typeof Explorer!=="undefined"&&Explorer.openSimilar)Explorer.openSimilar(b.dataset.exploreSimilar);
+        return;
+      }
+      if(b.id==="niMoreFiltersBtn"){
+        moreFiltersOpen=!moreFiltersOpen;
+        syncFilterPanel();
+        return;
+      }
+      if(b.id==="niExitHistory"){
+        if(historySnapshot){
+          Object.assign(filters,historySnapshot,{offset:0});
+          historySnapshot=null;
+        }else{
+          filters.scope="relevant";filters.period=prefs.period||DEFAULTS.period;filters.date="";filters.offset=0;
+        }
+        chosen.clear();notice();
+        await load();return;
+      }
       if(b.id==="niShowRead"){
         filters.show_read=filters.show_read?0:1;
         chosen.clear();notice();filters.offset=0;
@@ -623,7 +977,15 @@ ${warning}开始 AI 统读吗？`))return;
       else if(b.id==="trackReset"){resetAdvanced();filters.scope="relevant";filters.offset=0}
       else if(b.id==="niReset")restoreDefaults();
       else if(b.id==="niClearFilters")clearFilters();
-      else if(b.id==="niHistory"){filters.scope="saved";filters.period="all";filters.date="";filters.offset=0;savePrefs()}
+      else if(b.id==="niHistory"){
+        if(filters.scope==="saved"&&filters.period==="all"){
+          if(historySnapshot){Object.assign(filters,historySnapshot,{offset:0});historySnapshot=null;}
+          else{filters.scope="relevant";filters.period=DEFAULTS.period;filters.date="";filters.offset=0;}
+        }else{
+          historySnapshot={scope:filters.scope,period:filters.period,date:filters.date,show_read:filters.show_read};
+          filters.scope="saved";filters.period="all";filters.date="";filters.offset=0;
+        }
+      }
       else if(b.id==="trackRefresh")Workspace.overview();
       else return;
       chosen.clear();
@@ -673,5 +1035,5 @@ ${warning}开始 AI 统读吗？`))return;
     };
     loadPrefs();
   }
-  return {init,load,runs,setProfile,get profileId(){return filters.profile_id},wasRunning:false};
+  return {init,load,runs,setProfile,openZoteroDialog,get profileId(){return filters.profile_id},wasRunning:false};
 })();

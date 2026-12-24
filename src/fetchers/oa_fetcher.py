@@ -282,12 +282,54 @@ def get_crossref_abstract(
         session.close()
 
 
-def get_dedup_abstract(doi: str, email: Optional[str] = None) -> str:
-    """优先 OpenAlex，未命中再试 Crossref。"""
+def _prefer_abstract(new_text: str, old_text: str) -> bool:
+    """new 是否优于 old：旧为空/截断时替换，两者同态时更长者优。"""
+    new_text = (new_text or "").strip()
+    old_text = (old_text or "").strip()
+    if not new_text:
+        return False
+    if not old_text:
+        return True
+    new_trunc = looks_truncated_abstract(new_text)
+    old_trunc = looks_truncated_abstract(old_text)
+    if old_trunc and not new_trunc:
+        return True
+    if new_trunc != old_trunc:
+        return False
+    return len(new_text) > len(old_text)
+
+
+def get_dedup_abstract(doi: str, email: Optional[str] = None, config: Optional[dict] = None) -> str:
+    """优先 OpenAlex，未命中再试 Crossref，最后 Elsevier / Europe PMC。"""
     text = get_openalex_abstract(doi, email=email)
     if text and not looks_truncated_abstract(text):
         return text
     cross = get_crossref_abstract(doi, email=email)
-    if len(cross) > len(text or ""):
-        return cross
-    return text or cross
+    best = cross if len(cross) > len(text or "") else (text or cross)
+
+    if (not best or looks_truncated_abstract(best)) and config is not None:
+        from integrations import elsevier
+        try:
+            els_key = elsevier.api_key(config)
+        except Exception:
+            els_key = ""
+        if els_key and elsevier.is_elsevier_doi(doi):
+            try:
+                hit = elsevier.fetch_abstract(doi, els_key, elsevier.inst_token(config))
+            except Exception:
+                hit = {}
+            candidate = str((hit or {}).get("abstract") or "").strip()
+            if candidate and _prefer_abstract(candidate, best):
+                best = candidate
+        if not best or looks_truncated_abstract(best):
+            try:
+                from core import explore_abstracts
+                hits = explore_abstracts.europe_pmc([doi.strip().lower()])
+            except Exception:
+                hits = {}
+            candidate = str(
+                (hits or {}).get(doi.strip().lower(), {}).get("abstract") or ""
+            ).strip()
+            if candidate and _prefer_abstract(candidate, best):
+                best = candidate
+    return best

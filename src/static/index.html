@@ -44,26 +44,34 @@
     <section id="trackHead" hidden>
       <div class="ni-head">
         <div class="ni-head-copy">
-          <h1>新刊速览</h1>
+          <div class="ni-title-row">
+            <button type="button" class="secondary small-btn" id="niBackToList" data-go="monitor" hidden>← 返回新刊速览</button>
+            <h1>新刊速览</h1>
+          </div>
           <p class="ni-sub">从订阅期刊新发表的论文中，按你的研究方向推荐值得读的文章。</p>
         </div>
         <div class="ni-head-actions">
+          <button type="button" class="secondary" id="niNewExplore" data-go="explorer" title="前往文献探索并新建检索">＋ 新建探索</button>
           <button class="secondary" data-config="interests" id="newIssueCustomize">定制速览</button>
           <button class="secondary" data-config="sources" id="niSourcesBtn">期刊订阅</button>
           <button id="trackRun">更新新刊</button>
         </div>
       </div>
       <div class="ni-head-meta">
-        <span id="trackSchedule" class="small"></span>
-        <nav class="ni-links" aria-label="速览更多">
-          <button class="link-btn" data-go="monitor">新刊速览</button>
-          <button class="link-btn" data-go="reports">日报与周报</button>
-          <button class="link-btn" data-go="tasks">运行记录</button>
-          <button class="link-btn" data-go="trends">全库趋势</button>
+        <nav class="ni-links" aria-label="速览视图切换">
+          <button type="button" class="ni-tab-btn" data-go="monitor">新刊列表</button>
+          <button type="button" class="ni-tab-btn" data-go="reports">日报与周报</button>
+          <button type="button" class="ni-tab-btn" data-go="tasks">运行记录</button>
+          <button type="button" class="ni-tab-btn" data-go="trends">全库趋势</button>
         </nav>
+        <span id="trackSchedule" class="small"></span>
       </div>
     </section>
     <section class="view" id="view-monitor" hidden>
+      <div id="niHistoryBanner" class="ni-history-banner" role="status" hidden>
+        <span>当前正在查看：<b>已入库收藏历史</b>（全部时段）</span>
+        <button type="button" class="secondary small-btn" id="niExitHistory">← 返回新刊速览</button>
+      </div>
       <details class="ni-secondary" id="trackProfilesWrap">
         <summary>研究方向 · 切换与定制</summary>
         <div id="trackProfiles"></div>
@@ -71,10 +79,19 @@
       <div class="ni-toolbar">
         <div id="trackCounts" class="ni-counts" role="group" aria-label="推荐范围"></div>
         <p id="trackTotal" class="ni-total" aria-live="polite"></p>
-        <button type="button" class="link-btn ni-history" id="niHistory" title="查看已入库的全部历史文献">收藏历史</button>
+        <button type="button" class="secondary small-btn ni-history" id="niHistory" title="查看已入库的全部历史文献">收藏历史</button>
       </div>
-      <div class="ni-combo" id="niCombo" role="search" aria-label="组合筛选">
+      <div class="ni-searchbar" role="search" aria-label="快速搜索与排序">
         <input type="search" id="niSearch" class="ni-search" placeholder="搜索标题、作者、DOI、摘要" aria-label="搜索中英文标题、作者、DOI、原文摘要" autocomplete="off">
+        <select id="niSort" aria-label="排序">
+          <option value="score">评分优先</option>
+          <option value="newest">最新发表</option>
+          <option value="impact">影响因子</option>
+        </select>
+        <button type="button" class="secondary small-btn" id="niMoreFiltersBtn" aria-expanded="false" aria-controls="niCombo">更多筛选</button>
+        <button type="button" class="link-btn" id="niClearFilters">清空筛选</button>
+      </div>
+      <div class="ni-combo" id="niCombo" role="region" aria-label="组合筛选" hidden>
         <select id="niJournal" aria-label="期刊"><option value="">全部期刊</option></select>
         <select id="trackRank" aria-label="期刊分区">
           <option value="">全部分区</option>
@@ -119,12 +136,7 @@
           <option value="8">≥ 8 分</option>
           <option value="9">≥ 9 分</option>
         </select>
-        <select id="niSort" aria-label="排序">
-          <option value="score">评分优先</option>
-          <option value="newest">最新发表</option>
-          <option value="impact">影响因子</option>
-        </select>
-        <button type="button" class="link-btn" id="niClearFilters">清空筛选</button>
+        <select id="niPublisher" aria-label="出版社"><option value="">全部出版社</option></select>
       </div>
       <div class="ni-filters">
         <div class="ni-seg" id="niBasis" role="group" aria-label="日期轴">
@@ -139,7 +151,6 @@
           <button type="button" data-period="day">指定日</button>
         </div>
         <input type="date" id="trackDay" aria-label="指定日期">
-        <select id="niPublisher" aria-label="出版社"><option value="">全部出版社</option></select>
         <button type="button" class="link-btn" id="niShowRead" aria-pressed="false">显示已读</button>
         <button type="button" class="link-btn" id="niTodayUnread">今日新发现未读</button>
         <button type="button" class="link-btn" id="niReset">恢复默认</button>
@@ -149,6 +160,7 @@
       <p id="niRunSummary" class="ni-range small" aria-live="polite"></p>
       <p class="ni-note small">本地预选按研究兴趣优先安排相关论文，约 20% 名额留给普通候选。预选只决定评分顺序，不改变推荐分。</p>
       <div id="trackError" role="alert" hidden></div>
+      <div id="monitorZoteroResult" role="status" hidden></div>
       <div id="trackData" hidden>
         <p id="candidateScoreHint" class="small" hidden>列表按当前主题独立评分，原始详情保留采集时的评分和解读。</p>
         <div id="candidateBar">
@@ -197,6 +209,36 @@
       <button data-run="light">粗筛运行 <small>采集、评分、标题翻译</small></button>
       <button data-run="deep">深度运行 <small>增加全文获取和 AI 解读，费用较高</small></button>
       <button data-run="weekly">生成本周周报 <small>汇总本周全库，不调用模型、不推送</small></button>
+    </dialog>
+    <dialog id="zoteroTargetDialog" class="zot-dialog" aria-labelledby="ztTitle" aria-describedby="ztDesc">
+      <div class="panel-heading">
+        <h2 id="ztTitle">推送 Zotero</h2>
+        <button type="button" class="secondary" id="ztClose" aria-label="关闭推送 Zotero 对话框">关闭</button>
+      </div>
+      <p id="ztDesc">确认后将先把所选文献保存至本地文献库，再提交 Zotero 后台任务。已有 Zotero 条目会先核验并按 DOI 查重，归入目标分类时保留原有分类，已有笔记与 PDF 不会被重复创建。</p>
+      <p id="ztCount" class="zot-meta" aria-live="polite"></p>
+      <div class="zot-field">
+        <b>目标分类</b>
+        <span id="ztTarget" class="zot-target" aria-live="polite"></span>
+        <span id="ztDefault" class="zot-meta"></span>
+      </div>
+      <div class="zot-actions">
+        <button type="button" class="secondary small-btn" id="ztAddChild"></button>
+      </div>
+      <details id="ztPicker" class="zot-picker">
+        <summary id="ztChosen"></summary>
+        <input type="search" id="ztSearch" placeholder="搜索分类名称或完整路径" aria-label="搜索 Zotero 分类">
+        <div id="ztTree" role="tree" aria-label="Zotero 分类"></div>
+      </details>
+      <input id="ztChild" hidden maxlength="180" placeholder="新分类名称" aria-label="新分类名称">
+      <div id="ztDestination" class="zot-meta" aria-live="polite"></div>
+      <div id="ztDesktopNote" class="zot-meta" aria-live="polite"></div>
+      <p id="ztStatus" class="zot-meta" role="status" aria-live="polite"></p>
+      <p id="ztError" class="zot-error" role="alert" hidden></p>
+      <div class="zot-dialog-actions">
+        <button type="button" class="secondary" id="ztCancel">取消</button>
+        <button type="button" id="ztConfirm">确认推送</button>
+      </div>
     </dialog>
     <section class="view" id="view-explorer" hidden></section>
     <section class="view" id="view-today" hidden>
@@ -461,6 +503,7 @@
               </div>
               <span id="jcCatalogCount" class="jc-count-pill">目录加载中…</span>
             </div>
+            <div id="jcReadonlyHint" class="jc-readonly-hint small" hidden>只读模式：当前服务禁止写入订阅，以下订阅按钮不可用；预览不会写入。</div>
 
             <form id="jcFilterForm" class="jc-filters" autocomplete="off">
               <label class="jc-field jc-field-wide"><span>关键词</span><input id="jcQ" type="search" placeholder="刊名、ISSN、出版商" /></label>
@@ -469,7 +512,7 @@
               <label class="jc-field"><span>中科院分区</span>
                 <select id="jcCas">
                   <option value="">全部分区</option>
-                  <option value="1">1 区</option><option value="2">2 区</option>
+                  <option value="1">1 区</option><option value="1,2">1+2 区</option><option value="2">2 区</option>
                   <option value="3">3 区</option><option value="4">4 区</option>
                 </select>
               </label>
@@ -517,6 +560,35 @@
                 </label>
                 <span id="jcSelectedCount" class="jc-selected">已选 0 / 50</span>
                 <button type="button" class="jc-btn" id="jcBatchSubscribe" disabled>确认批量订阅</button>
+              </div>
+            </div>
+
+            <div class="jc-smart-bar" aria-label="化学高匹配批量订阅">
+              <div class="jc-smart-head">
+                <strong>化学高匹配批量订阅</strong>
+                <span class="small muted">按学科、关键词或刊名中明确的化学信号跨页匹配（如 Chemistry、Chemical Science、Catalysis、Electrochemistry），不依赖已保存兴趣；已订阅（含停用）自动跳过，不修改停用状态。</span>
+              </div>
+              <div class="jc-smart-controls">
+                <label class="jc-field jc-field-smart"><span>中科院分区</span>
+                  <select id="jcSmartCas" aria-label="化学高匹配中科院分区">
+                    <option value="">全部分区</option>
+                    <option value="1">1 区</option>
+                    <option value="1,2">1+2 区</option>
+                  </select>
+                </label>
+                <label class="jc-field jc-field-smart"><span>最低 IF</span><input id="jcSmartMinIf" type="number" min="0" step="0.1" inputmode="decimal" placeholder="不限" /></label>
+                <button type="button" class="jc-btn jc-btn-chem" id="jcSmartPreview">化学高匹配 · 预览全部匹配</button>
+                <button type="button" class="secondary jc-btn" id="jcFilteredPreview">跨页全选当前筛选结果</button>
+                <button type="button" class="secondary jc-btn" id="jcSmartClear" hidden>清空预览</button>
+              </div>
+              <div id="jcSmartPanel" class="jc-smart-panel" hidden>
+                <div id="jcSmartSummary" class="jc-smart-summary"></div>
+                <div id="jcSmartMsg" class="jc-msg small" role="status" aria-live="polite"></div>
+                <div id="jcSmartList" class="jc-smart-list" aria-live="polite"></div>
+                <div class="jc-smart-actions">
+                  <button type="button" class="jc-btn" id="jcSmartConfirm" disabled>确认订阅</button>
+                  <button type="button" class="secondary jc-btn" id="jcSmartRetry" hidden>重试失败项</button>
+                </div>
               </div>
             </div>
             <div id="jcCatalogMsg" class="jc-msg small" role="status" aria-live="polite"></div>
@@ -824,6 +896,9 @@
 <script src="/static/js/tasks.js"></script>
 <script src="/static/js/settings.js"></script>
 <script src="/static/js/read_view.js"></script>
+<script src="/static/js/explore_scope.js"></script>
+<script src="/static/js/zotero_picker.js"></script>
+<script src="/static/js/export_dialog.js"></script>
 <script src="/static/js/explorer.js"></script>
 <script src="/static/js/interest_draft.js"></script>
 <script src="/static/js/track_config.js"></script>

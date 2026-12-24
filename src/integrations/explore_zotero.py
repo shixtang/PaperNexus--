@@ -11,6 +11,7 @@ from integrations.zotero_client import (
     ZoteroError,
     ZoteroLocalClient,
     ZoteroLocalUnavailable,
+    file_existing_item,
     resolve_user_id_from_config,
 )
 
@@ -22,6 +23,82 @@ def _client(config):
 def _rows(zot):
     return [dict(key=d["key"],name=d["name"],parent=d.get("parentCollection") or "")
             for item in zot.everything(zot.collections()) for d in [item["data"]]]
+
+
+def _collection_path(row, by_key):
+    """Build a full human-readable path without mutating collection rows."""
+    names = []
+    seen = set()
+    current = row
+    while current and current.get("key") not in seen:
+        names.insert(0, str(current.get("name") or ""))
+        seen.add(current.get("key"))
+        current = by_key.get(current.get("parent"))
+    return " / ".join(part for part in names if part)
+
+
+def _default_target(config, rows):
+    """Read-only resolution of the configured default collection; never creates."""
+    cfg = (config or {}).get("zotero") or {}
+    raw = str(cfg.get("collection") or "").strip()
+    base = dict(
+        collection_key="",
+        collection_name="",
+        collection_parent="",
+        path="",
+        configured=raw,
+        kind="library",
+        status="ok",
+        message="",
+    )
+    if not raw:
+        base["message"] = "未配置默认分类。新条目进入未分类条目，已有条目保留原分类。"
+        return base
+    by_key = {row["key"]: row for row in rows}
+    if ZOTERO_KEY_RE.fullmatch(raw):
+        row = by_key.get(raw)
+        if not row:
+            return {
+                **base,
+                "collection_key": raw,
+                "kind": "configured",
+                "status": "missing",
+                "message": "配置的默认分类已不存在，请重新选择目标分类。",
+            }
+        return {
+            **base,
+            "collection_key": row["key"],
+            "collection_name": row["name"],
+            "collection_parent": row["parent"],
+            "path": _collection_path(row, by_key),
+            "kind": "configured",
+        }
+    matches = [row for row in rows if row["name"] == raw]
+    if len(matches) > 1:
+        return {
+            **base,
+            "collection_name": raw,
+            "kind": "configured",
+            "status": "ambiguous",
+            "message": "配置的默认分类名称对应多个同名分类，请选择具体分类。",
+        }
+    if matches:
+        row = matches[0]
+        return {
+            **base,
+            "collection_key": row["key"],
+            "collection_name": row["name"],
+            "collection_parent": row["parent"],
+            "path": _collection_path(row, by_key),
+            "kind": "configured",
+        }
+    return {
+        **base,
+        "collection_name": raw,
+        "kind": "configured",
+        "status": "missing",
+        "message": "配置的默认分类不存在，请重新选择目标分类。",
+    }
 
 
 def _local_url(config, override=""):
@@ -86,6 +163,8 @@ def list_collections(config):
     return dict(
         collections=rows,
         desktop=desktop_status(config, user_id=client.user_id),
+        user_id=str(client.user_id),
+        default_target=_default_target(config, rows),
     )
 
 
@@ -93,18 +172,22 @@ class CollectionError(ValueError):
     pass
 
 
-def _target_info(zot, data):
+def _target_info(zot, data, *, create=True, rows=None):
     key = str(data.get("collection_key") or "").strip()
     name = str(data.get("new_collection") or "").strip()
-    rows = _rows(zot)
+    if rows is None:
+        rows = _rows(zot)
     by_key = {row["key"]: row for row in rows}
+    if key and not ZOTERO_KEY_RE.fullmatch(key):
+        raise CollectionError("无效的 Zotero 分类标识。")
     if key and key not in by_key:
         raise CollectionError("所选分类已不存在，请重新打开导入窗口。")
     if not name:
         if not key:
             raise CollectionError("请选择分类或输入新分类名称。")
         row = by_key[key]
-        return dict(key=row["key"], name=row["name"], parent=row["parent"], created=False)
+        return dict(key=row["key"], name=row["name"], parent=row["parent"], created=False,
+                    path=_collection_path(row, by_key))
     if len(name) > 180:
         raise CollectionError("分类名称过长。")
     matches = [r for r in rows if r["parent"] == key and r["name"] == name]
@@ -112,11 +195,41 @@ def _target_info(zot, data):
         raise CollectionError("同级存在多个同名分类，请直接选择目标分类。")
     if matches:
         row = matches[0]
-        return dict(key=row["key"], name=row["name"], parent=row["parent"], created=False)
+        return dict(key=row["key"], name=row["name"], parent=row["parent"], created=False,
+                    path=_collection_path(row, by_key))
+    if not create:
+        raise CollectionError("目标分类不存在。")
     entry = {"name": name}
     if key:
         entry["parentCollection"] = key
-    return dict(key=_create(zot, entry), name=name, parent=key, created=True)
+    parent_row = by_key.get(key)
+    parent_path = _collection_path(parent_row, by_key) if parent_row else ""
+    path = (parent_path + " / " + name) if parent_path else name
+    return dict(key=_create(zot, entry), name=name, parent=key, created=True, path=path)
+
+
+def resolve_target_info(zot, target, *, expected_user="", create=True):
+    """Validate and resolve an explicit batch target; create at most once per caller."""
+    if not isinstance(target, dict):
+        raise CollectionError("Zotero 目标格式无效。")
+    uid = str(target.get("user_id") or "").strip()
+    expected = str(expected_user or "").strip()
+    if uid and expected and uid != expected:
+        raise CollectionError("Zotero 用户库已变更，请重新选择目标分类。")
+    if not ("collection_key" in target or "new_collection" in target):
+        raise CollectionError("缺少 Zotero 目标分类字段。")
+    key = str(target.get("collection_key") or "").strip()
+    name = str(target.get("new_collection") or "").strip()
+    if key and not ZOTERO_KEY_RE.fullmatch(key):
+        raise CollectionError("无效的 Zotero 分类标识。")
+    if len(name) > 180:
+        raise CollectionError("分类名称过长。")
+    if not key and not name:
+        return dict(key="", name="", parent="", created=False, path="", explicit=True)
+    rows = _rows(zot)
+    info = _target_info(zot, {"collection_key": key, "new_collection": name}, create=create, rows=rows)
+    info["explicit"] = True
+    return info
 
 
 def _target(zot, data):
@@ -162,21 +275,7 @@ def _create(zot, entry):
 
 
 def _file_existing(zot, key, collection, tag, data=None):
-    if not (collection or tag):
-        return
-    if data is None:
-        data = zot.item(key)["data"]
-    changed = False
-    if collection and collection not in data.setdefault("collections", []):
-        data["collections"].append(collection)
-        changed = True
-    if tag and not any(t.get("tag") == tag for t in data.setdefault("tags", [])):
-        data["tags"].append({"tag": tag})
-        changed = True
-    if changed:
-        result = zot.update_item(data)
-        if result is False or getattr(result, "status_code", 200) >= 400:
-            raise ZoteroError("更新已有条目失败。")
+    return file_existing_item(zot, key, collection, tag, data)
 
 
 def _add_note(zot, key, paper):

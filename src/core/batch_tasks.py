@@ -30,10 +30,11 @@ def task_view(row):
     task = copy.deepcopy(row)
     stats = task.get("stats") or {}
     results = stats.get("results") or []
-    done = {r["id"] for r in results}
-    task.update(kind=task["mode"].removeprefix("batch_"), total=len(stats.get("ids", [])),
+    done = {r["id"] for r in results if isinstance(r, dict) and "id" in r}
+    ids = stats.get("ids") or []
+    task.update(kind=str(task.get("mode") or "").removeprefix("batch_"), total=len(ids),
                 completed=len(done), results=results, retry_task_id=stats.get("retry_task_id"),
-                pending_ids=[i for i in stats.get("ids", []) if i not in done])
+                pending_ids=[i for i in ids if i not in done])
     task.pop("stats", None)  # internal request options are not part of the display contract
     return task
 
@@ -57,8 +58,10 @@ class BatchTaskRunner:
         with self._lock:
             existing = self.db.get_batch_task(task_id)
             if existing:
-                stats = existing["stats"]
-                if existing["mode"] != "batch_" + kind or stats["ids"] != ids or stats["options"] != options:
+                stats = existing.get("stats") or {}
+                if (existing.get("mode") != "batch_" + kind
+                        or stats.get("ids") != ids
+                        or (stats.get("options") or {}) != options):
                     raise BatchTaskError("该提交编号已用于其他任务", 409)
                 return task_view(existing)
             parent = self.db.get_batch_task(retry_of) if retry_of else None
@@ -93,12 +96,13 @@ class BatchTaskRunner:
             raise BatchTaskError("任务不存在", 404)
         if row["status"] == "running":
             raise BatchTaskError("任务仍在运行", 409)
-        stats = row["stats"]
-        kind = row["mode"].removeprefix("batch_")
-        results = {r["id"]: r for r in stats["results"]}
-        current = set(stats.get("current_ids", []))
+        stats = row.get("stats") or {}
+        kind = str(row.get("mode") or "").removeprefix("batch_")
+        results = {r["id"]: r for r in (stats.get("results") or [])
+                   if isinstance(r, dict) and "id" in r}
+        current = set(stats.get("current_ids") or [])
         ids = []
-        for aid in stats["ids"]:
+        for aid in (stats.get("ids") or []):
             result = results.get(aid)
             if result and result.get("ok") and not result.get("warnings"):
                 continue
@@ -114,7 +118,7 @@ class BatchTaskRunner:
             ids.append(aid)
         if not ids:
             raise BatchTaskError("没有可安全重试的条目；请先核对中断时的 Zotero 条目及本地关联")
-        return self.submit(kind, ids, stats["options"], config, processor, retry_of=task_id)
+        return self.submit(kind, ids, stats.get("options") or {}, config, processor, retry_of=task_id)
 
     def _run(self, task_id, kind, stats, config, processor):
         try:

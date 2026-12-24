@@ -1002,6 +1002,34 @@ def _batch_citation(ctx: WebContext, data: dict[str, Any]) -> tuple[str, int, st
     return "\n\n".join(parts), 200, "text/plain; charset=utf-8"
 
 
+def _export_articles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    from utils.citation import export_papers
+
+    raw_ids = data.get("ids") or []
+    ids = [int(i) for i in raw_ids if str(i).isdigit()]
+    if not ids:
+        return {"ok": False, "error": "请先选择至少一篇文献"}, 400
+    items = ctx.db.get_articles_by_ids(ids)
+    order = {aid: idx for idx, aid in enumerate(ids)}
+    items.sort(key=lambda a: order.get(a["id"], len(ids)))
+    try:
+        out = export_papers(
+            items,
+            fmt=str(data.get("format") or "ris"),
+            include_abstract=bool(data.get("include_abstract", True)),
+            include_notes=bool(data.get("include_notes", True)),
+            include_tags=bool(data.get("include_tags", True)),
+            only_with_doi=bool(data.get("only_with_doi", False)),
+            doi_style=str(data.get("doi_style") or "plain"),
+            doi_sep=str(data.get("doi_sep") or "newline"),
+            topic_tag=str(data.get("topic_tag") or ""),
+            filename_prefix="papernexus_articles",
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, 400
+    return {"ok": True, **out}, 200
+
+
 def _get_article_detail(ctx: WebContext, article_id: int) -> Optional[dict[str, Any]]:
     conn = ctx.connect_db()
     try:
@@ -1109,6 +1137,8 @@ _SETTINGS_FIELDS = [
     "zotero.include_note", "zotero.attach_oa_pdf",
     "tracking.enabled", "tracking.citation_check_days", "tracking.author_check_days",
     "openalex.api_key",
+    "elsevier.api_key", "elsevier.api_key_clear",
+    "elsevier.inst_token", "elsevier.inst_token_clear",
     "digest.categories", "topic_groups",
 ]
 
@@ -1191,6 +1221,12 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
             "temporary_credits_query": True,
             "api_key_set": bool(openalex.get("api_key")),
             "api_key_masked": _mask_secret(openalex.get("api_key")),
+        },
+        "elsevier": {
+            "api_key_set": bool((c.get("elsevier") or {}).get("api_key")),
+            "api_key_masked": _mask_secret((c.get("elsevier") or {}).get("api_key")),
+            "inst_token_set": bool((c.get("elsevier") or {}).get("inst_token")),
+            "inst_token_masked": _mask_secret((c.get("elsevier") or {}).get("inst_token")),
         },
         "digest": {
             "categories": bool(digest_cfg.get("categories", True)),
@@ -1366,6 +1402,26 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
                     if value:  # 留空 = 保持不变
                         ensure(["openalex"])["api_key"] = str(value).strip()
                         changed.append(key)
+                elif key == "elsevier.api_key":
+                    if value:  # 留空 = 保持不变
+                        ensure(["elsevier"])["api_key"] = str(value).strip()
+                        changed.append(key)
+                elif key == "elsevier.api_key_clear":
+                    if type(value) is not bool:
+                        raise RequestBodyError("elsevier.api_key_clear 必须是 JSON 布尔值 true/false")
+                    if value:
+                        ensure(["elsevier"])["api_key"] = ""
+                        changed.append("elsevier.api_key")
+                elif key == "elsevier.inst_token":
+                    if value:  # 留空 = 保持不变
+                        ensure(["elsevier"])["inst_token"] = str(value).strip()
+                        changed.append(key)
+                elif key == "elsevier.inst_token_clear":
+                    if type(value) is not bool:
+                        raise RequestBodyError("elsevier.inst_token_clear 必须是 JSON 布尔值 true/false")
+                    if value:
+                        ensure(["elsevier"])["inst_token"] = ""
+                        changed.append("elsevier.inst_token")
                 elif key == "web.enable_scheduler":
                     ensure(["web"])["enable_scheduler"] = parse_json_bool({key: value}, key)
                     changed.append(key)
@@ -2096,6 +2152,83 @@ def _reanalyze_article(ctx: WebContext, article_id: int, data: Optional[dict] = 
         lock.release()
 
 
+_ZOTERO_TARGET_FIELDS = ("collection_key", "new_collection", "user_id")
+
+
+def _batch_options(data: dict, kind: str) -> dict:
+    """Validate optional batch options; target fields are accepted for Zotero only."""
+    if kind not in ("zotero", "translate"):
+        raise BatchTaskError("kind 必须是 zotero 或 translate")
+    raw = data.get("options")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise BatchTaskError("options 必须是对象")
+    raw_target = data.get("target")
+    if raw_target is not None and not isinstance(raw_target, dict):
+        raise BatchTaskError("Zotero 目标格式无效")
+    top = {key: data[key] for key in _ZOTERO_TARGET_FIELDS if key in data}
+    target = dict(raw_target or {})
+    if any(key not in _ZOTERO_TARGET_FIELDS for key in target):
+        raise BatchTaskError("无效的 Zotero 目标字段")
+    if kind != "zotero":
+        has_target = bool(target) or bool(top) or any(
+            key in _ZOTERO_TARGET_FIELDS for key in raw)
+        if has_target:
+            raise BatchTaskError("仅 Zotero 任务支持目标分类")
+        return {}
+    merged = {}
+    for source in (raw, target, top):
+        for key, value in source.items():
+            if key not in _ZOTERO_TARGET_FIELDS:
+                raise BatchTaskError("无效的 Zotero 目标字段")
+            if key in merged and merged[key] != value:
+                raise BatchTaskError("Zotero 目标字段重复")
+            merged[key] = value
+    from integrations.zotero_client import ZOTERO_KEY_RE
+    if "collection_key" in merged:
+        value = merged["collection_key"]
+        if not isinstance(value, str):
+            raise BatchTaskError("Zotero 分类标识必须是字符串")
+        value = value.strip()
+        if value and not ZOTERO_KEY_RE.fullmatch(value):
+            raise BatchTaskError("无效的 Zotero 分类标识")
+        merged["collection_key"] = value
+    if "new_collection" in merged:
+        value = merged["new_collection"]
+        if not isinstance(value, str):
+            raise BatchTaskError("新分类名称必须是字符串")
+        value = value.strip()
+        if len(value) > 180:
+            raise BatchTaskError("分类名称过长")
+        if re.search(r"[\x00-\x1f\x7f]", value):
+            raise BatchTaskError("分类名称包含无效字符")
+        merged["new_collection"] = value
+    if "user_id" in merged:
+        value = merged["user_id"]
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise BatchTaskError("无效的 Zotero 用户标识")
+        value = str(value).strip()
+        if not value.isdigit() or len(value) > 20:
+            raise BatchTaskError("无效的 Zotero 用户标识")
+        merged["user_id"] = value
+    return merged
+
+
+def _zotero_target_fields(target: dict) -> dict:
+    key = str(target.get("key") or "")
+    path = str(target.get("path") or "")
+    if not path and not key:
+        path = "我的文库 / 未分类条目"
+    return {
+        "collection_key": key,
+        "collection_name": str(target.get("name") or ""),
+        "collection_parent": str(target.get("parent") or ""),
+        "collection_path": path,
+        "collection_created": bool(target.get("created")),
+    }
+
+
 def _process_background_batch(ctx: WebContext, kind: str, ids: list[int], options: dict,
                               config: dict, resources: Optional[dict] = None) -> list[dict]:
     resources = resources if resources is not None else {}
@@ -2104,24 +2237,64 @@ def _process_background_batch(ctx: WebContext, kind: str, ids: list[int], option
     if kind == "zotero":
         # Share the same guard and item synchronization with the synchronous API.
         with _zotero_lock:
-            from integrations.zotero_client import ZoteroClient
+            explicit_target = isinstance(options, dict) and (
+                "collection_key" in options or "new_collection" in options)
             if "zotero" not in resources:
                 try:
-                    resources["zotero"] = ZoteroClient(config)
+                    from integrations.zotero_client import ZoteroClient
+                    client_config = config
+                    if explicit_target:
+                        client_config = copy.deepcopy(config)
+                        zotero_cfg = client_config.get("zotero")
+                        if not isinstance(zotero_cfg, dict):
+                            zotero_cfg = {}
+                            client_config["zotero"] = zotero_cfg
+                        zotero_cfg["collection"] = ""
+                    resources["zotero"] = ZoteroClient(client_config)
                 except Exception:
                     resources["zotero"] = None
             client = resources["zotero"]
             if client is None:
-                return [{"id": aid, "ok": False, "error": "无法连接 Zotero，请检查配置"} for aid in ids]
+                return [{"id": aid, "ok": False, "error": "无法连接 Zotero，请检查配置",
+                         **({"collection_unknown": True} if explicit_target else {})} for aid in ids]
+            target = None
+            if explicit_target:
+                cache_key = json.dumps(options, sort_keys=True, ensure_ascii=False)
+                cache = resources.setdefault("zotero_targets", {})
+                entry = cache.get(cache_key)
+                if entry is None:
+                    from integrations.explore_zotero import CollectionError, resolve_target_info
+                    try:
+                        target = resolve_target_info(
+                            client.zot, options,
+                            expected_user=getattr(client, "user_id", ""),
+                            create=True,
+                        )
+                        entry = {"target": target}
+                    except CollectionError as exc:
+                        entry = {"error": str(exc)}
+                    except Exception:
+                        entry = {"error": "无法读取 Zotero 分类，请检查连接与读取权限"}
+                    cache[cache_key] = entry
+                if "error" in entry:
+                    return [{"id": aid, "ok": False, "retryable": True,
+                             "error": entry["error"], "collection_unknown": True} for aid in ids]
+                target = entry["target"]
             results = []
             for aid in ids:
                 try:
-                    results.append(_sync_zotero_item(snapshot, client, aid))
+                    row = _sync_zotero_item(snapshot, client, aid, target=target)
+                    if target is not None and "collection_path" not in row:
+                        row.update(_zotero_target_fields(target))
+                    results.append(row)
                 except Exception:
                     rows = ctx.db.get_articles_by_ids([aid])
                     safe = bool(rows and (rows[0].get("doi") or rows[0].get("zotero_key")))
-                    results.append({"id": aid, "ok": False, "retryable": safe,
-                                    "error": "Zotero 处理失败" + ("，可重试" if safe else "，请先核对远端条目，避免重复创建")})
+                    result = {"id": aid, "ok": False, "retryable": safe,
+                              "error": "Zotero 处理失败" + ("，可重试" if safe else "，请先核对远端条目，避免重复创建")}
+                    if target is not None:
+                        result.update(_zotero_target_fields(target))
+                    results.append(result)
             return results
     before = {row["id"]: row for row in ctx.db.get_articles_by_ids(ids)}
     request = {"ids": ids, "limit": len(ids)}
@@ -2148,12 +2321,17 @@ def _start_background_batch(ctx: WebContext, data: dict, retry_of: Optional[str]
         else:
             kind = data.get("kind")
             ids = article_ids(data.get("ids"))
-            options = {}
+            options = _batch_options(data, kind)
             provider = data.get("provider")
             if provider is not None:
                 if kind != "translate" or not isinstance(provider, str) or provider not in {"mymemory", "libretranslate"}:
                     raise BatchTaskError("无效的翻译提供方")
                 options["provider"] = provider
+            if kind == "zotero" and options.get("user_id"):
+                configured = (os.environ.get("ZOTERO_USER_ID")
+                              or str((ctx.config.get("zotero") or {}).get("user_id") or "")).strip()
+                if configured and configured != options["user_id"]:
+                    raise BatchTaskError("Zotero 用户库已变更，请重新选择目标分类")
             task = ctx.runner.batch.submit(kind, ids, options, ctx.config, processor,
                                            request_id=data.get("request_id"))
         return {"ok": True, "task": task, "task_id": task["task_id"]}, 202
@@ -2164,15 +2342,36 @@ def _start_background_batch(ctx: WebContext, data: dict, retry_of: Optional[str]
 _zotero_lock = threading.Lock()
 
 
-def _sync_zotero_item(ctx: WebContext, client, article_id: int) -> dict[str, Any]:
+def _sync_zotero_item(ctx: WebContext, client, article_id: int, target: Optional[dict] = None) -> dict[str, Any]:
     item = _get_article_detail(ctx, article_id)
     if item is None:
         return {"ok": False, "id": article_id, "error": "article not found"}
     if item.get("in_library") == 0 or item.get("library_removed_at"):
         with closing(ctx.connect_db()) as conn, conn:
             promote(conn, [article_id])
-    result = client.sync_article(
-        item, save_key=lambda key: ctx.db.update_article_fields(article_id, zotero_key=key))
+    save_key = lambda key: ctx.db.update_article_fields(article_id, zotero_key=key)
+    if target is None:
+        result = client.sync_article(item, save_key=save_key)
+    else:
+        result = client.sync_article(
+            item, collection=str(target.get("key") or ""), save_key=save_key,
+            file_existing=True,
+        )
+        result = {**result, **_zotero_target_fields(target)}
+        if result.get("already") and not target.get("key"):
+            memberships = result.pop("preserved_collections", None)
+            if memberships != []:
+                result["collection_path"] = ""
+                result["kept_original"] = True
+                if memberships:
+                    from integrations.explore_zotero import _collection_path, _rows
+                    try:
+                        if "_paths" not in target:
+                            rows = {r["key"]: r for r in _rows(client.zot)}
+                            target["_paths"] = {k: _collection_path(v, rows) for k, v in rows.items()}
+                        result["existing_paths"] = [target["_paths"][k] for k in memberships if k in target["_paths"]]
+                    except Exception:
+                        result["existing_paths"] = []
     return {**result, "id": article_id, "title": item.get("title") or ""}
 
 
@@ -2592,6 +2791,12 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/explore":
                 try:
+                    if "translation_jobs" in query:
+                        explorer = self.ctx.explorer
+                        with explorer.connection() as db:
+                            jobs = explorer.translations.list_all(db)
+                        self._json_response({"translation_jobs": jobs})
+                        return
                     if "highlights" in query:
                         self._json_response(self.ctx.explorer.highlights(query["highlights"][0]))
                         return
@@ -3438,6 +3643,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 data = _read_json_body(self) or {}
                 payload, code = _batch_translate_titles(self.ctx, data)
+                self._json_response(payload, code=code)
+                return
+
+            if path == "/api/articles/export":
+                if not self._require_token():
+                    return
+                data = _read_json_body(self) or {}
+                payload, code = _export_articles(self.ctx, data)
                 self._json_response(payload, code=code)
                 return
 

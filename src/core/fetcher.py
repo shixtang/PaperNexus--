@@ -164,7 +164,7 @@ NATURE_RSS_HEADERS = {**RSS_HEADERS, "Referer": "https://www.nature.com/"}
 
 # R2: MAX_FULLTEXT_CHARS 已从 fetchers.models 导入，不再本地定义
 # MAX_ABSTRACT_CHARS 在 fetchers.models 中不存在，保留本地定义
-MAX_ABSTRACT_CHARS = 3000
+MAX_ABSTRACT_CHARS = 20000
 
 # _page_cache 大小上限（R14）
 _PAGE_CACHE_MAX_SIZE = 500

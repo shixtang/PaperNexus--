@@ -5,7 +5,19 @@ const Workspace = (() => {
   const text = (id, value) => { el(id).textContent = value; };
   const configRoutes = {delivery:"schedule", channels:"schedule", scoring:"ai", subscriptions:"sources", tracking:"sources"};
   const trackViews = ["monitor","reports","tasks","trends"];
-  let current, recentRequest=0;
+  let current, recentRequest=0, fromPopstate=false;
+
+  function syncHash(hash, replace=false){
+    const target="#"+String(hash||"").replace(/^#/,"");
+    if(location.hash===target)return;
+    try{
+      if(!replace && !fromPopstate && typeof history.pushState==="function"){
+        history.pushState(null,"",target);
+      }else if(typeof history.replaceState==="function"){
+        history.replaceState(null,"",target);
+      }
+    }catch{/* history may be restricted in test harness */}
+  }
 
   function menu(open) {
     document.body.classList.toggle("menu-open",open);
@@ -89,29 +101,50 @@ const Workspace = (() => {
     const library=["database","reading"].includes(name);
     el("trackHead").hidden=!track;
     el("libraryNav").hidden=!library;
+    const backBtn=el("niBackToList");
+    if(backBtn)backBtn.hidden=!track||name==="monitor";
+    document.querySelectorAll("#trackHead .ni-links [data-go]").forEach(b=>{
+      if(b.dataset.go===name)b.setAttribute("aria-current","page");
+      else b.removeAttribute("aria-current");
+    });
     document.querySelectorAll(".panel-tabs [data-go]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.go===name)));
     select(track?"monitor":library?"database":name);
     if(track)overview();
     if(name==="tasks")Monitor.runs();
     const hash=location.hash.slice(1);
-    if(!(name==="reports" && hash.startsWith("digest_version=")) && !(name==="database" && hash.startsWith("q="))){
-      history.replaceState(null,"","#"+name);
+    const keepSpecial=(name==="reports" && hash.startsWith("digest_version="))
+      || (name==="database" && hash.startsWith("q="))
+      || (name==="explorer" && hash.startsWith("explorer/"));
+    if(!keepSpecial){
+      syncHash(name, !current);
     }
     window.scrollTo(0,0);
     if(name==="today"){overview();recent()}
   }
 
   async function go(name){
-    if(name==="papers")return Explorer.openPapers();
-    if(name==="read-ai")return Explorer.openReading();
-    if(name==="explorer")return Explorer.openHome();
-    if(Object.hasOwn(configRoutes,name)){
-      if(!current)showView("monitor");
-      return TrackConfig.open(configRoutes[name],name==="tracking"?"tracking":undefined);
+    const raw=String(name||"").replace(/^#/,"");
+    if(raw.startsWith("explorer/") && typeof Explorer!=="undefined" && Explorer.openRoute){
+      return Explorer.openRoute(raw);
     }
-    if(name==="settings"&&!el("view-settings").hidden)return change(name);
-    if(Object.hasOwn(VIEW_LOADERS,name))showView(name);
+    if(raw==="papers")return Explorer.openPapers();
+    if(raw==="read-ai")return Explorer.openReading();
+    if(raw==="explorer")return Explorer.openHome();
+    if(Object.hasOwn(configRoutes,raw)){
+      if(!current)showView("monitor");
+      return TrackConfig.open(configRoutes[raw],raw==="tracking"?"tracking":undefined);
+    }
+    if(raw==="settings"&&!el("view-settings").hidden)return change(raw);
+    if(Object.hasOwn(VIEW_LOADERS,raw))showView(raw);
     else showView("today");
+  }
+
+  function onHistoryNav(){
+    const hash=location.hash.slice(1);
+    if(hash.startsWith("digest_version=")||hash.startsWith("q="))return;
+    fromPopstate=true;
+    try{ go(hash||"today"); }
+    finally{ setTimeout(()=>{fromPopstate=false;},0); }
   }
 
   function init(){
@@ -122,6 +155,7 @@ const Workspace = (() => {
     el("menuToggle").onclick=()=>menu(true);
     el("menuClose").onclick=el("menuShade").onclick=()=>menu(false);
     document.addEventListener("keydown",e=>{if(e.key==="Escape")menu(false)});
+    window.addEventListener("popstate",onHistoryNav);
     document.addEventListener("click",e=>{
       const cfg=e.target.closest("[data-config]");
       if(cfg)return TrackConfig.open(cfg.dataset.config);
@@ -132,10 +166,17 @@ const Workspace = (() => {
     });
     document.addEventListener("explorer:tab",e=>{
       if(el("view-explorer").hidden)return;
-      const name=({reading:"read-ai",papers:"papers"})[e.detail]||"explorer";
+      const d=e.detail;
       select("explorer");
-      history.replaceState(null,"","#"+name);
-
+      if(d && typeof d==="object"){
+        const hash=d.id
+          ?`explorer/${Number(d.id)}${d.version?"/v"+Number(d.version):""}/${d.page||"papers"}`
+          :"explorer";
+        syncHash(hash, Boolean(d.replace));
+      }else{
+        const name=({reading:"read-ai",papers:"papers"})[d]||"explorer";
+        syncHash(name);
+      }
     });
     document.addEventListener("track-config:close",()=>{
       overview();
@@ -143,5 +184,5 @@ const Workspace = (() => {
     });
     Monitor.init();
   }
-  return {init,go,change,status,overview};
+  return {init,go,change,status,overview,syncHash};
 })();

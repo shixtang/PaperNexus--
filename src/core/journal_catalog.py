@@ -264,6 +264,52 @@ _CONCEPT_TERMS: dict[str, tuple[str, ...]] = {
 _CONCEPT_LABEL: dict[str, str] = {key: label for key, label, _terms in _CONCEPTS}
 _ASCII_TERM_RE = re.compile(r"^[a-z0-9 .\-]+$")
 
+# Explicit, transparent strong-chemistry signals used by the "化学高匹配"
+# shortcut.  Deliberately excludes broad words such as "molecular", "material"
+# or bare "chemical" so molecular biology / chemical engineering journals are
+# not swept in unless they carry a clear chemistry subject or title signal.
+_CHEMISTRY_SUBJECT_TERMS: tuple[str, ...] = (
+    "chemistry", "chemical science", "chemical sciences", "chemie", "chimie",
+    "electrochemistry", "photochemistry", "electrochem", "photochem",
+    "catalysis", "catalyst", "catalysts", "catalytic",
+)
+_CHEMISTRY_TITLE_TERMS: tuple[str, ...] = (
+    "chemistry", "chemical science", "chemical sciences", "chemical society",
+    "chemie", "chimie", "electrochemistry", "photochemistry", "catalysis",
+    "catalysts", "chem.",
+    "chemcatchem", "chemphyschem", "chembiochem", "chemsuschem", "chemmedchem",
+    "chemnanomat", "chemelectrochem", "chemistryselect", "chemistryopen",
+)
+
+
+def _chemistry_term_hits(text: str, terms: tuple[str, ...]) -> list[str]:
+    hits: list[str] = []
+    for term in terms:
+        term_norm = _norm(term)
+        if _term_in_text(term_norm, text) and term not in hits:
+            hits.append(term)
+    if "化学" in text and "化学工程" not in text and "化学工业" not in text:
+        hits.append("化学")
+    return hits
+
+
+def _chemistry_match(item: dict[str, Any]) -> tuple[str, int]:
+    subject_text = _norm(
+        (item.get("_subjects") or "") + " " + (item.get("_keywords") or "")
+    )
+    title_text = _norm(item.get("name") or "")
+    subject_hits = _chemistry_term_hits(subject_text, _CHEMISTRY_SUBJECT_TERMS)
+    title_hits = _chemistry_term_hits(title_text, _CHEMISTRY_TITLE_TERMS)
+    if not subject_hits and not title_hits:
+        return "", 0
+    parts: list[str] = []
+    if subject_hits:
+        parts.append("学科/关键词：" + "、".join(subject_hits[:4]))
+    if title_hits:
+        parts.append("刊名：" + "、".join(title_hits[:3]))
+    score = len(subject_hits) + len(title_hits) * 2
+    return "化学高匹配（" + "；".join(parts) + "）", score
+
 
 @lru_cache(maxsize=2048)
 def _term_pattern(term: str) -> Optional[re.Pattern[str]]:
@@ -743,6 +789,11 @@ def query_catalog(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
     size = _parse_positive_int(_first(query, "size"), "size", 20, 100)
     recommended = _parse_bool_flag(_first(query, "recommended"))
     unsubscribed = _parse_bool_flag(_first(query, "unsubscribed"))
+    preview = _parse_bool_flag(_first(query, "preview"))
+    smart_raw = _first(query, "smart").strip().lower()
+    if smart_raw and smart_raw != "chemistry":
+        raise CatalogError("smart 参数无效")
+    smart_chemistry = smart_raw == "chemistry"
 
     cas_filter: Optional[set[int]] = None
     if cas_raw:
@@ -800,7 +851,7 @@ def query_catalog(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
     resolved_field = _resolve_field(field_raw) if field_raw else None
     publisher_norm = _norm(publisher)
 
-    matched: list[tuple[int, dict[str, Any], str, int, bool, bool]] = []
+    matched: list[tuple[int, dict[str, Any], str, int, bool, bool, str, int]] = []
     for idx, item in enumerate(catalog):
         subscribed, enabled = _item_subscription(item, existing_names, existing_issns)
         if q and not _matches_search(item, q):
@@ -820,14 +871,33 @@ def query_catalog(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
             item.get("impact_factor") is None or item["impact_factor"] < min_if
         ):
             continue
+        if smart_chemistry:
+            chem_reason, chem_score = _chemistry_match(item)
+            if not chem_reason:
+                continue
+        else:
+            chem_reason, chem_score = "", 0
         if unsubscribed and subscribed:
             continue
         reason, score = _recommend_reason(item, topics) if recommended else ("", 0)
         if recommended and not reason:
             continue
-        matched.append((idx, item, reason, score, subscribed, enabled))
+        matched.append((idx, item, reason, score, subscribed, enabled, chem_reason, chem_score))
 
-    if recommended or q:
+    if smart_chemistry:
+        def _sort_if(item: dict[str, Any]) -> float:
+            value = item.get("impact_factor")
+            if isinstance(value, (int, float)) and math.isfinite(float(value)):
+                return float(value)
+            return 0.0
+
+        matched.sort(key=lambda row: (
+            -row[7],
+            -_sort_if(row[1]),
+            row[1].get("name", "").casefold(),
+            row[1].get("id", ""),
+        ))
+    elif recommended or q:
         matched.sort(key=lambda row: (
             -row[3] if recommended else 0,
             0 if q and (_norm(q) == _norm(row[1]["name"]) or _normalize_issn(q) in row[1]["issns"]) else
@@ -838,10 +908,18 @@ def query_catalog(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
         ))
 
     total = len(matched)
-    start = (page - 1) * size
-    page_rows = matched[start:start + size]
+    if preview:
+        # Preview returns the complete filtered result set in one response so
+        # the client can count and batch-subscribe across pages without
+        # silently truncating at the pagination boundary.
+        page_rows = matched
+        page = 1
+        size = max(1, total)
+    else:
+        start = (page - 1) * size
+        page_rows = matched[start:start + size]
     items = []
-    for _idx, item, reason, _score, subscribed, enabled in page_rows:
+    for _idx, item, reason, _score, subscribed, enabled, chem_reason, _chem_score in page_rows:
         if not recommended:
             reason, _ = _recommend_reason(item, topics)
         items.append({
@@ -855,18 +933,30 @@ def query_catalog(ctx: Any, query: dict[str, Any]) -> dict[str, Any]:
             "scu_grade": item.get("scu_grade") or "",
             "impact_factor": item.get("impact_factor"),
             "reason": reason,
+            "match_reason": chem_reason,
             "subscribed": bool(subscribed),
             "enabled": bool(enabled),
             "origin": item.get("origin", "doaj"),
         })
-    return {
+    result: dict[str, Any] = {
         "total": total,
         "catalog_count": len(catalog),
         "page": page,
         "size": size,
         "fields": list(FIELDS),
         "items": items,
+        "preview": bool(preview),
+        "readonly": bool((config.get("web") or {}).get("readonly", False)),
     }
+    if preview:
+        result["eligible"] = sum(
+            1 for row in page_rows if not row[4] and row[1].get("id")
+        )
+        result["skipped"] = sum(1 for row in page_rows if row[4])
+        result["skipped_disabled"] = sum(
+            1 for row in page_rows if row[4] and not row[5]
+        )
+    return result
 
 
 def _canonical(source_type: str, query: str) -> str:

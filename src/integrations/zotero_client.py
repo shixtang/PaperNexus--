@@ -251,6 +251,36 @@ def _deleted(item):
     return any(row.get("deleted") in (1, "1", True) for row in (item, item.get("data") or {}))
 
 
+def file_existing_item(zot, key: str, collection: str, tag: str = "", data: Optional[dict] = None) -> bool:
+    """Append a collection/tag to an existing Zotero item without dropping prior memberships."""
+    if not (collection or tag):
+        return False
+    if data is None:
+        data = zot.item(key)["data"]
+    changed = False
+    if collection:
+        collections = data.get("collections")
+        if not isinstance(collections, list):
+            collections = []
+            data["collections"] = collections
+        if collection not in collections:
+            collections.append(collection)
+            changed = True
+    if tag:
+        tags = data.get("tags")
+        if not isinstance(tags, list):
+            tags = []
+            data["tags"] = tags
+        if not any(isinstance(t, dict) and t.get("tag") == tag for t in tags):
+            tags.append({"tag": tag})
+            changed = True
+    if changed:
+        result = zot.update_item(data)
+        if result is False or getattr(result, "status_code", 200) >= 400:
+            raise ZoteroError("更新已有条目失败。")
+    return changed
+
+
 class ZoteroClient:
     def __init__(self, config: dict) -> None:
         cfg = config.get("zotero", {}) or {}
@@ -366,17 +396,31 @@ class ZoteroClient:
         return self.sync_article(article, collection=collection)["key"]
 
     def sync_article(self, article: dict, collection: Optional[str] = None,
-                     save_key: Optional[Callable[[str], bool]] = None) -> dict:
+                     save_key: Optional[Callable[[str], bool]] = None,
+                     *, file_existing: bool = False, tag: str = "") -> dict:
         """先保存父条目标识，再按远端子条目补齐笔记/PDF；重试不重建父条目。"""
-        key, _ = self.resolve_existing(article)
+        key, verified = self.resolve_existing(article)
         already = bool(key)
         if not key:
             key = self._create_article(article, collection)
         result = {"ok": True, "key": key, "already": already,
                   "note": "disabled", "pdf": "disabled", "warnings": []}
+        if not already:
+            result["filed"] = bool(collection or self._collection_key)
         if save_key is not None and not save_key(key):
             return {**result, "ok": False, "error": f"Zotero 条目 {key} 已存在，但本地记录保存失败；请先恢复本地记录，避免重复创建",
                     "retryable": bool(article.get("doi") or article.get("zotero_key"))}
+        if already and file_existing:
+            try:
+                if verified is None:
+                    verified = self.zot.item(key)["data"]
+                file_existing_item(self.zot, key, collection or "", tag, verified)
+                if not collection and isinstance(verified.get("collections"), list):
+                    result["preserved_collections"] = list(verified["collections"])
+                result["filed"] = bool(collection)
+            except Exception:
+                result["filed"] = False
+                result["warnings"].append("已有条目归入目标分类失败，请重试补齐")
         try:
             children = (self.zot.everything(self.zot.children(key))
                         if already and (self.include_note or self.attach_oa_pdf) else [])

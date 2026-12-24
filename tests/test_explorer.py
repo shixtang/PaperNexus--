@@ -140,8 +140,13 @@ class ExplorerTest(unittest.TestCase):
         self.post("save", id=eid, version=1, keys=["unknown"], status=400)
 
     @patch("core.explore_ai._complete", return_value="中文摘要")
+    @patch("core.abstract_web.lookup")
+    @patch("core.explore_abstracts.openaire", return_value={})
+    @patch("core.explore_abstracts.europe_pmc", return_value={})
     @patch("core.abstract_sources.lookup")
-    def test_abstract_recovery_and_translation(self, lookup, complete):
+    def test_abstract_recovery_and_translation(
+        self, lookup, europe_pmc, openaire, web_lookup, complete
+    ):
         self.paper["abstract"] = ""
         doi = self.paper["doi"]
         lookup.return_value = {doi: dict(abstract="Recovered", abstract_source="Crossref")}
@@ -157,6 +162,9 @@ class ExplorerTest(unittest.TestCase):
         selection = dict(id=eid, version=1, keys=[doi])
         self.post("abstracts", **selection)
         lookup.assert_called_once()
+        europe_pmc.assert_not_called()
+        openaire.assert_not_called()
+        web_lookup.assert_not_called()
         for _ in range(2):
             self.assertEqual(self.post("translateAbstract", **selection)["translations"][0]["abstract_zh"], "中文摘要")
         complete.assert_called_once()
@@ -295,7 +303,7 @@ class ExplorerTest(unittest.TestCase):
     def test_guards(self):
         self.assertEqual(requests.get(self.url, timeout=4).status_code, 401)
         self.assertEqual(requests.post(self.url, json={}, timeout=4).status_code, 401)
-        self.post("create", mode="keyword", query="test", limit=201, status=400)
+        self.post("create", mode="keyword", query="test", limit=-1, status=400)
         self.ctx.config["web"]["readonly"] = True
         self.post("create", mode="keyword", query="test", status=403)
         self.search.assert_not_called()

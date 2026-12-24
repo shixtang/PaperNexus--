@@ -11,11 +11,17 @@ const JournalCatalog = {
   _catalog: {
     seq: 0, page: 1, size: 20, total: 0, catalog_count: 0,
     items: [], fields: [], selected: new Map(),
-    loaded: false, stale: false, loading: false,
+    loaded: false, stale: false, loading: false, readonly: false,
   },
   _recommend: {
     seq: 0, page: 1, size: 20, total: 0, items: [],
     loaded: false, stale: false, loading: false,
+  },
+  _preview: {
+    seq: 0, mode: "", loading: false, loaded: false, running: false,
+    items: [], eligibleIds: [], total: 0, eligibleCount: 0,
+    skippedCount: 0, skippedDisabledCount: 0, failedIds: [],
+    totals: null, lastChannel: "crossref", message: "", messageOk: null,
   },
 
   init() {
@@ -130,6 +136,31 @@ const JournalCatalog = {
     }
     if (btn.id === "jcBatchSubscribe") {
       this._batchSubscribe(btn);
+      return;
+    }
+    if (btn.id === "jcSmartPreview") {
+      this._previewBatch("chemistry");
+      return;
+    }
+    if (btn.id === "jcFilteredPreview") {
+      this._previewBatch("filtered");
+      return;
+    }
+    if (btn.id === "jcSmartClear") {
+      if(this._preview.running)return;
+      this._clearPreview();
+      return;
+    }
+    if (btn.id === "jcSmartConfirm") {
+      this._confirmPreview();
+      return;
+    }
+    if (btn.id === "jcSmartRetry") {
+      this._retryFailed();
+      return;
+    }
+    if (btn.dataset.jcPreviewRetry) {
+      this._previewBatch(btn.dataset.jcPreviewRetry === "chemistry" ? "chemistry" : "filtered");
       return;
     }
     if (btn.id === "jcRefreshMine") {
@@ -356,6 +387,7 @@ const JournalCatalog = {
     this._catalog.catalog_count = catalogCount;
     this._catalog.items = items;
     if (fields.length) this._catalog.fields = fields;
+    if (data && typeof data.readonly === "boolean") this._setReadonly(data.readonly);
     for (const item of items) {
       const id = String(item && item.id != null ? item.id : "");
       if (id && item.subscribed && this._catalog.selected.has(id)) {
@@ -429,6 +461,8 @@ const JournalCatalog = {
       action = `<button type="button" class="secondary jc-btn" disabled>已订阅${item.enabled === false ? " · 停用" : ""}</button>`;
     } else if (!primary) {
       action = '<button type="button" class="secondary jc-btn" disabled>无法订阅</button>';
+    } else if (this._catalog.readonly) {
+      action = '<button type="button" class="secondary jc-btn" disabled title="只读模式不可订阅">只读模式</button>';
     } else {
       action = `<button type="button" class="jc-btn" data-jc-subscribe="${API.esc(primary)}" data-jc-list="${listName}">订阅</button>`;
     }
@@ -462,12 +496,23 @@ const JournalCatalog = {
       </span>`;
   },
 
+  _setReadonly(value) {
+    this._catalog.readonly = !!value;
+    const hint = this._el("jcReadonlyHint");
+    if (hint) hint.hidden = !this._catalog.readonly;
+    if (this._catalog.readonly && this._view) {
+      for (const btn of this._view.querySelectorAll("[data-jc-subscribe]")) btn.disabled = true;
+    }
+    this._updateSelectionUI();
+    this._updatePreviewButtons();
+  },
+
   _updateSelectionUI() {
     const n = this._catalog.selected.size;
     const countEl = this._el("jcSelectedCount");
     if (countEl) countEl.textContent = `已选 ${n} / 50`;
     const btn = this._el("jcBatchSubscribe");
-    if (btn) btn.disabled = n === 0 || n > 50 || this._busy;
+    if (btn) btn.disabled = n === 0 || n > 50 || this._busy || this._catalog.readonly;
     if (!this._view) return;
     for (const cb of this._view.querySelectorAll("[data-jc-pick]")) {
       const id = cb.dataset.jcPick;
@@ -514,6 +559,10 @@ const JournalCatalog = {
 
   _batchSubscribe(btn) {
     if (this._busy) return;
+    if (this._catalog.readonly) {
+      this._setMsg("jcCatalogMsg", "只读模式：当前服务禁止写入订阅。", false);
+      return;
+    }
     const ids = Array.from(this._catalog.selected.keys());
     if (!ids.length) {
       this._setMsg("jcCatalogMsg", "请先勾选要订阅的期刊。", false);
@@ -530,6 +579,10 @@ const JournalCatalog = {
 
   _subscribeSingle(id, listName, btn) {
     if (!id || this._busy) return;
+    if (this._catalog.readonly) {
+      this._setMsg(listName === "recommend" ? "jcRecommendMsg" : "jcCatalogMsg", "只读模式：当前服务禁止写入订阅。", false);
+      return;
+    }
     const channel = this._channel(listName === "recommend" ? "jcRecommendChannel" : "jcBatchChannel");
     this._subscribe({ ids: [id], channel: channel }, listName, btn);
   },
@@ -557,12 +610,414 @@ const JournalCatalog = {
       const skipped = Number(data && data.skipped) || 0;
       this._setMsg(msgId, `订阅完成：新增 ${added} 个，跳过 ${skipped} 个。`, true);
     } catch (err) {
+      if (err && err.status === 403) this._setReadonly(true);
       const text = err && err.message ? err.message : "请稍后重试";
       this._setMsg(msgId, "订阅失败：" + text, false);
     } finally {
       this._busy = false;
       if (btn) btn.disabled = false;
       this._updateSelectionUI();
+    }
+  },
+
+  _readPreviewParams(mode) {
+    const params = new URLSearchParams();
+    if (mode === "chemistry") {
+      params.set("smart", "chemistry");
+      const casEl = this._el("jcSmartCas");
+      const cas = casEl ? casEl.value.trim() : "";
+      if (cas) params.set("cas", cas);
+      const ifEl = this._el("jcSmartMinIf");
+      const minIf = ifEl ? ifEl.value.trim() : "";
+      if (ifEl?.validity?.badInput || (minIf && (!Number.isFinite(Number(minIf)) || Number(minIf)<0))) throw Error("最低 IF 必须为非负数");
+      if (minIf !== "" && Number.isFinite(Number(minIf)) && Number(minIf) >= 0) {
+        params.set("min_if", minIf);
+      }
+    } else {
+      const minIf = this._el("jcMinIf");
+      if (minIf?.validity?.badInput || Number(minIf?.value)<0) throw Error("最低 IF 必须为非负数");
+      const filters = this._readFilters(1, 20);
+      for (const [key, value] of filters.entries()) {
+        if (key === "page" || key === "size" || key === "unsubscribed") continue;
+        params.set(key, value);
+      }
+    }
+    params.set("preview", "1");
+    return params;
+  },
+
+  _setPreviewMessage(text, ok) {
+    this._preview.message = text || "";
+    this._preview.messageOk = ok === true ? true : (ok === false ? false : null);
+    const el = this._el("jcSmartMsg");
+    if (!el) return;
+    el.textContent = this._preview.message;
+    el.className = "jc-msg small " + (
+      this._preview.messageOk === true ? "ok" : (this._preview.messageOk === false ? "err" : "muted")
+    );
+  },
+
+  async _previewBatch(mode) {
+    if (this._busy || this._preview.loading) return;
+    const target = mode === "chemistry" ? "chemistry" : "filtered";
+    const seq = ++this._preview.seq;
+    this._preview.loading = true;
+    this._preview.mode = target;
+    this._preview.failedIds = [];
+    this._preview.totals = null;
+    this._preview.items = [];
+    this._preview.eligibleIds = [];
+    this._preview.eligibleCount = 0;
+    this._preview.skippedCount = 0;
+    this._preview.skippedDisabledCount = 0;
+    this._preview.total = 0;
+    const panel = this._el("jcSmartPanel");
+    if (panel) panel.hidden = false;
+    const clearBtn = this._el("jcSmartClear");
+    if (clearBtn) clearBtn.hidden = false;
+    const summaryEl = this._el("jcSmartSummary");
+    if (summaryEl) {
+      summaryEl.textContent = target === "chemistry"
+        ? "化学高匹配 · 正在预览全部匹配…"
+        : "当前筛选 · 正在预览全部匹配…";
+    }
+    const listEl = this._el("jcSmartList");
+    if (listEl) listEl.innerHTML = '<div class="jc-empty">正在加载预览…</div>';
+    this._setPreviewMessage("", null);
+    this._updatePreviewButtons();
+    try {
+      const params = this._readPreviewParams(target);
+      this._preview.criteria = params.toString();
+      const data = await API.get("/api/journal-catalog?" + params.toString());
+      if (seq !== this._preview.seq) return;
+      this._preview.loading = false;
+      this._preview.loaded = true;
+      if (!data?.preview || !Array.isArray(data.items) || data.items.length !== data.total) {
+        throw Error("服务未返回完整跨页清单，请更新并重启服务后再预览。");
+      }
+      this._applyPreviewData(data, target);
+      this._renderPreview();
+    } catch (err) {
+      if (seq !== this._preview.seq) return;
+      this._preview.loading = false;
+      this._preview.loaded = false;
+      this._preview.items = [];
+      this._preview.eligibleIds = [];
+      const text = err && err.message ? err.message : "加载失败";
+      if (summaryEl) summaryEl.textContent = "预览失败";
+      if (listEl) {
+        listEl.innerHTML = `<div class="jc-empty">预览失败：${API.esc(text)}<br><button type="button" class="secondary jc-btn" data-jc-preview-retry="${API.esc(target)}">重试预览</button></div>`;
+      }
+      this._setPreviewMessage("预览失败：" + text, false);
+      this._updatePreviewButtons();
+    }
+  },
+
+  _applyPreviewData(data, mode) {
+    const items = Array.isArray(data && data.items) ? data.items : [];
+    const total = Math.max(0, Number(data && data.total) || items.length);
+    const eligibleItems = items.filter((item) => {
+      if (!item || item.subscribed) return false;
+      const id = String(item.id != null ? item.id : "").trim();
+      return !!id;
+    });
+    const skippedItems = items.filter((item) => item && item.subscribed);
+    this._preview.mode = mode;
+    this._preview.items = items;
+    this._preview.total = Math.max(total, items.length);
+    this._preview.eligibleIds = eligibleItems.map((item) => String(item.id));
+    this._preview.eligibleCount = eligibleItems.length;
+    this._preview.skippedCount = Math.max(
+      skippedItems.length,
+      Math.max(0, Number(data && data.skipped) || 0)
+    );
+    this._preview.skippedDisabledCount = Math.max(
+      skippedItems.filter((item) => item.enabled === false).length,
+      Math.max(0, Number(data && data.skipped_disabled) || 0)
+    );
+    if (data && typeof data.readonly === "boolean") this._setReadonly(data.readonly);
+    if (!items.length) {
+      this._setPreviewMessage("没有符合条件的期刊，请放宽分区、影响因子或筛选条件后重试。", null);
+    } else if (!eligibleItems.length) {
+      this._setPreviewMessage(`符合条件的 ${this._preview.total} 刊均已订阅（含停用），无需重复订阅。`, null);
+    } else {
+      this._setPreviewMessage("", null);
+    }
+  },
+
+  _renderPreviewRow(item) {
+    const id = String(item && item.id != null ? item.id : "");
+    const name = String(item && item.name != null ? item.name : "未命名期刊");
+    const issns = Array.isArray(item && item.issns)
+      ? item.issns.map((x) => String(x)).filter(Boolean)
+      : [];
+    const primary = id || (issns[0] || "");
+    const issnList = issns.slice();
+    if (primary && !issnList.includes(primary)) issnList.unshift(primary);
+    const subscribed = !!(item && item.subscribed);
+    const done = !!(item && item._batchDone);
+    const skipped = subscribed || done;
+    const subParts = [];
+    if (issnList.length) subParts.push(`<span class="mono">ISSN ${API.esc(issnList.join(" · "))}</span>`);
+    if (item && item.publisher) subParts.push(`<span>${API.esc(item.publisher)}</span>`);
+    const badges = [];
+    if (item && item.field) badges.push(`<span class="jc-chip blue">${API.esc(item.field)}</span>`);
+    const zone = Number(item && item.cas_zone);
+    if (Number.isInteger(zone) && zone >= 1 && zone <= 4) badges.push(`<span class="jc-chip">中科院 ${zone}区</span>`);
+    if (/^Q[1-4]$/.test(String(item && item.jcr || ""))) badges.push(`<span class="jc-chip">JCR ${API.esc(item.jcr)}</span>`);
+    if (item && item.scu_grade) badges.push(`<span class="jc-chip green">川大 ${API.esc(item.scu_grade)}</span>`);
+    const ifv = item ? item.impact_factor : null;
+    if (ifv !== null && ifv !== undefined && ifv !== "" && Number.isFinite(Number(ifv))) {
+      badges.push(`<span class="jc-chip amber">IF ${API.esc(ifv)}</span>`);
+    }
+    let stateChip;
+    if (subscribed) {
+      stateChip = `<span class="jc-chip ${item.enabled === false ? "muted" : "green"}">${item.enabled === false ? "已订阅 · 停用（跳过）" : "已订阅（跳过）"}</span>`;
+    } else if (done) {
+      stateChip = '<span class="jc-chip green">本次已处理</span>';
+    } else {
+      stateChip = '<span class="jc-chip blue">待订阅</span>';
+    }
+    const matchReason = item && item.match_reason ? String(item.match_reason) : "";
+    const interestReason = item && item.reason ? String(item.reason) : "";
+    return `<div class="jc-smart-row${skipped ? " is-skipped" : ""}">
+      <div class="jc-item-main">
+        <div class="jc-item-title"><span class="jc-name">${API.esc(name)}</span>${stateChip}</div>
+        <div class="jc-item-sub">${subParts.join("")}</div>
+        ${badges.length ? `<div class="jc-badges">${badges.join("")}</div>` : ""}
+        ${matchReason ? `<div class="jc-reason"><b>化学匹配依据</b>${API.esc(matchReason)}</div>` : ""}
+        ${interestReason ? `<div class="jc-reason jc-reason-interest"><b>研究方向</b>${API.esc(interestReason)}</div>` : ""}
+      </div>
+    </div>`;
+  },
+
+  _renderPreview() {
+    const panel = this._el("jcSmartPanel");
+    if (panel) panel.hidden = false;
+    const summaryEl = this._el("jcSmartSummary");
+    const items = this._preview.items || [];
+    const label = this._preview.mode === "chemistry" ? "化学高匹配" : "当前筛选";
+    if (summaryEl) {
+      const disabledNote = this._preview.skippedDisabledCount
+        ? `（含停用 ${this._preview.skippedDisabledCount} 刊）`
+        : "";
+      summaryEl.textContent = `${label}：共匹配 ${this._preview.total} 刊 · 可订阅 ${this._preview.eligibleCount} 刊 · 已订阅跳过 ${this._preview.skippedCount} 刊${disabledNote}`;
+    }
+    const listEl = this._el("jcSmartList");
+    if (listEl) {
+      if (!items.length) {
+        listEl.innerHTML = '<div class="jc-empty">没有符合条件的期刊，试试放宽分区、影响因子或筛选条件。</div>';
+      } else {
+        let shown = 0;
+        listEl.replaceChildren();
+        const appendRows = () => {
+          listEl.querySelector("[data-preview-more]")?.remove();
+          const chunk = items.slice(shown, shown + 100);
+          listEl.insertAdjacentHTML("beforeend", chunk.map(item=>this._renderPreviewRow(item)).join(""));
+          shown += chunk.length;
+          if (shown < items.length) {
+            const more = document.createElement("button");
+            more.type = "button";
+            more.dataset.previewMore = "1";
+            more.className = "secondary jc-btn";
+            more.textContent = `继续查看（已展示 ${shown} / ${items.length} 本，确认时处理全部匹配）`;
+            more.onclick = appendRows;
+            listEl.append(more);
+          }
+        };
+        appendRows();
+      }
+    }
+    const msgEl = this._el("jcSmartMsg");
+    if (msgEl) {
+      msgEl.textContent = this._preview.message || "";
+      msgEl.className = "jc-msg small " + (
+        this._preview.messageOk === true ? "ok" : (this._preview.messageOk === false ? "err" : "muted")
+      );
+    }
+    this._updatePreviewButtons();
+  },
+
+  _updatePreviewButtons() {
+    const confirmBtn = this._el("jcSmartConfirm");
+    const retryBtn = this._el("jcSmartRetry");
+    const clearBtn = this._el("jcSmartClear");
+    const running = !!this._busy || !!this._preview.loading || !!this._preview.running;
+    const n = (this._preview.eligibleIds || []).length;
+    const failed = (this._preview.failedIds || []).length;
+    if (confirmBtn) {
+      confirmBtn.disabled = running || this._catalog.readonly || n === 0 || !!this._preview.totals;
+      confirmBtn.textContent = n ? `确认订阅 ${n} 刊` : "确认订阅";
+      confirmBtn.title = this._catalog.readonly ? "只读模式不可订阅" : "";
+    }
+    if (retryBtn) {
+      retryBtn.hidden = failed === 0;
+      retryBtn.disabled = running || this._catalog.readonly;
+      retryBtn.textContent = failed ? `重试失败项（${failed}）` : "重试失败项";
+      retryBtn.title = this._catalog.readonly ? "只读模式不可订阅" : "";
+    }
+    if (clearBtn) clearBtn.hidden = !(this._preview.loaded || this._preview.loading || this._preview.message);
+  },
+
+  _clearPreview() {
+    this._preview.seq += 1;
+    this._preview.loading = false;
+    this._preview.loaded = false;
+    this._preview.running = false;
+    this._preview.mode = "";
+    this._preview.items = [];
+    this._preview.eligibleIds = [];
+    this._preview.eligibleCount = 0;
+    this._preview.skippedCount = 0;
+    this._preview.skippedDisabledCount = 0;
+    this._preview.total = 0;
+    this._preview.failedIds = [];
+    this._preview.totals = null;
+    this._preview.message = "";
+    this._preview.messageOk = null;
+    const panel = this._el("jcSmartPanel");
+    if (panel) panel.hidden = true;
+    const summaryEl = this._el("jcSmartSummary");
+    if (summaryEl) summaryEl.textContent = "";
+    const listEl = this._el("jcSmartList");
+    if (listEl) listEl.innerHTML = "";
+    this._setMsg("jcSmartMsg", "", null);
+    const clearBtn = this._el("jcSmartClear");
+    if (clearBtn) clearBtn.hidden = true;
+    this._updatePreviewButtons();
+  },
+
+  _markPreviewDone(ids) {
+    const wanted = new Set((ids || []).map((id) => String(id)));
+    for (const item of this._preview.items || []) {
+      if (item && wanted.has(String(item.id))) item._batchDone = true;
+    }
+  },
+
+  _confirmPreview() {
+    if (this._busy || this._preview.loading) return;
+    if (this._catalog.readonly) {
+      this._setPreviewMessage("只读模式：当前服务禁止写入订阅，无法批量订阅。", false);
+      return;
+    }
+    try {
+      if (this._preview.criteria !== this._readPreviewParams(this._preview.mode).toString()) {
+        this._setPreviewMessage("筛选条件已变化，请重新预览后再确认。", false);
+        return;
+      }
+    } catch (err) { this._setPreviewMessage(err.message, false); return; }
+    const ids = (this._preview.eligibleIds || []).slice();
+    if (!ids.length) {
+      this._setPreviewMessage("没有可订阅的期刊，请重新预览。", false);
+      return;
+    }
+    if (this._preview.totals) return;
+    const channel = this._channel("jcBatchChannel");
+    const label = this._preview.mode === "chemistry" ? "化学高匹配" : "当前筛选";
+    const chunks = Math.ceil(ids.length / 50);
+    if (!confirm(`将按「${label}」通过 ${channel === "openalex" ? "OpenAlex" : "Crossref"} 订阅 ${ids.length} 本期刊（分 ${chunks} 批，每批最多 50 本；已订阅和停用期刊不会改动）。下次采集生效，是否继续？`)) return;
+    this._runChunks(ids, channel, false);
+  },
+
+  _retryFailed() {
+    if (this._busy) return;
+    if (this._catalog.readonly) {
+      this._setPreviewMessage("只读模式：当前服务禁止写入订阅，无法重试。", false);
+      return;
+    }
+    const ids = (this._preview.failedIds || []).slice();
+    if (!ids.length) return;
+    this._runChunks(ids, this._preview.lastChannel || this._channel("jcBatchChannel"), true);
+  },
+
+  async _runChunks(ids, channel, isRetry) {
+    if (this._busy || !ids.length) return;
+    this._busy = true;
+    this._preview.running = true;
+    this._preview.failedIds = [];
+    this._preview.lastChannel = channel;
+    if (!this._preview.totals) {
+      this._preview.totals = { added: 0, skipped: 0, failed: 0 };
+    }
+    this._updatePreviewButtons();
+    this._updateSelectionUI();
+    const chunks = [];
+    for (let i = 0; i < ids.length; i += 50) chunks.push(ids.slice(i, i + 50));
+    const total = ids.length;
+    let runAdded = 0;
+    let runSkipped = 0;
+    const failed = [];
+    let completed = 0;
+    let lastError = "";
+    let fatal = "";
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      if (fatal) {
+        failed.push(...chunk);
+        completed += chunk.length;
+        continue;
+      }
+      const baseAdded = this._preview.totals.added;
+      const baseSkipped = this._preview.totals.skipped;
+      this._setPreviewMessage(
+        `正在订阅：第 ${i + 1} / ${chunks.length} 批，已完成 ${completed} / ${total} 本；已新增 ${baseAdded + runAdded}，跳过 ${baseSkipped + runSkipped}。`,
+        null
+      );
+      try {
+        const data = await API.post("/api/journal-catalog/subscribe", { channel, ids: chunk });
+        runAdded += Number(data && data.added) || 0;
+        runSkipped += Number(data && data.skipped) || 0;
+        completed += chunk.length;
+        this._markPreviewDone(chunk);
+      } catch (err) {
+        const msg = err && err.message ? err.message : "请求失败";
+        lastError = msg;
+        failed.push(...chunk);
+        completed += chunk.length;
+        if (err && err.status === 403) {
+          fatal = msg;
+          this._setReadonly(true);
+        }
+      }
+      this._setPreviewMessage(
+        `正在订阅：第 ${i + 1} / ${chunks.length} 批，已完成 ${completed} / ${total} 本；已新增 ${this._preview.totals.added + runAdded}，跳过 ${this._preview.totals.skipped + runSkipped}，失败 ${failed.length}。`,
+        failed.length ? false : null
+      );
+    }
+    this._preview.totals.added += runAdded;
+    this._preview.totals.skipped += runSkipped;
+    this._preview.totals.failed = failed.length;
+    this._preview.failedIds = failed;
+    this._preview.running = false;
+    this._busy = false;
+    if (!failed.length) {
+      this._setPreviewMessage(
+        `订阅完成：新增 ${this._preview.totals.added} 个，跳过 ${this._preview.totals.skipped} 个（含已订阅/停用/重复）。`,
+        true
+      );
+    } else if (fatal) {
+      this._setPreviewMessage(
+        `只读模式：${fatal}。已新增 ${this._preview.totals.added} 个，跳过 ${this._preview.totals.skipped} 个，失败 ${failed.length} 个未订阅。`,
+        false
+      );
+    } else {
+      this._setPreviewMessage(
+        `部分完成：已新增 ${this._preview.totals.added} 个，跳过 ${this._preview.totals.skipped} 个，失败 ${failed.length} 个（${lastError || "请求失败"}）。可点击「重试失败项」仅重试失败的期刊。`,
+        false
+      );
+    }
+    this._renderPreview();
+    this._updateSelectionUI();
+    this._updatePreviewButtons();
+    if (runAdded > 0 || runSkipped > 0) {
+      this._catalog.stale = true;
+      this._recommend.stale = true;
+      if (typeof Journals !== "undefined" && Journals.load) {
+        try { await Journals.load(); } catch (e) { /* 列表刷新失败不覆盖订阅结果 */ }
+      }
+      if (this._catalog.loaded) {
+        try { await this._loadCatalog(this._catalog.page || 1); } catch (e) { /* 目录刷新失败不覆盖订阅结果 */ }
+      }
     }
   },
 

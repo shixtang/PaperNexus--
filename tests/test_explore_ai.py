@@ -160,3 +160,80 @@ class ExploreAITests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ai.score(self.config, "topic", self.papers * 11)
         self.assertFalse(self.server.calls)
+
+    def test_plan_truncates_and_normalizes(self):
+        from core.explore_intent import plan
+        payload = {
+            "queries": [
+                "epoxy resin diffusion",
+                "water diffusion epoxy resin",
+                "epoxy resin diffusion",
+                "free volume epoxy resin",
+                "gas transport epoxy network",
+            ],
+            "concepts": [{
+                "label": "环氧树脂",
+                "terms": [
+                    "epoxy resin", "water diffusion", "moisture diffusion",
+                    "free volume", "segmental mobility", "molecular dynamics",
+                    "hydrogen bonding", "interfacial diffusion", "ion transport",
+                ],
+            }],
+            "exclude": None,
+            "top": None,
+            "note": "请人工核对检索范围",
+        }
+        self.server.queue = [(200, json.dumps(payload))]
+        result = plan(self.config, "帮我找一下环氧树脂微观扩散机理研究的高质量文献",
+                      guidance="领域规划")
+        self.assertEqual(result["queries"], [
+            "epoxy resin diffusion", "water diffusion epoxy resin", "free volume epoxy resin",
+        ])
+        self.assertEqual(result["concepts"][0]["terms"], payload["concepts"][0]["terms"][:8])
+        self.assertEqual(result["exclude"], [])
+        self.assertIs(result["top"], False)
+        self.assertIn("前 3 项", result["note"])
+        self.assertIn("前 8 项", result["note"])
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_plan_accepts_prose_around_json(self):
+        from core.explore_intent import plan
+        payload = {
+            "queries": ["epoxy resin diffusion"],
+            "concepts": [{"label": "环氧树脂", "terms": ["epoxy resin"]}],
+        }
+        reply = "以下是检索计划：\n" + json.dumps(payload) + "\n以上供参考。"
+        self.server.queue = [(200, reply)]
+        result = plan(self.config, "找环氧树脂扩散文献", guidance="领域规划")
+        self.assertEqual(result["queries"], ["epoxy resin diffusion"])
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_plan_missing_concepts_field_error(self):
+        from core.explore_intent import plan
+        for payload in (
+            {"queries": ["epoxy resin diffusion"], "note": "RAW_PAYLOAD_SENTINEL"},
+            {"queries": ["epoxy resin diffusion"], "concepts": [],
+             "note": "RAW_PAYLOAD_SENTINEL"},
+        ):
+            self.server.calls = []
+            self.server.queue = [(200, json.dumps(payload))]
+            with self.assertRaises(ValueError) as ctx:
+                plan(self.config, "找环氧树脂扩散文献")
+            message = str(ctx.exception)
+            self.assertIn("concepts", message)
+            self.assertNotIn("RAW_PAYLOAD_SENTINEL", message)
+            self.assertEqual(len(self.server.calls), 1)
+
+    def test_plan_url_in_queries_rejected_without_leak(self):
+        from core.explore_intent import plan
+        payload = {
+            "queries": ["epoxy resin diffusion", "https://example.invalid/secret"],
+            "concepts": [{"label": "环氧树脂", "terms": ["epoxy resin"]}],
+        }
+        self.server.queue = [(200, json.dumps(payload))]
+        with self.assertRaises(ValueError) as ctx:
+            plan(self.config, "找环氧树脂扩散文献")
+        message = str(ctx.exception)
+        self.assertIn("queries", message)
+        self.assertNotIn("example.invalid", message)
+        self.assertEqual(len(self.server.calls), 1)

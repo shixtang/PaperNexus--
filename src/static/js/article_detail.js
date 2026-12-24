@@ -202,6 +202,11 @@ const Detail = {
   async pushZotero() {
     const a = this.article;
     if (!a) return;
+    if (typeof Monitor !== "undefined" && document.getElementById("view-monitor")?.hidden === false) {
+      this.close();
+      Monitor.openZoteroDialog([a.id]);
+      return;
+    }
     try {
       const resp = await API.post(`/api/articles/${a.id}/zotero`, {});
       if (resp.ok) {

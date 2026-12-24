@@ -155,6 +155,13 @@ const Settings = {
         <div id="oaCreditsMsg" class="small" role="status"></div>
         <p class="small" style="margin:8px 0 0;"><span id="oaKeyStatus">${c.openalex?.api_key_set ? "当前使用已保存的 Key" : "尚未配置 Key"}</span>。保存后立即生效（采集/追踪/摘要补全共用）。未配置 key 时也能用，只是额度很小容易 429。</p>
       </div>
+      <div class="card"><h3>Elsevier 摘要 API（可选）</h3>
+        ${this.fieldRow("API Key", `<input id="s_els_key" type="password" value="" placeholder="${c.elsevier?.api_key_set ? "已配置 " + API.esc(c.elsevier.api_key_masked) + "（留空保持不变）" : "仅用于补 Elsevier 论文摘要，留空则跳过"}" />
+          <label class="small" style="margin-left:8px;"><input id="s_els_key_clear" type="checkbox" /> 清除</label>`)}
+        ${this.fieldRow("机构 Token", `<input id="s_els_inst" type="password" value="" placeholder="${c.elsevier?.inst_token_set ? "已配置 " + API.esc(c.elsevier.inst_token_masked) + "（留空保持不变）" : "没有就留空"}" />
+          <label class="small" style="margin-left:8px;"><input id="s_els_inst_clear" type="checkbox" /> 清除</label>`)}
+        <p class="small" style="margin:8px 0 0;">仅用于补 Elsevier（ScienceDirect / Scopus）论文摘要，不下载全文；留空则自动跳过。也可用环境变量 ELSEVIER_API_KEY / ELSEVIER_INST_TOKEN。</p>
+      </div>
       <div class="card"><h3>屏蔽名单 <span class="small muted" id="blCount"></span></h3>
         <p class="small muted" style="margin:0 0 8px;">清理低分删除的文章会记录在此，抓取时不再回流入库。误删的可在下方解除屏蔽。</p>
         <div id="blockListBox" class="small"></div>
@@ -658,6 +665,12 @@ const Settings = {
     candidate["zotero.attach_oa_pdf"] = chk("s_zot_pdf");
     const oaKey = val("s_oa_key").trim();
     if (oaKey) candidate["openalex.api_key"] = oaKey;
+    const elsKey = val("s_els_key").trim();
+    if (chk("s_els_key_clear")) candidate["elsevier.api_key_clear"] = true;
+    else if (elsKey) candidate["elsevier.api_key"] = elsKey;
+    const elsInst = val("s_els_inst").trim();
+    if (chk("s_els_inst_clear")) candidate["elsevier.inst_token_clear"] = true;
+    else if (elsInst) candidate["elsevier.inst_token"] = elsInst;
     candidate["tracking.enabled"] = chk("s_track_on");
     candidate["tracking.citation_check_days"] = parseInt(val("s_track_cit")) || 3;
     candidate["tracking.author_check_days"] = parseInt(val("s_track_au")) || 3;
