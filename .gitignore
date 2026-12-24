@@ -60,6 +60,7 @@ config/maintenance.yaml
 /config/*
 !/config/config_template.yaml
 !/config/source_presets.json
+!/config/porous_materials_presets.json
 /data/*
 !/data/db/
 /data/db/*

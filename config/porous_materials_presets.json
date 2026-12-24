@@ -1,0 +1,401 @@
+{
+  "name": "porous_materials_and_separation",
+  "title": "多孔材料、吸附分离与分子模拟",
+  "version": "1.0",
+  "description": "按期刊订阅，Nature 系使用官方 RSS，其余按 ISSN 取 Crossref 元数据。登记可能延迟，摘要可能缺失。",
+  "sources": [
+    {
+      "name": "Journal of Porous Materials",
+      "category": "吸附、膜与分离",
+      "issn": "1380-2224",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1380-2224",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Separation and Purification Reviews",
+      "category": "吸附、膜与分离",
+      "issn": "1542-2119",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1542-2119",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Separation Science and Technology",
+      "category": "吸附、膜与分离",
+      "issn": "0149-6395",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0149-6395",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Journal of Membrane Science Letters",
+      "category": "吸附、膜与分离",
+      "issn": "2772-4212",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2772-4212",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Membranes",
+      "category": "吸附、膜与分离",
+      "issn": "2077-0375",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2077-0375",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Journal of Inclusion Phenomena and Macrocyclic Chemistry",
+      "category": "吸附、膜与分离",
+      "issn": "1388-3127",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1388-3127",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Carbon",
+      "category": "吸附、膜与分离",
+      "issn": "0008-6223",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0008-6223",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Fluid Phase Equilibria",
+      "category": "吸附、膜与分离",
+      "issn": "0378-3812",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0378-3812",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Journal of Chemical & Engineering Data",
+      "category": "吸附、膜与分离",
+      "issn": "0021-9568",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0021-9568",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Molecular Simulation",
+      "category": "分子模拟与化工",
+      "issn": "0892-7022",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0892-7022",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Molecular Physics",
+      "category": "分子模拟与化工",
+      "issn": "0026-8976",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0026-8976",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "Computational and Theoretical Chemistry",
+      "category": "分子模拟与化工",
+      "issn": "2210-271X",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2210-271X",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Modelling and Simulation in Materials Science and Engineering",
+      "category": "分子模拟与化工",
+      "issn": "0965-0393",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0965-0393",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chemical Engineering Science",
+      "category": "分子模拟与化工",
+      "issn": "0009-2509",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0009-2509",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Computers & Chemical Engineering",
+      "category": "分子模拟与化工",
+      "issn": "0098-1354",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0098-1354",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chemical Engineering Research & Design",
+      "category": "分子模拟与化工",
+      "issn": "0263-8762",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0263-8762",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chinese Journal of Chemical Engineering",
+      "category": "分子模拟与化工",
+      "issn": "1004-9541",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1004-9541",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Journal of Colloid and Interface Science",
+      "category": "分子模拟与化工",
+      "issn": "0021-9797",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0021-9797",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Journal of Environmental Chemical Engineering",
+      "category": "分子模拟与化工",
+      "issn": "2213-3437",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2213-3437",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "Dalton Transactions",
+      "category": "配位化学与晶体工程",
+      "issn": "1477-9226",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1477-9226",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "CrystEngComm",
+      "category": "配位化学与晶体工程",
+      "issn": "1466-8033",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1466-8033",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Crystal Growth & Design",
+      "category": "配位化学与晶体工程",
+      "issn": "1528-7483",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1528-7483",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "Inorganic Chemistry",
+      "category": "配位化学与晶体工程",
+      "issn": "0020-1669",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0020-1669",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Coordination Chemistry Reviews",
+      "category": "配位化学与晶体工程",
+      "issn": "0010-8545",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0010-8545",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chemical Communications",
+      "category": "配位化学与晶体工程",
+      "issn": "1359-7345",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1359-7345",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Green Chemistry",
+      "category": "配位化学与晶体工程",
+      "issn": "1463-9262",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1463-9262",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "ACS Sustainable Chemistry & Engineering",
+      "category": "配位化学与晶体工程",
+      "issn": "2168-0485",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2168-0485",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "ChemSusChem",
+      "category": "配位化学与晶体工程",
+      "issn": "1864-5631",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1864-5631",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chinese Journal of Catalysis",
+      "category": "配位化学与晶体工程",
+      "issn": "1872-2067",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1872-2067",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "Chemical Society Reviews",
+      "category": "化学与材料前沿",
+      "issn": "0306-0012",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0306-0012",
+      "verified": "已核对 ISSN 并取回 Crossref 论文"
+    },
+    {
+      "name": "Chemical Reviews",
+      "category": "化学与材料前沿",
+      "issn": "0009-2665",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0009-2665",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Accounts of Chemical Research",
+      "category": "化学与材料前沿",
+      "issn": "0001-4842",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "0001-4842",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Chem",
+      "category": "化学与材料前沿",
+      "issn": "2451-9294",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2451-9294",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Matter",
+      "category": "化学与材料前沿",
+      "issn": "2590-2385",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2590-2385",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Advanced Science",
+      "category": "化学与材料前沿",
+      "issn": "2198-3844",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "2198-3844",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Small",
+      "category": "化学与材料前沿",
+      "issn": "1613-6810",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1613-6810",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Energy & Environmental Science",
+      "category": "化学与材料前沿",
+      "issn": "1754-5692",
+      "max_articles": 100,
+      "source_type": "crossref",
+      "query": "1754-5692",
+      "verified": "已核对本地期刊目录 ISSN，实时采集待验证"
+    },
+    {
+      "name": "Communications Chemistry",
+      "category": "化学与材料前沿",
+      "issn": "2399-3669",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/commschem.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    },
+    {
+      "name": "Communications Materials",
+      "category": "化学与材料前沿",
+      "issn": "2662-4443",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/commsmat.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    },
+    {
+      "name": "Nature Reviews Chemistry",
+      "category": "化学与材料前沿",
+      "issn": "2397-3358",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/natrevchem.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    },
+    {
+      "name": "Nature Synthesis",
+      "category": "化学与材料前沿",
+      "issn": "2731-0582",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/natsynth.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    },
+    {
+      "name": "Nature Energy",
+      "category": "化学与材料前沿",
+      "issn": "2058-7546",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/nenergy.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    },
+    {
+      "name": "Nature Reviews Materials",
+      "category": "化学与材料前沿",
+      "issn": "2058-8437",
+      "max_articles": 100,
+      "source_type": "rss",
+      "url": "https://www.nature.com/natrevmats.rss",
+      "publisher": "NATURE",
+      "verified": "已核对官方 RSS 刊名及带日期的条目"
+    }
+  ]
+}

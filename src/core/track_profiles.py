@@ -7,11 +7,19 @@ from datetime import date, datetime, timedelta
 from threading import Lock
 
 from core.analyzer import LLMAnalyzer, LLMQuotaExhaustedError
-from processing import _publication, _tz, admission_decision, build_queue, validate_budget
+from processing import (_publication, _tz, admission_decision, build_queue,
+                        validate_budget, validate_score_result)
 
-_SOURCES = {"rss", "arxiv", "openalex_query", "citation_watch", "author_watch", "crossref_journal"}
+_SOURCES = {"rss", "arxiv", "openalex_query", "citation_watch", "author_watch", "crossref_journal", "europepmc"}
 _PUBLICATION_DAYS = (0, 3, 7, 14, 30)
 _scoring = Lock()
+
+
+def reserve_scoring():
+    """Coordinate manual and scheduled scoring in the web process."""
+    if not _scoring.acquire(blocking=False):
+        raise ValueError("已有主题正在评分，请稍后重试")
+    return _scoring
 
 
 def init_schema(conn):
@@ -235,10 +243,17 @@ def list_profiles(conn, config=None):
     return [get_profile(conn, row[0], config) for row in conn.execute("SELECT id FROM track_profiles ORDER BY id")]
 
 
-def _queue(conn, p, config, budget):
+def _pending_rows(conn, p, config):
+    """Pending candidates for one profile, including abstract rescores.
+
+    Successful scores for the current revision are filtered in SQL so callers
+    naturally reuse the (profile_id, revision, article_id) cache.  A topic
+    direction change bumps only that profile's revision.
+    """
     sql, params = _active(p)
-    rows = conn.execute(f"""SELECT a.id,a.pub_date,a.created_at,a.queued_at,a.journal,
-        a.discovered_via,a.processing_status,ps.score,ps.error
+    rows = conn.execute(f"""SELECT a.id, a.title, a.abstract, a.doi, a.pub_date, a.created_at, a.queued_at,
+        a.journal, a.discovered_via, a.processing_status, ps.score AS profile_score,
+        ps.basis AS profile_basis, ps.error AS profile_error
         {sql} AND a.processing_status='eligible'
         AND (ps.score IS NULL OR (ps.basis='title' AND trim(coalesce(a.abstract,'')) <> ''))""", params)
     days = p["publication_days"]
@@ -248,13 +263,70 @@ def _queue(conn, p, config, budget):
     for row in rows:
         if not _in_window(row["pub_date"], days, today, tz):
             continue
-        candidate = dict(row)
-        if row["score"] is not None and admission_decision(candidate, today, config)["decision"] != "eligible":
+        profile_score = row["profile_score"]
+        profile_error = row["profile_error"]
+        candidate = {k: row[k] for k in row.keys() if k not in (
+            "profile_score", "profile_basis", "profile_error")}
+        candidate["score"] = profile_score
+        candidate["error"] = profile_error
+        candidate["profile_basis"] = row["profile_basis"]
+        candidate["profile_rescore"] = profile_score is not None
+        if profile_score is not None and admission_decision(candidate, today, config)["decision"] != "eligible":
             continue
-        if row["error"]:
-            candidate["score_status"] = "failed"
+        candidate["score_status"] = "failed" if profile_error else ""
+        candidate["score_error"] = profile_error
         pending.append(candidate)
-    return build_queue(pending, config, budget=budget)
+    return pending
+
+
+def pending_rows(conn, profile_id, config):
+    """Return the profile snapshot and its pending article rows."""
+    p = _load(conn, profile_id)
+    return p, _pending_rows(conn, p, config)
+
+
+def _queue(conn, p, config, budget):
+    pending = _pending_rows(conn, p, config)
+    return build_queue(pending, config, budget=budget, run_date=_run_date(config),
+                       research_topics=p["topics"], use_vectors=True)
+
+
+def _current_profile_state(conn, profile_id):
+    row = conn.execute("SELECT revision, enabled FROM track_profiles WHERE id=?",
+                       (_id(profile_id),)).fetchone()
+    return (row["revision"], bool(row["enabled"])) if row else (None, False)
+
+
+def persist_profile_score(conn, profile_id, revision, article_id, result):
+    """Persist one validated profile score if the direction revision is current."""
+    current, enabled = _current_profile_state(conn, profile_id)
+    if not enabled or current != revision:
+        return False
+    normalized = validate_score_result(result)
+    key = (_id(profile_id), int(revision), int(article_id))
+    with conn:
+        conn.execute("""INSERT INTO track_profile_scores
+            (profile_id,revision,article_id,score,reason,basis,model,prompt_version)
+            VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(profile_id,revision,article_id)
+            DO UPDATE SET score=excluded.score, reason=excluded.reason, basis=excluded.basis,
+              model=excluded.model,prompt_version=excluded.prompt_version,
+              error=NULL,updated_at=CURRENT_TIMESTAMP""", key + (
+            normalized["score"], normalized["reason"], normalized["basis"],
+            normalized["model"], normalized["prompt_version"]))
+    return True
+
+
+def persist_profile_error(conn, profile_id, revision, article_id, message):
+    """Record a failed profile attempt without discarding an earlier success."""
+    current, enabled = _current_profile_state(conn, profile_id)
+    if not enabled or current != revision:
+        return False
+    key = (_id(profile_id), int(revision), int(article_id), str(message)[:500])
+    with conn:
+        conn.execute("""INSERT INTO track_profile_scores(profile_id,revision,article_id,error)
+            VALUES(?,?,?,?) ON CONFLICT(profile_id,revision,article_id)
+            DO UPDATE SET error=excluded.error, updated_at=CURRENT_TIMESTAMP""", key)
+    return True
 
 
 def score_profile(conn, config, profile_id, limit=None):
@@ -264,8 +336,7 @@ def score_profile(conn, config, profile_id, limit=None):
         if type(limit) is not int or limit < 0:
             raise ValueError("评分上限必须为非负整数")
         budget = min(limit, budget)
-    if not _scoring.acquire(blocking=False):
-        raise ValueError("已有主题正在评分，请稍后重试")
+    reserve_scoring()
     analyzer = None
     try:
         p = _load(conn, profile_id)

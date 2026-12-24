@@ -234,6 +234,131 @@ class LLMAnalyzer:
             prompt_version=SCORE_PROMPT_VERSION,
         )
 
+    def score_directions(self, article: dict, directions: list[dict]) -> dict[str, ScoreResult]:
+        """Score one article independently for several directions in one request.
+
+        Each direction is identified by ``key`` and carries its own ``topics``.
+        The response must contain an independent result for every requested key;
+        a missing or malformed direction never falls back to another direction's
+        score.
+        """
+        if not directions:
+            return {}
+        if len(directions) == 1 and directions[0].get("key") == "default":
+            topics = directions[0].get("topics")
+            if not topics or list(topics) == list(self.topics):
+                return {"default": self.filter_relevance(article)}
+        title = article.get("title", "")
+        abstract = article.get("abstract") or ""
+        basis = "abstract" if abstract.strip() else "title"
+        if not abstract:
+            abstract = "(摘要不可用，请仅凭标题判断)"
+        blocks = []
+        keys = []
+        for direction in directions:
+            key = str(direction.get("key") or "")
+            if not key or key in keys:
+                raise LLMResponseParseError("评分方向标识无效")
+            keys.append(key)
+            topics = [str(t) for t in (direction.get("topics") or []) if str(t).strip()]
+            name = str(direction.get("name") or key)
+            topic_text = "\n".join(f"  - {t}" for t in topics) or "  - （未提供方向描述）"
+            blocks.append(f"【方向 {key}：{name}】\n{topic_text}")
+        example = {"scores": {
+            key: {"score": 0, "reason": "一句话中文说明", "matched_topics": []}
+            for key in keys
+        }}
+        example_json = json.dumps(example, ensure_ascii=False)
+        prompt = f"""你是一位化学领域的专业研究人员。
+请对同一篇论文分别判断其与下面每个研究方向的相关性。每个方向独立评分，
+不要把一个方向的分数复制给另一个方向，也不要因为未命中某个方向而扣分。
+
+【评分标准】
+- 10：研究问题、方法与具体体系都直接契合该方向，有明确依据说明为何应优先阅读；谨慎使用。
+- 8-9：方法或研究体系与该方向高度重合，有明确、直接的参考价值。
+- 6-7：实质属于该方向，但与具体研究问题的重合程度一般，值得关注。
+- 4-5：有间接参考价值、主题交叉或辅助性计算，但不是该方向的实质研究。
+- 2-3：领域相邻，主要问题和方法与所列方向不同。
+- 0-1：没有可支持的关联。
+- 只根据提供的标题和摘要判断，不补造方法、体系或结果；仅出现关键词不等于实质研究。
+
+每组内的子方向地位相同，按最匹配的子方向评分，不取平均。
+【需要独立评分的所有方向】
+{chr(10).join(blocks)}
+
+【论文标题】
+{title}
+
+【论文摘要】
+{abstract}
+
+请只返回一个 JSON 对象，必须为上述每一个方向 key 返回独立结果，score 为 0-10 的数值，示例中的 0 仅为格式占位，请据实打分并保留所有键，不要输出其他文字：
+{example_json}"""
+        raw = self._call_llm(
+            prompt,
+            max_tokens=min(8192, RELEVANCE_MAX_TOKENS * max(1, len(directions))),
+            response_format={"type": "json_object"},
+        )
+        data = self._parse_json(raw)
+        if not isinstance(data, dict):
+            raise LLMResponseParseError("评分响应不是 JSON 对象")
+        if "scores" in data:
+            scores = data.get("scores")
+            if not isinstance(scores, dict):
+                raise LLMResponseParseError("评分响应 scores 不是对象")
+        elif len(keys) == 1 and "score" in data:
+            # A single result is unambiguous only for a one-direction request.
+            scores = {keys[0]: data}
+        elif any(key in data for key in keys):
+            # Accept a top-level object keyed directly by the real direction keys.
+            scores = data
+        else:
+            raise LLMResponseParseError("评分响应缺少方向评分对象")
+        results: dict[str, ScoreResult] = {}
+        errors: list[str] = []
+        for key in keys:
+            try:
+                if key not in scores:
+                    raise LLMResponseParseError(f"评分响应缺少方向 {key}")
+                payload = scores.get(key)
+                if not isinstance(payload, dict):
+                    raise LLMResponseParseError(f"方向 {key} 的评分不是对象")
+                if "score" not in payload:
+                    raise LLMResponseParseError(f"方向 {key} 缺少 score 字段")
+                raw_score = payload.get("score")
+                if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+                    raise LLMResponseParseError(f"方向 {key} 的 score 不是数值: {raw_score!r}")
+                score = float(raw_score)
+                if score != score or score in (float("inf"), float("-inf")):
+                    raise LLMResponseParseError(f"方向 {key} 的 score 非有限数值")
+                if not 0 <= score <= 10:
+                    raise LLMResponseParseError(f"方向 {key} 的 score 越界 (0-10): {score}")
+                reason = payload.get("reason", "")
+                if reason is None:
+                    reason = ""
+                if not isinstance(reason, str):
+                    raise LLMResponseParseError(f"方向 {key} 的 reason 不是字符串")
+                matched = payload.get("matched_topics", [])
+                if matched is None:
+                    matched = []
+                if not isinstance(matched, list):
+                    raise LLMResponseParseError(f"方向 {key} 的 matched_topics 不是列表")
+                results[key] = ScoreResult(
+                    score=round(score, 1),
+                    reason=reason.strip()[:500],
+                    matched_topics=[str(t) for t in matched if str(t).strip()][:10],
+                    model=self.model,
+                    basis=basis,
+                    prompt_version=SCORE_PROMPT_VERSION + "-joint2",
+                )
+            except LLMResponseParseError as exc:
+                errors.append(str(exc))
+        if not results:
+            raise LLMResponseParseError("；".join(errors) or "评分响应无有效方向结果")
+        if errors:
+            logger.warning("[LLM_SCORE_PARTIAL] 部分方向评分无效: %s", "；".join(errors))
+        return results
+
     def _feedback_prompt_section(self) -> str:
         """把用户历史反馈拼成 prompt 段落（推荐质量闭环）。"""
         fb = self.feedback_examples or {}

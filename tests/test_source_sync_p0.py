@@ -53,6 +53,7 @@ class SourceSyncP0Tests(TestCase):
         rows = f.fetch_all()
         self.assertEqual(rows[0]['journal'], 'OpenAlex 检索: chem')
 
+    @patch('integrations.openalex._API_KEY', 'mock-cursor-key')
     @patch('integrations.openalex._get')
     def test_openalex_page_at_limit_is_truncated(self, get):
         get.return_value = {'results': [{'title': 'x'}] * 100, 'meta': {'next_cursor': 'abc'}}

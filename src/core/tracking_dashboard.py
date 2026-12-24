@@ -28,6 +28,7 @@ _SCOPES = {
     "high": f"{_SCORED} AND relevance >= 8",
     "starred": "starred = 1",
     "pending": f"NOT {_SCORED}",
+    "unread": "COALESCE(trim(read_status), '') <> 'read'",
 }
 
 
@@ -232,6 +233,7 @@ def tracking_dashboard(ctx, query, *, today=None):
     period, scope = param("period", "week"), param("scope", "all")
     if scope not in _SCOPES:
         raise DashboardQueryError("筛选范围无效")
+    show_read = param("show_read", "").strip().lower() in ("1", "true", "yes", "on")
     basis = param("basis", "collected") or "collected"
     if basis not in ("collected", "published"):
         raise DashboardQueryError("日期依据无效")
@@ -345,6 +347,11 @@ def tracking_dashboard(ctx, query, *, today=None):
         # Resolve ranks once per distinct journal rather than once per article.
         scopes = {k: v if k in ("ignored", "all", "saved") else f"NOT ignored AND ({v})"
                   for k, v in _SCOPES.items()}
+        if not show_read:
+            # Recommendation defaults hide read articles; explicit "show read"
+            # or the original non-recommendation scopes keep their old behavior.
+            scopes["relevant"] = (
+                f"{scopes['relevant']} AND COALESCE(trim(read_status), '') <> 'read'")
         groups = conn.execute(
             f"""SELECT journal, {_TOPIC} AS direction, SUM(NOT ignored) AS total, SUM(ignored) AS ignored,
                 SUM({_SCOPES["saved"]}) AS saved,
@@ -475,7 +482,7 @@ def tracking_dashboard(ctx, query, *, today=None):
                     item["hold_reason"] = "评分失败" if item["score_status"] == "failed" else "未评分"
                 items.append(item)
     return dict(today=today.isoformat(), week_start=monday.isoformat(), period=period,
-                basis=basis, latest_date=latest, available_total=available,
+                basis=basis, show_read=show_read, latest_date=latest, available_total=available,
                 trend_end=trend_end.isoformat(), threshold=threshold, counts=counts,
                 trend=trend, topics=_distribution(topics), ranks=_distribution(rank_counts),
                 publishers=publishers, journals=_distribution(journal_counts),

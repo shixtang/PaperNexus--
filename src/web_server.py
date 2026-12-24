@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import closing
-from core import workbench, track_profiles, candidate_read
+from core import workbench, track_profiles, candidate_read, journal_catalog
 from core.library_membership import promote
 import json
 import logging
@@ -17,6 +17,7 @@ import time
 import traceback
 import uuid
 import hmac
+import requests
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +43,7 @@ from utils.paths import resolve_against_root, resolve_config_file
 logger = logging.getLogger("web")
 
 MAX_JSON_BODY_BYTES = 1024 * 1024
+OPENALEX_RATE_LIMIT_URL = "https://api.openalex.org/rate-limit"
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -1186,6 +1188,7 @@ def _settings_view(ctx: WebContext) -> dict[str, Any]:
             "author_check_days": tracking_cfg.get("author_check_days", 3),
         },
         "openalex": {
+            "temporary_credits_query": True,
             "api_key_set": bool(openalex.get("api_key")),
             "api_key_masked": _mask_secret(openalex.get("api_key")),
         },
@@ -1559,6 +1562,84 @@ def _read_json_body(handler: "Handler", max_bytes: int = MAX_JSON_BODY_BYTES) ->
     if not isinstance(payload, dict):
         raise RequestBodyError("JSON 请求体必须是对象")
     return payload
+
+
+def _openalex_credits_query(api_key: str) -> tuple[dict[str, Any], int]:
+    """查询 OpenAlex 额度；只访问固定官方地址，错误信息不包含 API Key。"""
+    key = (api_key or "").strip()
+    if not key:
+        return {"ok": False, "error": "未配置 openalex.api_key"}, 400
+    try:
+        resp = requests.get(
+            OPENALEX_RATE_LIMIT_URL,
+            params={"api_key": key},
+            timeout=15,
+            allow_redirects=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - 不把可能含 key 的异常文本返回或写日志
+        logger.warning("OpenAlex 额度查询异常 (%s)", type(exc).__name__)
+        return {"ok": False, "error": "查询 OpenAlex 额度失败，请稍后重试"}, 502
+    if 300 <= resp.status_code < 400:
+        return {"ok": False, "error": "OpenAlex 额度查询不允许重定向"}, 502
+    if resp.status_code != 200:
+        return {"ok": False, "error": f"OpenAlex 返回 {resp.status_code}"}, 502
+    try:
+        data = resp.json()
+    except Exception:  # noqa: BLE001
+        return {"ok": False, "error": "OpenAlex 返回格式异常"}, 502
+    if not isinstance(data, dict):
+        return {"ok": False, "error": "OpenAlex 返回格式异常"}, 502
+    rl = data.get("rate_limit", {})
+    if rl is None:
+        rl = {}
+    if not isinstance(rl, dict):
+        return {"ok": False, "error": "OpenAlex 返回格式异常"}, 502
+
+    def _number(container: dict[str, Any], names: tuple[str, ...]) -> Optional[float | int]:
+        for name in names:
+            value = container.get(name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if value != value or value in (float("inf"), float("-inf")):
+                continue
+            return value
+        return None
+
+    def _first(names: tuple[str, ...], *containers: dict[str, Any]) -> Optional[float | int]:
+        for container in containers:
+            value = _number(container, names)
+            if value is not None:
+                return value
+        return None
+
+    credits_remaining = _first(("credits_remaining", "remaining_credits"), rl, data)
+    credits_limit = _first(("credits_limit",), rl, data)
+    credits_used = _first(("credits_used",), rl, data)
+    resets_in_seconds = _first(("resets_in_seconds",), rl, data)
+    balance_usd = _first(
+        ("balance_usd", "remaining_balance_usd", "credits_balance_usd",
+         "credit_balance_usd", "usd_balance"),
+        data, rl,
+    )
+    if balance_usd is None:
+        for container in (data, rl):
+            balance = container.get("balance")
+            if isinstance(balance, dict):
+                balance_usd = _number(balance, ("usd", "balance_usd"))
+            elif balance is not None:
+                balance_usd = _number(container, ("balance",))
+            if balance_usd is not None:
+                break
+    if credits_remaining is None and balance_usd is None:
+        return {"ok": False, "error": "OpenAlex 返回格式异常"}, 502
+    return {
+        "ok": True,
+        "credits_limit": credits_limit,
+        "credits_used": credits_used,
+        "credits_remaining": credits_remaining,
+        "resets_in_seconds": resets_in_seconds,
+        "balance_usd": balance_usd,
+    }, 200
 
 
 def _list_journals(ctx: WebContext) -> dict[str, Any]:
@@ -2588,24 +2669,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 oa_cfg = self.ctx.config.get("openalex", {}) or {}
                 api_key = (oa_cfg.get("api_key") or "").strip()
-                if not api_key:
-                    self._json_response({"ok": False, "error": "未配置 openalex.api_key"}, code=400)
-                    return
-                try:
-                    import requests as _rq
-                    resp = _rq.get("https://api.openalex.org/rate-limit",
-                                   params={"api_key": api_key}, timeout=15)
-                    if resp.status_code != 200:
-                        self._json_response({"ok": False, "error": f"OpenAlex 返回 {resp.status_code}"}, code=502)
-                        return
-                    rl = (resp.json() or {}).get("rate_limit", {}) or {}
-                    self._json_response({"ok": True,
-                                         "credits_limit": rl.get("credits_limit"),
-                                         "credits_used": rl.get("credits_used"),
-                                         "credits_remaining": rl.get("credits_remaining"),
-                                         "resets_in_seconds": rl.get("resets_in_seconds")})
-                except Exception as exc:
-                    self._json_response({"ok": False, "error": f"查询失败: {exc}"}, code=502)
+                payload, code = _openalex_credits_query(api_key)
+                self._json_response(payload, code=code)
                 return
 
             if path == "/api/batch-tasks":
@@ -2756,10 +2821,20 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/tracking-runs":
                 fields = ("trigger", "mode", "status", "started_at", "ended_at")
                 rows = self.ctx.db.list_task_runs(limit=100)
-                self._json_response({"items": [
-                    {key: row.get(key) for key in fields}
-                    for row in rows if row.get("trigger") != "batch"
-                ][:20]})
+                items = []
+                for row in rows:
+                    if row.get("trigger") == "batch":
+                        continue
+                    item = {key: row.get(key) for key in fields}
+                    stats = row.get("stats")
+                    if isinstance(stats, dict):
+                        public = ("trial", "preview", "fetched", "fetched_raw", "batch_duplicates",
+                                  "cross_source_duplicates", "db_duplicates", "already_in_db", "new_articles",
+                                  "new_article_scored", "backlog_scored", "merge_savings",
+                                  "score_deferred", "profile_scored", "local_priority_selected", "local_vector_selected")
+                        item["stats"] = {k: stats[k] for k in public if isinstance(stats.get(k), (int, bool))}
+                    items.append(item)
+                self._json_response({"items": items[:20]})
                 return
 
             if path == "/api/track-profiles":
@@ -2837,6 +2912,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response(_list_journals(self.ctx))
                 return
 
+            if path == "/api/journal-catalog":
+                try:
+                    self._json_response(journal_catalog.query_catalog(self.ctx, query))
+                except journal_catalog.CatalogError as exc:
+                    self._json_response({"error": str(exc)}, code=exc.status)
+                except Exception as exc:  # noqa: BLE001 - never leak internals
+                    logger.error("期刊目录查询失败 (%s)", type(exc).__name__)
+                    self._json_response({"error": "期刊目录查询失败"}, code=500)
+                return
+
             if path == "/api/settings":
                 self._json_response(_settings_view(self.ctx))
                 return
@@ -2853,6 +2938,22 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path != "/api/auth/token" and not self._require_writable():
                 return
+            if path == "/api/openalex/credits":
+                if not self._require_token():
+                    return
+                data = _read_json_body(self)
+                raw_key = data.get("api_key")
+                if raw_key is not None and not isinstance(raw_key, str):
+                    self._json_response({"ok": False, "error": "api_key 必须是字符串"}, code=400)
+                    return
+                api_key = (raw_key or "").strip()
+                if not api_key:
+                    oa_cfg = self.ctx.config.get("openalex", {}) or {}
+                    api_key = (oa_cfg.get("api_key") or "").strip()
+                payload, code = _openalex_credits_query(api_key)
+                self._json_response(payload, code=code)
+                return
+
             if path == "/api/explore":
                 if not self._require_token():
                     return
@@ -3462,6 +3563,20 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 data = _read_json_body(self)
                 payload, code = _add_journal(self.ctx, data)
+                self._json_response(payload, code=code)
+                return
+
+            if path == "/api/journal-catalog/subscribe":
+                if not self._require_token():
+                    return
+                data = _read_json_body(self)
+                try:
+                    payload, code = journal_catalog.subscribe(self.ctx, data)
+                except journal_catalog.CatalogError as exc:
+                    payload, code = {"error": str(exc)}, exc.status
+                except Exception as exc:  # noqa: BLE001 - never leak internals
+                    logger.error("期刊目录订阅失败 (%s)", type(exc).__name__)
+                    payload, code = {"error": "期刊目录订阅失败"}, 500
                 self._json_response(payload, code=code)
                 return
 

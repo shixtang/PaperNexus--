@@ -60,11 +60,16 @@ const Tasks = {
   renderPipelineStats(stats) {
     const keys = ["fetched_raw", "new_eligible", "new_quarantined", "needs_date", "outside_window", "invalid_date",
       "score_queue_total", "score_attempted", "score_deferred", "score_succeeded", "score_failed", "score_failed_backlog", "score_aborted", "llm_requests",
+      "partial_score_failures", "local_priority_selected", "local_vector_selected", "new_article_scored", "backlog_scored", "historical_rescore", "merge_savings", "profile_scored", "profile_failed",
       "rescore_selected", "rescored_ok", "rescored_failed", "dates_completed",
       "source_failed", "source_incomplete"];
     const labels = {fetched_raw:"原始抓取", new_eligible:"新文献准入", new_quarantined:"隔离", needs_date:"待日期", outside_window:"窗口外",
       invalid_date:"无效日期", score_queue_total:"评分队列", score_attempted:"评分尝试", score_deferred:"评分积压", score_succeeded:"评分成功",
-      score_failed:"评分失败", score_failed_backlog:"待重试评分", score_aborted:"熔断未尝试", llm_requests:"LLM请求", rescore_selected:"本轮重评",
+      score_failed:"评分失败", score_failed_backlog:"待重试评分", score_aborted:"熔断未尝试", llm_requests:"LLM请求",
+      partial_score_failures:"联合评分缺失方向（待重试）", local_priority_selected:"本地优先入选", local_vector_selected:"参与向量匹配",
+      new_article_scored:"本轮新文评分", backlog_scored:"历史补评", historical_rescore:"补摘要重评（方向数）", merge_savings:"合并节省请求",
+      profile_scored:"主题评分成功", profile_failed:"主题评分失败",
+      rescore_selected:"本轮重评",
       rescored_ok:"重评成功", rescored_failed:"重评失败（保留原分数）", dates_completed:"补齐发表日期",
       source_failed:"来源失败", source_incomplete:"来源未抓全"};
     const values = keys.filter(k => stats[k] !== undefined).map(k => `${labels[k]}=${API.esc(stats[k])}`);

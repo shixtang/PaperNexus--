@@ -674,8 +674,8 @@ class Database:
             logger.error("保存准入决策失败: %s", e)
             raise
 
-    def get_processing_queue(self, config: Optional[dict[str, Any]] = None, date_str: Optional[str] = None, trial: bool = False) -> dict[str, Any]:
-        from processing import build_queue, needs_abstract_rescore, scoring_candidates, validate_budget
+    def get_processing_queue(self, config: Optional[dict[str, Any]] = None, date_str: Optional[str] = None, trial: bool = False, new_ids: Optional[set[int]] = None, profile_queues=()) -> dict[str, Any]:
+        from processing import build_score_plan, needs_abstract_rescore, scoring_candidates, validate_budget
         budget = validate_budget(config or {}, trial=trial)
         conn = self._conn()
         cur = conn.execute("""
@@ -690,8 +690,11 @@ class Database:
             ) ORDER BY COALESCE(queued_at, created_at), id
         """)
         rows = [dict(zip([d[0] for d in cur.description], r)) for r in cur.fetchall()]
-        eligible = scoring_candidates(rows, date_str or datetime.now().date().isoformat(), config or {})
-        selected = build_queue(eligible, config, budget)
+        run_date = date_str or datetime.now().date().isoformat()
+        eligible = scoring_candidates(rows, run_date, config or {})
+        entries, total = build_score_plan(eligible, profile_queues, budget=budget,
+                                          config=config or {}, run_date=run_date, new_ids=new_ids)
+        selected = [e["article"] for e in entries if e["directions"][0]["kind"] == "default"]
         ids = [r["id"] for r in selected]
         now = datetime.utcnow().isoformat(timespec="seconds") + "Z"
         deferred = set(r["id"] for r in eligible) - set(ids)
@@ -701,8 +704,8 @@ class Database:
                 if row["id"] in deferred:
                     conn.execute("UPDATE articles SET processing_reason='budget_deferred', queued_at=COALESCE(queued_at, ?), updated_at=? WHERE id=? AND processing_status='eligible'", (now, now, row["id"]))
             conn.executemany("UPDATE articles SET processing_status='eligible', queued_at=COALESCE(queued_at, ?), updated_at=? WHERE id=? AND processing_status='eligible'", [(now, now, i) for i in ids])
-        return {"selected": selected, "score_queue_total": len(eligible),
-                "score_deferred": len(deferred), "score_attempted": 0, "budget": budget,
+        return {"selected": selected, "entries": entries, "score_queue_total": total,
+                "score_deferred": total - len(entries), "score_attempted": 0, "budget": budget,
                 "rescore_queued": sum(needs_abstract_rescore(row) for row in eligible),
                 "rescore_selected": sum(needs_abstract_rescore(row) for row in selected)}
 

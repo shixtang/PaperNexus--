@@ -150,10 +150,10 @@ const Settings = {
         <p class="small" style="margin:8px 0 0;">新浏览器 / 清空缓存后：粘贴服务端 Token 点「连接」即可继续操作，无需改服务端配置。</p>
       </div>
       <div class="card"><h3>OpenAlex（可选）</h3>
-        ${this.fieldRow("OpenAlex API Key", `<input id="s_oa_key" type="password" value="" placeholder="${c.openalex.api_key_set ? "已配置 " + API.esc(c.openalex.api_key_masked) + "（留空保持不变）" : "列表查询消耗额度，无 key 时很小；openalex.org 永久免费申请"}" />
-          <button type="button" class="secondary small-btn" onclick="Settings.oaCredits()">查询剩余额度</button>
-          <span id="oaCreditsMsg" class="small"></span>`)}
-        <p class="small" style="margin:8px 0 0;">保存后立即生效（采集/追踪/摘要补全共用）。未配置 key 时也能用，只是额度很小容易 429。</p>
+        ${this.fieldRow("OpenAlex API Key", `<input id="s_oa_key" type="password" value="" oninput="Settings.oaKeyStatus()" placeholder="${c.openalex.api_key_set ? "已配置 " + API.esc(c.openalex.api_key_masked) + "（留空保持不变）" : "列表查询消耗额度，无 key 时很小；openalex.org 永久免费申请"}" />
+          <button type="button" id="s_oa_credits_btn" class="secondary small-btn" onclick="Settings.oaCredits()">查询剩余额度</button>`)}
+        <div id="oaCreditsMsg" class="small" role="status"></div>
+        <p class="small" style="margin:8px 0 0;"><span id="oaKeyStatus">${c.openalex?.api_key_set ? "当前使用已保存的 Key" : "尚未配置 Key"}</span>。保存后立即生效（采集/追踪/摘要补全共用）。未配置 key 时也能用，只是额度很小容易 429。</p>
       </div>
       <div class="card"><h3>屏蔽名单 <span class="small muted" id="blCount"></span></h3>
         <p class="small muted" style="margin:0 0 8px;">清理低分删除的文章会记录在此，抓取时不再回流入库。误删的可在下方解除屏蔽。</p>
@@ -409,16 +409,94 @@ const Settings = {
     }
   },
 
+  oaKeyStatus() {
+    this._oaCreditsSeq = (this._oaCreditsSeq || 0) + 1;
+    this._oaCreditsBusy = false;
+    const button = document.getElementById("s_oa_credits_btn");
+    if (button) button.disabled = false;
+    const msg = document.getElementById("oaCreditsMsg");
+    if (msg) msg.textContent = "";
+    const input = document.getElementById("s_oa_key");
+    const status = document.getElementById("oaKeyStatus");
+    if (!input || !status) return;
+    const hasSaved = !!this.cached?.openalex?.api_key_set;
+    const legacy = input.value.trim() && !this.cached?.openalex?.temporary_credits_query;
+    if (button) button.textContent = legacy ? "保存 Key 并查询" : "查询剩余额度";
+    if (legacy) {
+      status.textContent = "当前服务需先保存 Key。此按钮只保存 OpenAlex Key，其他设置不变";
+    } else if (input.value.trim()) {
+      status.textContent = "新输入的 Key 尚未保存（查询仅临时使用）";
+    } else if (hasSaved) {
+      status.textContent = "当前使用已保存的 Key";
+    } else {
+      status.textContent = "尚未配置 Key";
+    }
+  },
+
   async oaCredits() {
     const msg = document.getElementById("oaCreditsMsg");
-    if (!msg) return;
-    msg.textContent = "查询中...";
+    const input = document.getElementById("s_oa_key");
+    if (!msg || !input || this._oaCreditsBusy) return;
+    const typedKey = input.value.trim();
+    const hasSaved = !!this.cached?.openalex?.api_key_set;
+    if (!typedKey && !hasSaved) {
+      this.oaKeyStatus();
+      msg.textContent = "请先输入 OpenAlex API Key。";
+      return;
+    }
+    const legacy = typedKey && !this.cached?.openalex?.temporary_credits_query;
+    if (legacy && !confirm("当前服务不支持临时查询。确定保存此 OpenAlex Key 并查询额度？其他设置不会保存。")) return;
+    const seq = (this._oaCreditsSeq = (this._oaCreditsSeq || 0) + 1);
+    const btn = document.getElementById("s_oa_credits_btn");
+    this._oaCreditsBusy = true;
+    if (btn) btn.disabled = true;
+    msg.textContent = legacy ? "正在保存 OpenAlex Key…" : typedKey ? "临时查询中…" : "使用已保存的 Key 查询中…";
     try {
-      const d = await API.get("/api/openalex/credits");
-      if (d.ok === false) throw new Error(API.errorMessage(d.error));
-      msg.textContent = `剩余 ${d.credits_remaining} / ${d.credits_limit} credits（每 ${Math.round((d.resets_in_seconds || 0) / 3600)} 小时重置）`;
+      if (legacy) {
+        const saved = await API.post("/api/settings", {"openalex.api_key": typedKey});
+        if (seq !== this._oaCreditsSeq || !msg.isConnected) return;
+        if (!saved.ok) throw new Error(API.errorMessage(saved.error || "保存失败"));
+        this.cached.openalex.api_key_set = true;
+        input.value = "";
+        input.placeholder = "已配置（留空保持不变）";
+        document.getElementById("oaKeyStatus").textContent = "OpenAlex Key 已保存";
+        if (btn) btn.textContent = "查询剩余额度";
+        msg.textContent = "已保存，正在查询额度…";
+      }
+      const d = typedKey && !legacy
+        ? await API.post("/api/openalex/credits", { api_key: typedKey })
+        : await API.get("/api/openalex/credits");
+      if (seq !== this._oaCreditsSeq || !msg.isConnected) return;
+      if (!d || d.ok === false) throw new Error(API.errorMessage((d && d.error) || "查询失败"));
+      const parts = [];
+      if (d.credits_remaining !== null && d.credits_remaining !== undefined) {
+        const limit = d.credits_limit !== null && d.credits_limit !== undefined
+          ? ` / ${d.credits_limit}` : "";
+        let text = `剩余 ${d.credits_remaining}${limit} credits`;
+        if (Number(d.resets_in_seconds) > 0) {
+          text += `（约 ${Math.ceil(Number(d.resets_in_seconds) / 60)} 分钟后重置）`;
+        }
+        parts.push(text);
+      }
+      if (d.balance_usd !== null && d.balance_usd !== undefined) {
+        const balance = Number(d.balance_usd);
+        parts.push(`余额 $${Number.isFinite(balance) ? balance.toFixed(2) : d.balance_usd}`);
+      }
+      let text = parts.length ? parts.join("，") : "查询成功";
+      if (typedKey && !legacy) {
+        text += "（临时查询，保存后用于采集）";
+      } else {
+        text += "（使用已保存的 Key）";
+      }
+      msg.textContent = text;
     } catch (e) {
+      if (seq !== this._oaCreditsSeq || !msg.isConnected) return;
       msg.textContent = "查询失败：" + API.errorMessage(e);
+    } finally {
+      if (seq === this._oaCreditsSeq) {
+        this._oaCreditsBusy = false;
+        if (btn) btn.disabled = false;
+      }
     }
   },
 
@@ -473,6 +551,8 @@ const Settings = {
 
   async load() {
     try {
+      this._oaCreditsSeq = (this._oaCreditsSeq || 0) + 1;
+      this._oaCreditsBusy = false;
       const c = await API.get("/api/settings");
       this.cached = c;
       document.getElementById("settingsContent").innerHTML = this.render(c);

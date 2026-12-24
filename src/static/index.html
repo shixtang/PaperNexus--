@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="/static/css/explore_panel.css" />
   <link rel="stylesheet" href="/static/css/track_config.css" />
   <link rel="stylesheet" href="/static/css/new_issue.css" />
+  <link rel="stylesheet" href="/static/css/journal_catalog.css" />
 </head>
 <body>
 <a class="skip-link" href="#workspaceMain">跳到主要内容</a>
@@ -139,11 +140,14 @@
         </div>
         <input type="date" id="trackDay" aria-label="指定日期">
         <select id="niPublisher" aria-label="出版社"><option value="">全部出版社</option></select>
+        <button type="button" class="link-btn" id="niShowRead" aria-pressed="false">显示已读</button>
+        <button type="button" class="link-btn" id="niTodayUnread">今日新发现未读</button>
         <button type="button" class="link-btn" id="niReset">恢复默认</button>
         <button type="button" id="trackRefresh" class="secondary small-btn">刷新</button>
       </div>
       <p id="trackRange" class="ni-range small"></p>
-      <p class="ni-note small">关注范围以现有订阅为准；默认研究兴趣用于后续评分，不回溯重评分。</p>
+      <p id="niRunSummary" class="ni-range small" aria-live="polite"></p>
+      <p class="ni-note small">本地预选按研究兴趣优先安排相关论文，约 20% 名额留给普通候选。预选只决定评分顺序，不改变推荐分。</p>
       <div id="trackError" role="alert" hidden></div>
       <div id="trackData" hidden>
         <p id="candidateScoreHint" class="small" hidden>列表按当前主题独立评分，原始详情保留采集时的评分和解读。</p>
@@ -433,49 +437,198 @@
       </div>
     </section>
 
-    <!-- ══ 04 订阅管理 ══ -->
+    <!-- ══ 04 期刊订阅中心 ══ -->
     <section class="view" id="view-subscriptions" hidden>
       <div class="view-head">
-        <h2>订阅管理</h2>
-        <p class="lede">管理 RSS 订阅源。所有订阅保存在数据库，参与每日抓取；可测试、停用、删除。</p>
+        <h2>期刊订阅中心</h2>
+        <p class="lede">在期刊广场发现并订阅期刊，查看兴趣推荐，管理 RSS 与数据库检索源的健康状态。</p>
       </div>
 
-      <div class="card">
-        <h3>添加订阅</h3>
-        <div class="row">
-          <input id="jName" placeholder="期刊名称（可选）" style="min-width:180px;" />
-          <input id="jRss" placeholder="RSS 订阅链接（必填，如 https://feeds.rsc.org/rss/cp）" style="min-width:300px; flex:1;" />
-          <select id="jPublisher">
-            <option value="">自动识别出版商</option>
-            <option>ACS</option><option>Wiley</option><option>Nature</option>
-            <option>Elsevier</option><option>RSC</option><option>Springer</option>
-            <option>AIP</option><option>APS</option><option>IOP</option><option>MDPI</option>
-            <option>Science</option><option>arXiv</option><option>ChemRxiv</option><option>DEFAULT</option>
-          </select>
-          <button onclick="Journals.test()" class="secondary">测试链接</button>
-          <button onclick="Journals.add()">保存订阅</button>
-        </div>
-        <div id="journalMsg" class="small" style="margin-top:10px;"></div>
-        <details style="margin-top:14px;">
-          <summary class="small">批量导入（粘贴多条链接或 OPML）</summary>
-          <div style="margin-top:10px;">
-            <textarea id="importText" rows="5" style="width:100%; box-sizing:border-box;" placeholder="每行一个 RSS 链接，例如：&#10;https://www.nature.com/nchem.rss&#10;https://feeds.rsc.org/rss/cp&#10;&#10;也可以直接粘贴 OPML 的 XML 内容"></textarea>
-            <div class="row" style="margin-top:10px;">
-              <input type="file" id="importFile" accept=".opml,.xml,text/xml,text/plain" onchange="Journals.onImportFile(event)" />
-              <button onclick="Journals.import()">批量导入</button>
+      <div class="jc-shell">
+        <nav class="jc-tabs" role="tablist" aria-label="期刊订阅中心">
+          <button type="button" class="jc-tab active" role="tab" aria-selected="true" data-jc-tab="catalog">期刊广场</button>
+          <button type="button" class="jc-tab" role="tab" aria-selected="false" data-jc-tab="recommend">兴趣推荐</button>
+          <button type="button" class="jc-tab" role="tab" aria-selected="false" data-jc-tab="mine">我的订阅<span id="jcMineCount" class="jc-tab-count"></span></button>
+          <button type="button" class="jc-tab" role="tab" aria-selected="false" data-jc-tab="add">添加来源</button>
+        </nav>
+
+        <div class="jc-panel" data-jc-panel="catalog" role="tabpanel">
+          <div class="jc-card">
+            <div class="jc-panel-head">
+              <div>
+                <h3>期刊广场</h3>
+                <p class="small muted">浏览公共目录不会启动采集。只采集你订阅并启用的期刊，分区和影响因子取自本机缓存。</p>
+              </div>
+              <span id="jcCatalogCount" class="jc-count-pill">目录加载中…</span>
             </div>
-            <div id="importMsg" class="small" style="margin-top:10px;"></div>
-          </div>
-        </details>
-      </div>
 
-      <div class="card">
-        <h3>订阅列表</h3>
-        <div style="overflow:auto;">
-          <table id="journalTable">
-            <thead><tr><th>ID</th><th>名称</th><th>RSS</th><th>出版商</th><th>来源</th><th>近期抓取</th><th>状态</th><th>操作</th></tr></thead>
-            <tbody></tbody>
-          </table>
+            <form id="jcFilterForm" class="jc-filters" autocomplete="off">
+              <label class="jc-field jc-field-wide"><span>关键词</span><input id="jcQ" type="search" placeholder="刊名、ISSN、出版商" /></label>
+              <label class="jc-field"><span>学科</span><select id="jcField"><option value="">全部学科</option></select></label>
+              <label class="jc-field"><span>出版商</span><input id="jcPublisher" type="search" placeholder="如 Elsevier" /></label>
+              <label class="jc-field"><span>中科院分区</span>
+                <select id="jcCas">
+                  <option value="">全部分区</option>
+                  <option value="1">1 区</option><option value="2">2 区</option>
+                  <option value="3">3 区</option><option value="4">4 区</option>
+                </select>
+              </label>
+              <label class="jc-field"><span>JCR</span>
+                <select id="jcJcr">
+                  <option value="">全部</option>
+                  <option value="Q1">Q1</option><option value="Q2">Q2</option>
+                  <option value="Q3">Q3</option><option value="Q4">Q4</option>
+                </select>
+              </label>
+              <label class="jc-field"><span>川大分级</span>
+                <select id="jcScu">
+                  <option value="">全部</option>
+                  <option value="A">A</option><option value="A-">A-</option>
+                  <option value="B">B</option><option value="C">C</option>
+                  <option value="D">D</option><option value="E">E</option>
+                  <option value="none">未匹配</option>
+                </select>
+              </label>
+              <label class="jc-field jc-field-if"><span>最低 IF</span><input id="jcMinIf" type="number" min="0" step="0.1" inputmode="decimal" placeholder="不限" /></label>
+              <div class="jc-filter-checks">
+                <label class="jc-check"><input id="jcRecommended" type="checkbox" /> 仅兴趣推荐</label>
+                <label class="jc-check"><input id="jcUnsubscribed" type="checkbox" /> 仅未订阅</label>
+              </div>
+              <div class="jc-filter-actions">
+                <button type="submit" class="jc-btn">筛选</button>
+                <button type="button" class="secondary jc-btn" id="jcResetBtn">重置</button>
+              </div>
+            </form>
+
+            <div class="jc-pack-bar">
+              <div class="jc-pack-head">
+                <strong>学科包</strong>
+                <span class="small muted">按学科快速筛选，一键勾选本页未订阅刊物</span>
+              </div>
+              <div id="jcPackFields" class="jc-pack-fields" role="group" aria-label="学科快捷筛选"></div>
+              <div class="jc-pack-actions">
+                <button type="button" class="secondary jc-btn" id="jcSelectPage">勾选本页未订阅</button>
+                <button type="button" class="secondary jc-btn" id="jcClearSelection">清空选择</button>
+                <label class="jc-channel-inline">来源
+                  <select id="jcBatchChannel" aria-label="批量订阅来源">
+                    <option value="crossref">Crossref</option>
+                    <option value="openalex">OpenAlex</option>
+                  </select>
+                </label>
+                <span id="jcSelectedCount" class="jc-selected">已选 0 / 50</span>
+                <button type="button" class="jc-btn" id="jcBatchSubscribe" disabled>确认批量订阅</button>
+              </div>
+            </div>
+            <div id="jcCatalogMsg" class="jc-msg small" role="status" aria-live="polite"></div>
+            <div id="jcCatalogList" class="jc-catalog-list" aria-live="polite"></div>
+            <div id="jcCatalogPager" class="jc-pager"></div>
+          </div>
+        </div>
+
+        <div class="jc-panel" data-jc-panel="recommend" role="tabpanel" hidden>
+          <div class="jc-card">
+            <div class="jc-panel-head">
+              <div>
+                <h3>兴趣推荐</h3>
+                <p class="small muted">根据已保存的研究兴趣，在本机匹配刊名、学科和关键词。仅推荐尚未订阅的期刊。</p>
+              </div>
+              <label class="jc-channel-inline">订阅来源
+                <select id="jcRecommendChannel" aria-label="推荐订阅来源">
+                  <option value="crossref">Crossref</option>
+                  <option value="openalex">OpenAlex</option>
+                </select>
+              </label>
+            </div>
+            <div id="jcRecommendMsg" class="jc-msg small" role="status" aria-live="polite"></div>
+            <div id="jcRecommendList" class="jc-recommend-list" aria-live="polite"></div>
+            <div id="jcRecommendPager" class="jc-pager"></div>
+          </div>
+        </div>
+
+        <div class="jc-panel" data-jc-panel="mine" role="tabpanel" hidden>
+          <div class="jc-card">
+            <div class="jc-panel-head">
+              <div>
+                <h3>我的订阅</h3>
+                <p class="small muted">查看上次采集结果。按 ISSN 订阅的期刊遇到限流或失败时，可点备用链接核对收录情况。</p>
+              </div>
+              <button type="button" class="secondary jc-btn" id="jcRefreshMine">刷新状态</button>
+            </div>
+            <div id="jcHealthStats" class="jc-health-stats" aria-live="polite"></div>
+            <div class="jc-mine-tools">
+              <input id="jcMineSearch" type="search" placeholder="搜索名称、ISSN、RSS、来源或关键词" aria-label="搜索我的订阅" />
+              <select id="jcMineStatus" aria-label="按状态筛选">
+                <option value="">全部状态</option>
+                <option value="ok">正常</option>
+                <option value="rate_limited">限流</option>
+                <option value="failed">失败</option>
+                <option value="never">未采集</option>
+                <option value="disabled">停用</option>
+              </select>
+              <span id="jcMineShown" class="small muted"></span>
+            </div>
+            <div class="jc-table-wrap">
+              <table id="journalTable">
+                <thead><tr><th>ID</th><th>名称</th><th>RSS / 检索</th><th>出版商</th><th>来源</th><th>最近采集</th><th>状态</th><th>操作</th></tr></thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="jc-panel" data-jc-panel="add" role="tabpanel" hidden>
+          <div class="jc-add-grid">
+            <div class="card jc-card jc-keyword-card">
+              <h3>数据库 / 预印本检索源</h3>
+              <p class="small muted">输入英文关键词或短语。添加后从下一次新刊采集开始跟踪。</p>
+              <form id="jcKeywordForm" class="jc-keyword-form" autocomplete="off">
+                <label class="jc-field"><span>检索通道</span>
+                  <select id="jcKeywordChannel">
+                    <option value="openalex_keyword">OpenAlex（全学科）</option>
+                    <option value="europepmc">Europe PMC</option>
+                    <option value="pubmed">PubMed（经 Europe PMC）</option>
+                    <option value="biorxiv">bioRxiv（经 Europe PMC）</option>
+                    <option value="medrxiv">medRxiv（经 Europe PMC）</option>
+                    <option value="chemrxiv">ChemRxiv（经 OpenAlex）</option>
+                    <option value="arxiv">arXiv</option>
+                  </select>
+                </label>
+                <label class="jc-field jc-field-grow"><span>检索关键词（必填）</span><input id="jcKeyword" type="text" placeholder="如 metal-organic framework" /></label>
+                <button type="submit" class="jc-btn" id="jcKeywordSubmit">添加检索源</button>
+              </form>
+              <p class="small muted jc-note">关键词会发送到所选数据库。第三方索引可能延迟收录，预印本可能尚未经过同行评议。</p>
+              <div id="jcKeywordMsg" class="jc-msg small" role="status" aria-live="polite"></div>
+            </div>
+
+            <div class="card jc-card" id="jcRssCard">
+              <h3>添加 RSS 订阅</h3>
+              <div class="row">
+                <input id="jName" placeholder="期刊名称（可选）" style="min-width:180px;" />
+                <input id="jRss" placeholder="RSS 订阅链接（必填，如 https://feeds.rsc.org/rss/cp）" style="min-width:300px; flex:1;" />
+                <select id="jPublisher">
+                  <option value="">自动识别出版商</option>
+                  <option>ACS</option><option>Wiley</option><option>Nature</option>
+                  <option>Elsevier</option><option>RSC</option><option>Springer</option>
+                  <option>AIP</option><option>APS</option><option>IOP</option><option>MDPI</option>
+                  <option>Science</option><option>arXiv</option><option>ChemRxiv</option><option>DEFAULT</option>
+                </select>
+                <button onclick="Journals.test()" class="secondary jc-btn">测试链接</button>
+                <button onclick="Journals.add()" class="jc-btn">保存订阅</button>
+              </div>
+              <div id="journalMsg" class="jc-msg small" style="margin-top:10px;"></div>
+              <details style="margin-top:14px;">
+                <summary class="small">批量导入（粘贴多条链接或 OPML）</summary>
+                <div style="margin-top:10px;">
+                  <textarea id="importText" rows="5" style="width:100%; box-sizing:border-box;" placeholder="每行一个 RSS 链接，例如：&#10;https://www.nature.com/nchem.rss&#10;https://feeds.rsc.org/rss/cp&#10;&#10;也可以直接粘贴 OPML 的 XML 内容"></textarea>
+                  <div class="row" style="margin-top:10px;">
+                    <input type="file" id="importFile" accept=".opml,.xml,text/xml,text/plain" onchange="Journals.onImportFile(event)" />
+                    <button onclick="Journals.import()" class="jc-btn">批量导入</button>
+                  </div>
+                  <div id="importMsg" class="jc-msg small" style="margin-top:10px;"></div>
+                </div>
+              </details>
+            </div>
+          </div>
         </div>
       </div>
     </section>
@@ -665,6 +818,7 @@
 <script src="/static/js/article_detail.js"></script>
 <script src="/static/js/batch_tasks.js"></script>
 <script src="/static/js/library.js"></script>
+<script src="/static/js/journal_catalog.js"></script>
 <script src="/static/js/journals.js"></script>
 <script src="/static/js/reports.js"></script>
 <script src="/static/js/tasks.js"></script>

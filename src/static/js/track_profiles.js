@@ -2,7 +2,7 @@
 const TrackProfiles = (() => {
   const el = id => document.getElementById(id);
   const esc = API.esc;
-  const sources = {rss:"RSS", openalex_query:"OpenAlex", citation_watch:"引文追踪", author_watch:"作者追踪", arxiv:"arXiv", crossref_journal:"Crossref"};
+  const sources = {rss:"RSS", openalex_query:"OpenAlex", citation_watch:"引文追踪", author_watch:"作者追踪", arxiv:"arXiv", crossref_journal:"Crossref", europepmc:"Europe PMC"};
   let profiles=[], reports=[], budget=10, ready=false, serial=0;
   const selected=()=>profiles.find(p=>p.id===Monitor.profileId);
   const lines=id=>el(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);

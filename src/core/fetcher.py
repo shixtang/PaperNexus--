@@ -537,6 +537,8 @@ class JournalFetcher:
                     arts = self._fetch_openalex_source(journal)
                 elif source_type == "crossref":
                     arts = self._fetch_crossref_source(journal)
+                elif source_type == "europepmc":
+                    arts = self._fetch_europepmc_source(journal)
                 else:
                     rss_url = journal.get("rss", "")
                     if not rss_url:
@@ -800,19 +802,75 @@ class JournalFetcher:
         from integrations import arxiv, openalex as oa
         oa.set_polite_email(self.unpaywall_email)
         query = journal.get("query") or journal.get("rss") or ""
-        from_date = journal.get("last_run") or (
-            self._window_date - timedelta(days=max(0, self.date_filter_days - 1))
-        ).isoformat()
-        works, page_meta = oa.search_works_page(query, from_date=from_date,
-                                to_date=self._window_date.isoformat(),
-                                limit=int(journal.get("max_articles", self.max_per_journal)),
-                                timeout=self._request_timeout())
+        last_run = str(journal.get("last_run") or "").strip()
+        if last_run:
+            try:
+                watermark = date.fromisoformat(last_run[:10])
+                # Re-read one day before the successful watermark so late-indexed
+                # records on the boundary day are not skipped.
+                from_date = (watermark - timedelta(days=1)).isoformat()
+            except ValueError:
+                from_date = last_run
+        else:
+            from_date = (
+                self._window_date - timedelta(days=max(0, self.date_filter_days - 1))
+            ).isoformat()
+        page_limit = max(1, min(int(journal.get("max_articles", self.max_per_journal)), 200))
+        configured_pages = journal.get("max_pages", self.fetcher_cfg.get("openalex_max_pages", 20))
+        try:
+            max_pages = max(1, min(int(configured_pages), 100))
+        except (TypeError, ValueError):
+            max_pages = 20
+        works: list[dict] = []
+        raw_total = 0
+        cursor = "*"
+        next_cursor = None
+        complete = False
+        truncated = True
+        seen_cursors = set()
+        first_request = True
+        while len(seen_cursors) < max_pages and cursor not in seen_cursors:
+            seen_cursors.add(cursor)
+            if self._deadline is not None and time.monotonic() > self._deadline:
+                truncated = True
+                complete = False
+                break
+            try:
+                page_works, page_meta = oa.search_works_page(
+                    query, from_date=from_date, to_date=self._window_date.isoformat(),
+                    limit=page_limit, cursor=cursor, timeout=self._request_timeout())
+            except Exception:
+                if first_request:
+                    raise
+                # Keep records from earlier pages; leave the source incomplete so
+                # the cursor does not advance and the next run retries.
+                truncated = True
+                complete = False
+                break
+            first_request = False
+            works.extend(page_works)
+            raw_total += int(page_meta.get("raw_count", len(page_works)) or 0)
+            next_cursor = page_meta.get("next_cursor")
+            page_complete = (bool(page_meta.get("complete"))
+                             and not bool(page_meta.get("truncated"))
+                             and not next_cursor)
+            if page_complete:
+                complete = True
+                truncated = False
+                next_cursor = None
+                break
+            if not next_cursor:
+                break
+            cursor = next_cursor
+        else:
+            complete = False
+            truncated = True
         articles = []
         self._source_status().update({"window_start": from_date, "window_end": self._window_date.isoformat(),
-                                         "raw_count": page_meta.get("raw_count", len(works)),
-                                         "truncated": bool(page_meta.get("truncated")),
-                                         "complete": bool(page_meta.get("complete")),
-                                         "next_cursor": page_meta.get("next_cursor")})
+                                         "raw_count": raw_total,
+                                         "truncated": truncated,
+                                         "complete": complete,
+                                         "next_cursor": next_cursor if truncated else None})
         for w in works:
             articles.append({
                 "title": w["title"],
@@ -845,6 +903,28 @@ class JournalFetcher:
         for article in articles:
             article["journal"] = journal.get("name") or article.get("journal", "")
             article["publisher"] = DOI_PUBLISHER_MAP.get(article.get("doi", "").split("/")[0], "DEFAULT")
+        return articles
+
+    def _fetch_europepmc_source(self, journal: dict) -> list[dict]:
+        from integrations import europepmc
+        query = (journal.get("query") or "").strip()
+        limit = max(1, min(int(journal.get("max_articles", self.max_per_journal)), 1000))
+        articles, meta = europepmc.fetch_articles(
+            query,
+            limit=limit,
+            days=self.date_filter_days,
+            today=self._window_date,
+            timeout=self._request_timeout(),
+        )
+        self._source_status().update({
+            "raw_count": meta.get("raw_count", len(articles)),
+            "truncated": bool(meta.get("truncated")),
+            "complete": bool(meta.get("complete")),
+            "window_start": (
+                self._window_date - timedelta(days=max(0, self.date_filter_days - 1))
+            ).isoformat(),
+            "window_end": self._window_date.isoformat(),
+        })
         return articles
 
     def _apply_date_filter(self, articles: list[dict]) -> list[dict]:

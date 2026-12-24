@@ -501,8 +501,9 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
     threshold = config.get("relevance_threshold", 5)
     retry_window_days = int(config.get("fetcher", {}).get("retry_window_days", 7))
     processing_cfg = config.get("processing", {}) or {}
-    from processing import (ABSTRACT_RESCORE_ERROR, admission_decision, is_score_retry,
-                            needs_abstract_rescore, task_status_and_error, validate_budget)
+    from processing import (ABSTRACT_RESCORE_ERROR, admission_decision,
+                            is_score_retry, needs_abstract_rescore, task_status_and_error,
+                            validate_budget, validate_score_result)
     validate_budget(config, trial=trial)
     score_budget = int(processing_cfg.get("trial_max_score_articles", 30) if trial else
                        processing_cfg.get("max_score_articles_per_run", 100))
@@ -519,6 +520,9 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         "fetched_raw": 0, "outside_window": 0, "needs_date": 0,
         "invalid_date": 0, "new_eligible": 0, "new_quarantined": 0,
         "score_queue_total": 0, "score_attempted": 0, "score_deferred": 0,
+        "new_article_scored": 0, "historical_rescore": 0, "merge_savings": 0,
+        "profile_attempted": 0, "profile_scored": 0, "profile_failed": 0,
+        "partial_score_failures": 0,
         "report_skipped_reason": None, "report_path": None,
         "push_results": None,
     }
@@ -532,7 +536,7 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
 
     _run_lock = RunLock(config)
     _run_lock.acquire()
-    db = fetcher = None
+    db = fetcher = profile_conn = profile_lock = None
     try:
         db       = Database(config["database"]["path"])
         config["journals"] = load_journals_config(config, db)
@@ -707,27 +711,49 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         stats["new_quarantined"] = len(new_articles) - stats["new_eligible"]
         stats["cross_source_duplicates"] = stats["batch_duplicates"]
         stats["already_in_db"] = stats["db_duplicates"]
-        from core.workbench import scheduled_profiles, run_profiles, archive_due
+        from core.workbench import scheduled_profiles, run_profiles, archive_due, open_profiles
+        from core import track_profiles as tp
         if not trial:
             archive_due(config, date_str)
         profiles = [] if trial else scheduled_profiles(config)
-        queue_config = config
-        if any(p["pending"] or p["has_new_abstract"] for p in profiles) and score_budget > 1:
-            queue_config = copy.deepcopy(config)
-            queue_config.setdefault("processing", {})["max_score_articles_per_run"] = (score_budget + 1) // 2
-        queue = db.get_processing_queue(queue_config, date_str, trial=trial)
-        to_score = queue.pop("selected")
-        stats.update(queue)
-        stats["score_attempted"] = 0
         new_id_set = {a["id"] for a in new_articles}
-        score_retry = [a for a in to_score if is_score_retry(a)]
+        profile_queues = []
+        profile_stats = {}
+        for p in profiles:
+            profile_stats[p["id"]] = {
+                "profile_id": p["id"], "name": p.get("name") or "", "period": "daily",
+                "attempted": 0, "scored": 0, "failed": 0, "errors": [],
+            }
+        if profiles:
+            profile_lock = tp.reserve_scoring()
+            profile_conn = open_profiles(config)
+            with profile_conn as conn:
+                for p in profiles:
+                    try:
+                        current, pending = tp.pending_rows(conn, p["id"], config)
+                    except ValueError:
+                        continue
+                    if not current["enabled"] or current["revision"] != p["revision"]:
+                        continue
+                    profile_queues.append((current, pending))
+        queue = db.get_processing_queue(config, date_str, trial=trial, new_ids=new_id_set,
+                                        profile_queues=profile_queues)
+        plan_entries = queue.pop("entries")
+        default_selected = queue.pop("selected")
+        stats.update(queue)
+        to_score = [entry["article"] for entry in plan_entries]
+        stats["local_priority_selected"] = sum(a["_priority_slot"] for a in to_score)
+        stats["local_vector_selected"] = sum(a["_vector_match"] for a in to_score)
+        score_retry = [entry["article"] for entry in plan_entries
+                       if any(d["kind"] == "default" for d in entry["directions"])
+                       and is_score_retry(entry["article"])]
         stats["retried_score"] = len(score_retry)
         analysis_queue = db.get_analysis_queue(config, date_str, trial=trial)
         analysis_retry = analysis_queue["selected"]
         stats["analysis_deferred"] = analysis_queue["analysis_deferred"]
         analysis_retry = [a for a in analysis_retry if a["id"] not in {r["id"] for r in to_score}]
         stats["retried_analysis"] = len(analysis_retry)
-        eligible_new_articles = to_score
+        eligible_new_articles = default_selected
 
         # ── Step 2.7: 缺摘要/摘要被 RSS 截断时先补全，再评分 ──
         if eligible_new_articles:
@@ -807,7 +833,7 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
             from utils.similarity import build_profile, compute_prior
             profile = build_profile(db.get_positive_profile_texts())
             if profile:
-                for a in new_articles:
+                for a in default_selected:
                     prior = compute_prior(profile, a.get("title", "") + " " + (a.get("abstract") or ""))
                     if prior is not None:
                         a["sim_prior"] = prior
@@ -815,15 +841,16 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         except Exception as e:  # noqa: BLE001 - 先验失败不影响主流程
             logger.debug(f"相似度先验跳过: {e}")
 
-        # ── Step 3: LLM 相关性评分（新文章 + 评分失败重试）────
+        # ── Step 3: LLM 相关性评分（新文章 + 评分失败重试 + 主题合并）────
         logger.info(f"Step 3: LLM 相关性评分 (阈值={threshold}，本轮 {len(to_score)}/{stats['score_queue_total']} 篇)")
-        score_results: list[Any] = [None] * len(to_score)
+        score_results: list[Any] = [None] * len(plan_entries)
 
         score_counter_lock = __import__("threading").Lock()
         _score_abort = __import__("threading").Event()
 
         # 确定性错误类型：出现一次就停止整个批次，避免重复消耗
-        from core.analyzer import LLMRuntimeDependencyError, LLMQuotaExhaustedError, LLMError as _LLMError
+        from core.analyzer import (LLMRuntimeDependencyError, LLMQuotaExhaustedError,
+                                   LLMResponseParseError, LLMError as _LLMError)
         _batch_abort_error: Optional[Exception] = None
 
         def _is_deterministic(err: Exception) -> bool:
@@ -836,19 +863,31 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
                 return True
             return False
 
+        def _call_directions(article: dict, directions: list[dict]) -> dict[str, dict]:
+            default_model = getattr(analyzer, "model", "")
+            if len(directions) == 1 and directions[0]["kind"] == "default":
+                raw = analyzer.filter_relevance(article)
+                return {"default": validate_score_result(
+                    raw, article, default_model=default_model)}
+            return analyzer.score_directions(article, directions)
+
         score_errors: dict[str, int] = {}
         score_error_samples: dict[str, list[str]] = {}
 
-        def _score_one(idx_article):
+        def _score_one(idx_entry):
             nonlocal _batch_abort_error
-            idx, article = idx_article
+            idx, entry = idx_entry
+            article = entry["article"]
             if _score_abort.is_set():
                 return
-            logger.info(f"  [{idx+1}/{len(to_score)}] 评分: {article['title'][:60]}...")
+            logger.info(f"  [{idx+1}/{len(plan_entries)}] 评分: {article['title'][:60]}...")
             with score_counter_lock:
                 stats["score_attempted"] += 1
+                for direction in entry["directions"]:
+                    if direction["kind"] == "profile":
+                        profile_stats[direction["profile_id"]]["attempted"] += 1
             try:
-                score_results[idx] = analyzer.filter_relevance(article)
+                score_results[idx] = _call_directions(article, entry["directions"])
             except Exception as e:  # noqa: BLE001 - 单篇评分失败不阻断批次
                 logger.error(f"  评分失败 (idx={idx}): {e}")
                 score_results[idx] = e
@@ -865,7 +904,7 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
 
         llm_concurrency = config.get("performance", {}).get("llm_concurrency", 3)
         with concurrent.futures.ThreadPoolExecutor(max_workers=llm_concurrency) as executor:
-            list(executor.map(_score_one, enumerate(to_score)))
+            list(executor.map(_score_one, enumerate(plan_entries)))
 
         if _score_abort.is_set() and _batch_abort_error is not None:
             aborted = sum(1 for r in score_results if r is None)
@@ -875,49 +914,111 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
             logger.warning(f"  批次熔断: {aborted} 篇未评分，保持队列等待下轮")
 
         candidate_articles: list[dict] = []
-        for article, res in zip(to_score, score_results):
+        scored_ids: set[int] = set()
+        stats["merge_savings"] = 0
+        for entry, res in zip(plan_entries, score_results):
+            article = entry["article"]
             if res is None:
                 # 批次熔断：未评分的文章保持队列状态，不写失败、不消耗预算
                 continue
-            rescore = needs_abstract_rescore(article)
-            if isinstance(res, dict):
-                analyzed = article.get("analysis_status") == "ok"
-                updates = {
-                    "relevance": res["score"], "relevance_reason": res["reason"],
-                    "score_status": "ok", "score_error": None,
-                    "score_model": res["model"], "score_basis": res["basis"],
-                    "score_prompt_version": res.get("prompt_version"),
-                    "sim_prior": article.get("sim_prior"),
-                    "processed": int(res["score"] < threshold or analyzed),
-                }
-                ok = db.update_article_fields(article["id"], **updates)
-                if not ok:
-                    stats["db_errors"] += 1
+            saved_directions = 0
+            for direction in entry["directions"]:
+                key = direction["key"]
+                if isinstance(res, Exception) or key not in res:
+                    if isinstance(res, Exception):
+                        err = res
+                    else:
+                        err = LLMResponseParseError(f"评分响应缺少或无效方向 {key}")
+                        kind = type(err).__name__
+                        score_errors[kind] = score_errors.get(kind, 0) + 1
+                        samples = score_error_samples.setdefault(kind, [])
+                        if len(samples) < 3:
+                            samples.append(f"{article.get('title', '')[:80]} [{key}]")
+                        stats["partial_score_failures"] += 1
+                        logger.warning("  方向评分部分失败 (article=%s, direction=%s): %s",
+                                       article["id"], key, err)
+                    if direction["kind"] == "default":
+                        rescore = direction["rescore"]
+                        updates = {"score_error": ((ABSTRACT_RESCORE_ERROR if rescore else "")
+                                                  + str(err))[:500]}
+                        if not rescore:
+                            updates["score_status"] = "failed"
+                        ok = db.update_article_fields(article["id"], **updates)
+                        if ok:
+                            article.update(updates)
+                        stats["scored_failed"] += 1
+                        stats["rescored_failed"] += int(rescore)
+                        if not ok:
+                            stats["db_errors"] += 1
+                        if (rescore and float(article.get("relevance") or 0) >= threshold
+                                and not article.get("processed")
+                                and article.get("analysis_status") in (None, "", "failed")):
+                            candidate_articles.append(article)
+                    else:
+                        profile_message = (
+                            "模型配额不足或请求频率过高" if isinstance(err, LLMQuotaExhaustedError)
+                            else "该方向评分格式无效，将在后续运行重试" if isinstance(err, LLMResponseParseError)
+                            else "模型评分未完成，请检查模型设置后重试"
+                        )
+                        with profile_conn as conn:
+                            tp.persist_profile_error(conn, direction["profile_id"],
+                                                     direction["revision"], article["id"],
+                                                     profile_message)
+                        ps = profile_stats[direction["profile_id"]]
+                        ps["failed"] += 1
+                        if profile_message not in ps["errors"]:
+                            ps["errors"].append(profile_message)
                     continue
-                article.update(updates)
-                stats["scored_ok"] += 1
-                stats["rescored_ok"] += int(rescore)
-                if res["score"] >= threshold:
-                    if not analyzed:
-                        candidate_articles.append(article)
-                    logger.info(f"    ✓ 入选: {article['title'][:60]} (score={res['score']:.1f})")
-                else:
-                    logger.info(f"    ✗ 过滤: {article['title'][:60]} (score={res['score']:.1f})")
-            else:
-                err = res if isinstance(res, Exception) else RuntimeError("未知评分错误")
-                updates = {"score_error": ((ABSTRACT_RESCORE_ERROR if rescore else "") + str(err))[:500]}
-                if not rescore:
-                    updates["score_status"] = "failed"
-                ok = db.update_article_fields(article["id"], **updates)
-                if ok:
+                result = res[key]
+                if direction["kind"] == "default":
+                    rescore = direction["rescore"]
+                    analyzed = article.get("analysis_status") == "ok"
+                    updates = {
+                        "relevance": result["score"], "relevance_reason": result["reason"],
+                        "score_status": "ok", "score_error": None,
+                        "score_model": result["model"], "score_basis": result["basis"],
+                        "score_prompt_version": result.get("prompt_version"),
+                        "sim_prior": article.get("sim_prior"),
+                        "processed": int(result["score"] < threshold or analyzed),
+                    }
+                    ok = db.update_article_fields(article["id"], **updates)
+                    if not ok:
+                        stats["db_errors"] += 1
+                        continue
                     article.update(updates)
-                stats["scored_failed"] += 1
-                stats["rescored_failed"] += int(rescore)
-                if not ok:
-                    stats["db_errors"] += 1
-                if (rescore and float(article.get("relevance") or 0) >= threshold
-                        and not article.get("processed") and article.get("analysis_status") in (None, "", "failed")):
-                    candidate_articles.append(article)
+                    saved_directions += 1
+                    stats["scored_ok"] += 1
+                    stats["rescored_ok"] += int(rescore)
+                    if rescore:
+                        stats["historical_rescore"] += 1
+                    scored_ids.add(article["id"])
+                    if result["score"] >= threshold:
+                        if not analyzed:
+                            candidate_articles.append(article)
+                        logger.info(f"    ✓ 入选: {article['title'][:60]} (score={result['score']:.1f})")
+                    else:
+                        logger.info(f"    ✗ 过滤: {article['title'][:60]} (score={result['score']:.1f})")
+                else:
+                    with profile_conn as conn:
+                        saved = tp.persist_profile_score(
+                            conn, direction["profile_id"], direction["revision"],
+                            article["id"], result)
+                    if not saved:
+                        continue
+                    saved_directions += 1
+                    ps = profile_stats[direction["profile_id"]]
+                    ps["scored"] += 1
+                    if direction["rescore"]:
+                        stats["historical_rescore"] += 1
+                    scored_ids.add(article["id"])
+            stats["merge_savings"] += max(0, saved_directions - 1)
+
+        stats["new_article_scored"] = len(scored_ids & new_id_set)
+        stats["backlog_scored"] = len(scored_ids - new_id_set)
+        stats["historical_rescore_ok"] = stats["historical_rescore"]
+        stats["profile_attempted"] = sum(ps["attempted"] for ps in profile_stats.values())
+        stats["profile_scored"] = sum(ps["scored"] for ps in profile_stats.values())
+        stats["profile_failed"] = sum(ps["failed"] for ps in profile_stats.values())
 
         # 分析失败重试的文章直接进入候选（评分已通过）
         candidate_articles = list({a["id"]: a for a in analysis_retry + candidate_articles}.values())
@@ -933,8 +1034,26 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         logger.info(f"  初筛通过: {len(candidate_articles)} 篇")
         progress("scored")
         if profiles:
-            remaining = 0 if _score_abort.is_set() else max(0, score_budget - stats["score_attempted"])
-            stats["track_profiles"] = run_profiles(config, profiles, date_str, "daily", remaining)
+            rows = run_profiles(config, profiles, date_str, "daily", 0)
+            with profile_conn as conn:
+                for row in rows:
+                    ps = profile_stats.get(row.get("profile_id"))
+                    if ps and not row.get("skipped"):
+                        row["attempted"] = ps["attempted"]
+                        row["scored"] = ps["scored"]
+                        row["failed"] = ps["failed"]
+                        if ps["errors"]:
+                            row["errors"] = ps["errors"]
+                    if not row.get("skipped"):
+                        try:
+                            row["pending"] = tp.get_profile(conn, row["profile_id"], config)["pending"]
+                        except Exception:  # noqa: BLE001 - report generation already succeeded
+                            pass
+            stats["track_profiles"] = rows
+
+        if profile_lock is not None:
+            profile_lock.release()
+            profile_lock = None
 
         # ── Step 4: 对入选且尚无全文的文章获取全文 ────────────
         logger.info("Step 4: 获取相关文章全文（摘要保持原文，全文独立存储）")
@@ -1052,8 +1171,8 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
             list(executor.map(analyze_and_close, enumerate(relevant_articles)))
         progress("analyzed")
 
-        stats["score_succeeded"] = stats["scored_ok"]
-        stats["score_failed"] = stats["scored_failed"]
+        stats["score_succeeded"] = len(scored_ids)
+        stats["score_failed"] = stats["score_attempted"] - len(scored_ids)
         stats["llm_requests"] = analyzer.usage.get("requests", analyzer.usage.get("calls", 0))
         stats["budget_completed"] = True
         stats["backlog_remaining"] = stats["score_deferred"] + stats.get("analysis_deferred", 0)
@@ -1180,6 +1299,10 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
             if hasattr(fetcher, "close"):
                 fetcher.close()
         finally:
+            if profile_lock is not None:
+                profile_lock.release()
+            if profile_conn is not None:
+                profile_conn.close()
             db.close()
             _run_lock.release()
 

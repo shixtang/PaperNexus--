@@ -1,5 +1,5 @@
 """
-openalex.py - OpenAlex API 封装（免费、无需 key）
+openalex.py - OpenAlex API 封装（无密钥使用页码，配置密钥后支持游标）
 
 职责：
 - DOI → OpenAlex work 详情
@@ -99,6 +99,14 @@ def is_cooling_down() -> bool:
         return time.monotonic() < _cooldown_until
 
 
+def _redact(text: str) -> str:
+    """Remove API key material from logs and exception messages."""
+    value = str(text or "")
+    if _API_KEY:
+        value = value.replace(_API_KEY, "***")
+    return re.sub(r"(api_key=)[^&\s'\"]+", r"\1***", value)
+
+
 def _get(path: str, params: dict[str, Any], *, timeout: int = 20) -> Optional[dict[str, Any]]:
     """请求 OpenAlex；共享限速、串行门控并尊重 429 Retry-After（封顶等待）。"""
     params = {**params, "mailto": _MAILTO}
@@ -114,20 +122,36 @@ def _get(path: str, params: dict[str, Any], *, timeout: int = 20) -> Optional[di
                 raise RuntimeError(f"OpenAlex rate_limited: limiter timeout ({path})")
             try:
                 resp = _session.get(f"{OPENALEX_BASE}{path}", params=params, timeout=timeout)
-                if resp.status_code == 404:
+            except Exception as exc:  # noqa: BLE001
+                safe = _redact(str(exc))
+                last_error = RuntimeError(safe)
+                logger.warning("OpenAlex 请求失败 (%s/%s): %s", attempt + 1, 3, safe)
+                retry_wait = 1.5 * (attempt + 1)
+            else:
+                status = getattr(resp, "status_code", 0)
+                if status == 404:
                     return None
-                if resp.status_code == 429:
+                if status in (401, 403):
+                    # Fast-fail auth/permission errors; never expose key-bearing URLs.
+                    raise RuntimeError(
+                        f"OpenAlex 认证或权限失败 (HTTP {status})，请检查 API key 配置"
+                    ) from None
+                if status == 429:
                     retry_wait = _retry_after(resp.headers.get("Retry-After")) or (2 ** (attempt + 1) + random.uniform(0, 1))
                     _set_cooldown(retry_wait)
                     last_error = RuntimeError(f"HTTP 429 rate_limited attempt {attempt + 1}")
-                else:
-                    resp.raise_for_status()
-                    return resp.json()
-            except Exception as exc:  # noqa: BLE001
-                last_error = exc
-                if not isinstance(exc, RuntimeError) or "rate_limited" not in str(exc):
-                    logger.warning("OpenAlex 请求失败 (%s/%s): %s", attempt + 1, 3, exc)
+                elif status >= 400:
+                    last_error = RuntimeError(f"HTTP {status}")
+                    logger.warning("OpenAlex 请求失败 (%s/%s): HTTP %s", attempt + 1, 3, status)
                     retry_wait = 1.5 * (attempt + 1)
+                else:
+                    try:
+                        return resp.json()
+                    except Exception as exc:  # noqa: BLE001
+                        safe = _redact(str(exc))
+                        last_error = RuntimeError(safe)
+                        logger.warning("OpenAlex 响应解析失败 (%s/%s): %s", attempt + 1, 3, safe)
+                        retry_wait = 1.5 * (attempt + 1)
         if attempt < 2 and retry_wait:
             time.sleep(retry_wait_seconds(retry_wait) + random.uniform(0, 1))
     raise RuntimeError(f"OpenAlex 请求重试耗尽 ({path}, rate_limited={isinstance(last_error, RuntimeError) and '429' in str(last_error)})") from last_error
@@ -257,6 +281,9 @@ def get_author_recent_works(openalex_id: str, from_date: str, limit: int = 25) -
     return _work_list(data, limit)
 
 
+MAX_SEARCH_RESULTS = 10000
+
+
 def search_works_page(query: str, from_date: str = "", limit: int = 50, *, to_date: str = "",
                       cursor: str = "*", timeout: int = 20) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Return one OpenAlex page and its completeness metadata."""
@@ -267,13 +294,60 @@ def search_works_page(query: str, from_date: str = "", limit: int = 50, *, to_da
     to_day = _normalize_from_date(to_date)
     if from_day: filt += f",from_publication_date:{from_day}"
     if to_day: filt += f",to_publication_date:{to_day}"
-    data = _get("/works", {"filter": filt, "sort": "publication_date:desc",
-                           "per-page": min(limit, 200), "cursor": cursor}, timeout=timeout) or {}
-    works = [_normalize_work(w) for w in (data.get("results") or [])]
+    per_page = max(1, min(int(limit), 200))
+    params: dict[str, Any] = {
+        "filter": filt, "sort": "publication_date:desc", "per-page": per_page,
+    }
+    if _API_KEY:
+        params["cursor"] = cursor or "*"
+    else:
+        page = 1
+        match = re.fullmatch(r"page:(\d+)", str(cursor or "").strip())
+        if match:
+            page = max(1, int(match.group(1)))
+        offset = (page - 1) * per_page
+        if offset >= MAX_SEARCH_RESULTS:
+            return [], {"complete": False, "truncated": True, "next_cursor": None,
+                        "raw_count": 0, "page": page}
+        params["page"] = page
+    data = _get("/works", params, timeout=timeout)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise RuntimeError("OpenAlex 响应为空或格式无效")
+    raw_results = data["results"]
+    works = [_normalize_work(w) for w in raw_results]
+    rows = [w for w in works if w["title"]]
     meta = data.get("meta") or {}
-    nxt = meta.get("next_cursor")
-    raw = len(data.get("results") or [])
-    return [w for w in works if w["title"]], {"complete": not bool(nxt) and raw < min(limit, 200), "truncated": bool(nxt) or raw >= min(limit, 200), "next_cursor": nxt, "raw_count": raw}
+    raw = len(raw_results)
+    count = meta.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        count = None
+    if _API_KEY:
+        nxt = meta.get("next_cursor")
+        complete = not bool(nxt) and (raw < per_page or (count is not None and raw >= count))
+        return rows, {"complete": complete, "truncated": not complete,
+                      "next_cursor": nxt, "raw_count": raw}
+    # Page-number fallback (no API key): OpenAlex caps page mode at 10000 results.
+    if raw == 0:
+        if count is None:
+            raise RuntimeError("OpenAlex 空页缺少结果总数")
+        if count > offset:
+            raise RuntimeError("OpenAlex 返回空页但结果总数尚未完成")
+        return rows, {"complete": True, "truncated": False, "next_cursor": None,
+                      "raw_count": 0, "page": page}
+    if count is not None and raw < per_page and offset + raw < count:
+        # Skipping to the next fixed-size page would silently miss records.
+        return rows, {"complete": False, "truncated": True, "next_cursor": None,
+                      "raw_count": raw, "page": page}
+    has_more = (count is not None and offset + raw < count) or (
+        count is None and raw >= per_page)
+    if not has_more:
+        return rows, {"complete": True, "truncated": False, "next_cursor": None,
+                      "raw_count": raw, "page": page}
+    if page * per_page >= MAX_SEARCH_RESULTS:
+        return rows, {"complete": False, "truncated": True, "next_cursor": None,
+                      "raw_count": raw, "page": page}
+    return rows, {"complete": False, "truncated": True, "next_cursor": f"page:{page + 1}",
+                  "raw_count": raw, "page": page}
 
 
 def search_works(query: str, from_date: str = "", limit: int = 50) -> list[dict[str, Any]]:

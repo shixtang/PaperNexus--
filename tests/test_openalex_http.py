@@ -65,6 +65,43 @@ class OpenAlexHttpTests(unittest.TestCase):
             openalex._get("/works", {})
         self.assertEqual(get.call_count, 3)
 
+    @patch("integrations.openalex._session.get")
+    def test_auth_error_fast_fails_without_leaking_key(self, get):
+        old = openalex._API_KEY
+        try:
+            openalex.set_api_key("secret-key-xyz")
+            get.return_value = self.response(401)
+            with self.assertRaises(RuntimeError) as ctx:
+                openalex._get("/works", {})
+            self.assertEqual(get.call_count, 1)
+            self.assertNotIn("secret-key-xyz", str(ctx.exception))
+            self.assertIsNone(ctx.exception.__cause__)
+        finally:
+            openalex.set_api_key(old)
+
+    @patch("integrations.openalex._get")
+    def test_page_fallback_without_key(self, get):
+        old = openalex._API_KEY
+        try:
+            openalex.set_api_key("")
+            page = [{"id": "W1", "title": f"t{i}"} for i in range(2)]
+            get.return_value = {"results": page, "meta": {"count": 4}}
+            rows, meta = openalex.search_works_page("q", limit=2)
+            self.assertEqual(meta["next_cursor"], "page:2")
+            self.assertTrue(meta["truncated"])
+            self.assertEqual(get.call_args.args[1]["page"], 1)
+            self.assertNotIn("cursor", get.call_args.args[1])
+            get.return_value = {"results": page, "meta": {"count": 4}}
+            rows, meta = openalex.search_works_page("q", limit=2, cursor="page:2")
+            self.assertEqual(get.call_args.args[1]["page"], 2)
+            self.assertTrue(meta["complete"])
+            self.assertFalse(meta["truncated"])
+            get.return_value = {}
+            with self.assertRaises(RuntimeError):
+                openalex.search_works_page("q", limit=2)
+        finally:
+            openalex.set_api_key(old)
+
 
 if __name__ == "__main__":
     unittest.main()

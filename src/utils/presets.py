@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import quote, unquote
 
-VALID_SOURCE_TYPES = ("rss", "arxiv", "openalex", "crossref")
+VALID_SOURCE_TYPES = ("rss", "arxiv", "openalex", "crossref", "europepmc")
 
 # 导出时新条目的说明文字：只描述该类型的接口事实，不含未经核实的结论。
 _TYPE_NOTES: dict[str, tuple[str, str]] = {
@@ -42,6 +42,12 @@ _TYPE_NOTES: dict[str, tuple[str, str]] = {
     "crossref": (
         "Crossref 该期刊最新登记的文献元数据（含 DOI），按期刊 ISSN 拉取",
         "Crossref 只提供元数据，通常没有摘要，需靠相关性打分与后续补全过滤",
+    ),
+    "europepmc": (
+        "Europe PMC 检索接口（含 PubMed 与 bioRxiv/medRxiv/ChemRxiv 预印本），"
+        "按检索式与首次发表日期窗口抓取",
+        "依赖 Europe PMC 收录与 firstPublicationDate；单页结果受 pageSize 限制，"
+        "截断时不推进游标",
     ),
 }
 
@@ -79,6 +85,12 @@ def canonical_url(item: dict[str, Any]) -> Optional[str]:
     if source_type == "crossref":
         # 检索式为期刊 ISSN，落库地址与 fetcher 使用的一致
         return "https://api.crossref.org/journals/" + quote(query, safe="") + "/works"
+    if source_type == "europepmc":
+        from integrations import europepmc
+        try:
+            return europepmc.canonical_url(query)
+        except ValueError:
+            return None
     return None
 
 
@@ -201,6 +213,12 @@ def _query_from_url(source_type: str, url: str) -> str:
         suffix = "/works"
         if url.startswith(prefix) and url.endswith(suffix):
             return unquote(url[len(prefix):-len(suffix)]).strip()
+        return ""
+    if source_type == "europepmc":
+        from urllib.parse import parse_qs, urlparse
+        if url.startswith("https://www.ebi.ac.uk/europepmc/webservices/rest/search?"):
+            qs = parse_qs(urlparse(url).query)
+            return (qs.get("query") or [""])[0].strip()
         return ""
     return ""
 

@@ -29,13 +29,15 @@ setup(
     # 只打包公开模板，不能将本地 config.yaml 或凭据收入 wheel。
     include_package_data=False,
     package_data={
+        "utils": ["journal_catalog.json.gz"],
         "webassets": ["*.html", "*.ico", "css/*", "js/*"],
         "dpd_resources": ["config_template.yaml"],
     },
-    py_modules=["main", "web_server", "mcp_server"],
+    py_modules=["main", "web_server", "mcp_server", "processing", "local_priority"],
     python_requires=">=3.9",
     install_requires=requirements,
     extras_require={
+        "priority": ["numpy>=1.24", "onnxruntime>=1.17", "tokenizers>=0.20"],
         # MCP 服务器（供 AI agent 调用文献工作台）；SDK 2.x 改了 API，锁定 1.x
         # 当前 MCP SDK 测试/运行基线为 Python 3.10+；核心包仍支持 Python 3.9。
         "mcp": ["mcp>=1.2,<2; python_version >= '3.10'"],

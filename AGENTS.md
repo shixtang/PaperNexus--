@@ -23,23 +23,25 @@ macOS / Linux 创建环境时用 `python3`，第二行换成 `source .venv/bin/a
 ## 接下来想做什么
 | 目标 | 操作与结果 |
 |---|---|
-| 追踪新论文 | [新刊速览](http://127.0.0.1:8080/#monitor) →「定制速览」设置研究兴趣，在「期刊订阅」选择来源。点「更新新刊」→「采集预览」检查来源，预览不评分、不入库。正式运行前检查模型预算和推送设置。 |
+| 找期刊并订阅 | [新刊速览](http://127.0.0.1:8080/#monitor) →「期刊订阅」→「期刊广场」，搜刊名或 ISSN，也可选学科包。选 Crossref 或 OpenAlex，勾选后确认订阅，每批最多 50 本。先在「定制速览」保存研究兴趣，再看「兴趣推荐」。浏览和推荐不会自动订阅。 |
+| 跟踪关键词或预印本 | 「期刊订阅」→「添加来源」输入英文短语，也能添加 RSS 或导入 OPML。PubMed、bioRxiv、medRxiv 经 Europe PMC 检索，ChemRxiv 经 OpenAlex 检索。还可直接选 OpenAlex、Europe PMC 或 arXiv。 |
+| 每天更新新刊 | 「我的订阅」检查启用状态和最近采集结果，再点「更新新刊」→「采集预览」。预览不评分、不入库。正式采集前检查模型预算与推送设置。固定方向可重复更新，本地预选只安排评分顺序，失败和积压分开统计。 |
 | 用中文提问或比较多篇论文 | 在「新刊速览」→「定制速览」→「AI 处理」→「模型服务」填写提供方、Base URL、API Key 和模型并保存。「一句话找文献」可将中文需求转成检索式。对比论文时在探索列表勾选有原文摘要的论文，点「AI 统读」→「开始统读」。未勾选时会使用筛选范围，调用模型可能收费。 |
 | 围绕课题整理文献 | 在「我的文献库」勾选论文 →「加入专题」，到「研究专题」查看和补充备注。专题用于手动整理，不会自动采集。 |
 | 导入 Zotero | 在「新刊速览」→「定制速览」→「定时与推送」→「Zotero」填写用户 ID 和有写入权限的 API Key，测试连接并保存。在探索列表勾选有 DOI 的论文，点「导入 Zotero」。先保存到本地，再写入云端。云端失败时可检查配置后重试。 |
 
-新刊列表为空时，先放宽日期和筛选条件，尝试切换到「采集日期」。只做采集预览不会新增候选。更多操作见 [README](README.md)，安装排错和可选的 Agent 插件见 [安装指南](INSTALL.md) 与 [插件说明](plugin/README.md)。
+「定制速览 → 来源管理 → OpenAlex」可用新输入的 Key 临时查额度，点击「保存配置」后采集才使用它。新刊为空时先检查订阅状态，再放宽筛选或切换到「采集日期」。目录来源、分区缓存和专题包见 [README](README.md#期刊订阅中心)，安装与插件见 [安装指南](INSTALL.md) 和 [插件说明](plugin/README.md)。
 
 ## 开发与维护
 - 开始前检查 `git status --short`，阅读 `README.md` 和任务相关源码。只读审查、规划或文档任务不顺带改业务代码。
 - 保留已有改动。仅在用户要求提交或推送时逐项暂存、检查敏感信息并核对远端 SHA。禁止全量暂存、覆盖工作区或强推。
 
 ## 按任务定位
-
 | 任务 | 入口与依据 |
 |---|---|
 | 安装、启动、打包 | `INSTALL.md`、`requirements.txt`、`setup.py`。只编辑源文件，勿手改生成的 build 目录 |
-| 采集、准入、日报 | `src/main.py`、`src/processing.py`、`src/digest/`、`src/core/notifier.py` |
+| 期刊订阅中心 | `src/core/journal_catalog.py` 合并随包只读目录 `src/utils/journal_catalog.json.gz` 和本机可选分区。界面见 `src/static/js/journal_catalog.js`、`journals.js`。同一数据库共用订阅，禁止启动时全量导入。按 ISSN 别名跨渠道去重，保留停用状态。 |
+| 采集、准入、日报 | `src/main.py`、`src/processing.py`、`src/local_priority.py`、`src/digest/`、`src/core/notifier.py`。新增渠道时同步检查 `src/utils/presets.py` 导入导出与 `src/core/track_profiles.py` 来源筛选。 |
 | 抓取、追踪、证据 | `src/core/fetcher.py`、`src/fetchers/models.py`、`src/core/tracking.py`、`src/core/analyzer.py` |
 | 网页与设置 | `src/web_server.py`、`src/static/index.html`、`src/static/js/app.js`、`src/static/js/api.js`、`src/static/js/settings.js`。原生 JS，无构建步骤 |
 | 后台批量任务 | `src/core/batch_tasks.py`、`src/static/js/batch_tasks.js`：后台 Zotero / 标题翻译任务，复用 `task_runs` 保存逐项进度与显式失败重试，重启只标记中断不自动重放 |
@@ -48,7 +50,6 @@ macOS / Linux 创建环境时用 `python3`，第二行换成 `source .venv/bin/a
 | MCP 与插件 | `src/mcp_server.py` 只做 HTTP 适配（25 个语义化工具）。按 `plugin/README.md` 同步两端清单与市场入口，工作流维护在 `plugin/skills/daily-papers/SKILL.md` |
 
 ## 文献探索
-
 - AI 统读由 explore_read.py 调度，read_ai.py 严格校验模型输出，read_view.js 展示卡片和对比表。仅用原文摘要，按探索版本记录任务，归纳引用原排名。测试用模拟模型，覆盖 test_read_ai 和 test_explorer。
 
 - 从 `/#explorer` 经 `/api/explore` 调用项目内模块。关键词、相似论文、综合调研均须可脱离本机 Agent 运行。用户上传的种子 PDF 仅在本地解析首页 DOI。摘要补查由 explore_abstracts.py 调度，abstract_sources.py 查询元数据，abstract_web.py 核验出版页面及开放 PDF。摘要和译文独立缓存，不修改排名。
@@ -70,7 +71,7 @@ macOS / Linux 创建环境时用 `python3`，第二行换成 `source .venv/bin/a
 - RSS 日期优先取原始发表日期；Nature 官方 RSS1/RDF 的条目 `dc:date` 可以作为缺失时的回退，记作 `rss_dc_date`。Atom 的 `updated`、修改时间、频道构建时间不能当成发表时间；不让解析器把年月或非法日期补成完整日期。再次发现同一篇日期待核验文章时，仅凭有效且仍在窗口内的来源日期恢复处理，不扫描或重写全库历史。
 - 仅在来源请求完整、未截断且文章与准入记录均已持久化后推进游标（`record_source_result`）。保留多来源关联和成功阶段，保证同日发布与失败渠道重试幂等。
 - `--collect-preview` / `run_mode=preview` 不调用模型、不写业务库、不推进游标。真实库存量处置用 `src/utils/backlog.py`，先预览、备份并确认授权，禁止启动时自动处置。
-- OpenAlex 复用共享串行门控，429 尊重 Retry-After 并封顶 60 秒。常规 DOI 补全先查 OpenAlex，再用 Crossref 补缺并记录来源。
+- OpenAlex 有 Key 用游标，无 Key 用页码。429 尊重 Retry-After 并封顶 60 秒。Crossref 期刊查询共享限速与冷却，独立于 DOI 补查。常规 DOI 补全先查 OpenAlex，再用 Crossref 补缺并记录来源。
 - arXiv 优先分类 RSS，查询 API 回退间隔至少 3 秒。编号、链接及 arXiv DOI 走 id_list，禁止将链接写入 DOI 字段。
 
 ## 数据与外部操作
@@ -90,6 +91,7 @@ macOS / Linux 创建环境时用 `python3`，第二行换成 `source .venv/bin/a
 | 改动范围 | 最小检查 |
 |---|---|
 | 探索检索、模型、版本、Zotero | `python -B -m unittest discover -s tests -p 'test_explor*.py'` |
+| 订阅与增量采集 | `python -B -m unittest tests.test_journal_catalog tests.test_europepmc tests.test_crossref_throttle tests.test_openalex_http tests.test_incremental_monitor tests.test_local_priority`。用临时库验证首次选刊、跨渠道去重、未采集状态和只读保护。 |
 | 插件清单 | `python -B -m unittest discover -s tests -p 'test_plugin_manifests.py'` |
 | 前端 | `node --check src/static/js/explorer.js`，对每个改动脚本执行相同检查，并在浏览器验证实际操作路径 |
 | 跨模块或发布 | `python -B -m pytest -q`。打包变更另在干净环境验证 wheel、CLI 与静态资源 |

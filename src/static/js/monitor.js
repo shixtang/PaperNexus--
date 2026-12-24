@@ -6,7 +6,7 @@ const Monitor = (() => {
   const DEFAULTS=Object.freeze({publisher:"",basis:"published",period:"last7",sort:"score"});
   const filters={profile_id:0,basis:DEFAULTS.basis,period:DEFAULTS.period,date:"",scope:"relevant",
     publisher:DEFAULTS.publisher,sort:DEFAULTS.sort,topic:"",rank:"",scu:"",journal:"",q:"",
-    abstract:"",library:"",min_score:"",offset:0,limit:15};
+    abstract:"",library:"",min_score:"",show_read:0,offset:0,limit:15};
   let prefs={...DEFAULTS};
   let sequence=0, saving=false, currentItems=[], lastToday="", searchTimer=null;
   const chosen=new Set();
@@ -359,7 +359,7 @@ ${warning}开始 AI 统读吗？`))return;
   }
   function render(d){
     const top=[["relevant","推荐"],["all","全部新文"],["pending","待评分"]];
-    const scopes=[["relevant","推荐"],["all","全部新文"],["pending","待评分"],
+    const scopes=[["relevant","推荐"],["all","全部新文"],["pending","待评分"],["unread","未读"],
       ["saved","收藏历史（已入库）"],["ignored","已忽略"],["high","高分 ≥ 8"],["starred","已收藏"]];
     lastToday=d.today||lastToday;
     el("niBasis").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.basis===filters.basis)));
@@ -381,6 +381,13 @@ ${warning}开始 AI 统读吗？`))return;
     for(const [id,key] of [["trackRank","rank"],["niScu","scu"],["niAbstract","abstract"],
       ["niLibrary","library"],["niMinScore","min_score"]])el(id).value=filters[key]||"";
     el("trackRange").textContent=rangeLabel(d)+(d.latest_date?(d.basis==="published"?" · 最新发表 ":" · 最近采集 ")+d.latest_date:"");
+    const showRead=el("niShowRead");
+    if(showRead){
+      showRead.hidden=filters.scope!=="relevant" || d.show_read===undefined;
+      el("niTodayUnread").hidden=d.show_read===undefined;
+      showRead.setAttribute("aria-pressed",String(!!filters.show_read));
+      showRead.textContent=filters.show_read?"隐藏已读":"显示已读";
+    }
     el("trackCounts").innerHTML=top.map(([k,label])=>
       `<button type="button" data-scope="${k}" aria-pressed="${filters.scope===k}"><span>${esc(label)}</span><b>${Number(d.counts[k==="all"?"total":k]||0)}</b></button>`).join("");
     el("trendLabel").textContent=filters.basis==="published"?"发表趋势":"采集趋势";
@@ -424,11 +431,14 @@ ${warning}开始 AI 统读吗？`))return;
     el("view-monitor").setAttribute("aria-busy","true");
     try{
       const query={...filters};
+      query.show_read=filters.show_read?1:0;
       if(query.period!=="day")query.date="";
       const data=await API.get("/api/tracking-dashboard?"+new URLSearchParams(query));
       if(seq!==sequence)return;
       if(data.offset&&data.offset>=data.total){filters.offset=0;return load()}
       render(data);
+      if(data.show_read!==undefined)runSummary();
+      else el("niRunSummary").textContent="重启网页服务后可使用增量统计和未读筛选。";
     }catch(e){
       if(seq!==sequence)return;
       el("trackData").hidden=true;
@@ -452,6 +462,7 @@ ${warning}开始 AI 统读吗？`))return;
     loadPrefs();
     filters.date="";
     filters.scope="relevant";
+    filters.show_read=0;
     resetCombo();
     resetAdvanced();
     return load();
@@ -467,6 +478,7 @@ ${warning}开始 AI 统读吗？`))return;
     resetCombo();
     resetAdvanced();
     filters.publisher="";
+    filters.show_read=0;
     savePrefs();
   }
   function restoreDefaults(){
@@ -477,8 +489,45 @@ ${warning}开始 AI 统读吗？`))return;
     filters.sort=DEFAULTS.sort;
     filters.date="";
     filters.scope="relevant";
+    filters.show_read=0;
     resetCombo();
     resetAdvanced();
+  }
+  function statValue(stats, keys){
+    if(!stats)return null;
+    for(const key of keys){
+      if(Object.prototype.hasOwnProperty.call(stats,key)&&stats[key]!==null&&stats[key]!==undefined)return stats[key];
+    }
+    return null;
+  }
+  async function runSummary(){
+    const box=el("niRunSummary");
+    if(!box)return;
+    try{
+      const {items}=await API.get("/api/tracking-runs");
+      const formal=(items||[]).find(t=>["light","deep","default","normal"].includes(t.mode)&&t.ended_at&&
+        !(t.stats&&(t.stats.trial||t.stats.preview)));
+      if(!formal){box.textContent="";return}
+      const stats=formal.stats;
+      const value=keys=>{const v=statValue(stats,keys);return v===null?"—":esc(v)};
+      const fields=[
+        ["抓取",["fetched","fetched_raw"]],
+        ["批内重复",["batch_duplicates","cross_source_duplicates"]],
+        ["库内重复",["db_duplicates","already_in_db"]],
+        ["新增",["new_articles"]],
+        ["新文评分",["new_article_scored"]],
+        ["历史补评",["backlog_scored"]],
+        ["合并少发请求",["merge_savings"]],
+        ["延期",["score_deferred"]],
+        ["主题评分",["profile_scored"]]
+      ];
+      if(stats?.local_priority_selected!=null){
+        fields.push(["本地优先入选",["local_priority_selected"]],["参与向量匹配",["local_vector_selected"]]);
+      }
+      const when=esc(String(formal.started_at||"—").replace("T"," ").slice(0,16));
+      box.innerHTML=`<b>最近正式运行</b> ${when} · `+
+        fields.map(([label,keys])=>`${label} ${value(keys)}`).join(" · ");
+    }catch{box.textContent="最近正式运行摘要读取失败。";}
   }
   async function runs(){
     const modes={default:"常规采集",light:"粗筛",deep:"深度运行",weekly:"周报"};
@@ -523,6 +572,17 @@ ${warning}开始 AI 统读吗？`))return;
       if(b.dataset.abs)return abstracts(b.dataset.abs,b.dataset.id);
       if(b.hasAttribute("data-read"))return readPapers(b.dataset.read);
       if(b.dataset.candidate)return act(b.dataset.candidate,b.dataset.id);
+      if(b.id==="niShowRead"){
+        filters.show_read=filters.show_read?0:1;
+        chosen.clear();notice();filters.offset=0;
+        await load();return;
+      }
+      if(b.id==="niTodayUnread"){
+        filters.basis="collected";filters.period="today";filters.date="";
+        filters.scope="unread";filters.show_read=0;
+        savePrefs();chosen.clear();notice();filters.offset=0;
+        await load();return;
+      }
       if(b.dataset.niEmpty){
         const choice=b.dataset.niEmpty;
         chosen.clear();notice();
