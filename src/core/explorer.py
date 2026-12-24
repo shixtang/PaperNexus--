@@ -4,12 +4,13 @@ import base64
 import copy
 import json
 import logging
+import re
 import sqlite3
 import threading
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 
-from core import explore_abstracts, explore_ai, explore_read, explore_intent, explore_search, explore_scope, explore_agent, explore_translations, explore_identity
+from core import author_search, explore_abstracts, explore_ai, explore_read, explore_intent, explore_search, explore_scope, explore_agent, explore_translations, explore_identity
 from utils.explore_ranks import annotate, name_key, ranks, scu_ranks
 from core.db import _compute_title_hash
 from core.library_membership import promote
@@ -44,11 +45,78 @@ def stamp(days=0):
     return (datetime.now() + timedelta(days=days)).isoformat(timespec="seconds")
 
 
-def params_for(data):
+def _validate_adaptive(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("检索计划格式无效")
+    result = explore_intent.validate_adaptive(copy.deepcopy(raw))
+    if not isinstance(result, dict):
+        raise ValueError("检索计划格式无效")
+    return result
+
+
+def _adaptive_has_criteria(plan):
+    criteria = plan.get("criteria") if isinstance(plan, dict) else None
+    if not isinstance(criteria, list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and (str(item.get("label") or "").strip() or item.get("terms"))
+        for item in criteria
+    )
+
+
+def _adaptive_plan(config, query):
+    rule = explore_intent.plan(config, query, adaptive=True)
+    if not isinstance(rule, dict):
+        raise ValueError("检索计划格式无效")
+    return _validate_adaptive(rule)
+
+
+def _resolve_author_ids(params, rule, author_id):
+    raw_ids = params.get("author_ids")
+    if raw_ids is None and isinstance(rule, dict):
+        raw_ids = rule.get("author_ids")
+    return author_search.parse_author_ids(raw_ids, author_id)
+
+
+def params_for(data, *, validate_adaptive=True):
     mode = data.get("mode")
     query = str(data.get("query") or "").strip()
     if mode not in ("keyword", "research", "similar", "sentence") or not query or len(query) > 3000:
         raise ValueError("请输入有效的检索内容（最多 3000 字）")
+    adaptive_raw = data.get("adaptive_plan")
+    if adaptive_raw is not None and not isinstance(adaptive_raw, dict):
+        raise ValueError("检索计划格式无效")
+    if adaptive_raw is not None and mode != "sentence":
+        raise ValueError("自适应检索计划仅支持一句话找文献模式")
+    raw_author_id = str(data.get("author_id") or "").strip().upper()
+    if raw_author_id and not re.fullmatch(r"A\d+", raw_author_id):
+        raise ValueError("请选择有效的 OpenAlex 作者")
+    if raw_author_id and mode != "sentence":
+        raise ValueError("作者直达检索仅支持一句话找文献模式")
+    raw_author_ids = data.get("author_ids")
+    if (
+        raw_author_ids is None
+        and isinstance(adaptive_raw, dict)
+        and adaptive_raw.get("author_ids") is not None
+    ):
+        raw_author_ids = adaptive_raw.get("author_ids")
+    if raw_author_ids is not None:
+        if not raw_author_id:
+            raise ValueError("缺少已确认的 OpenAlex 作者 ID")
+        author_ids = author_search.parse_author_ids(raw_author_ids, raw_author_id)
+    else:
+        author_ids = [raw_author_id] if raw_author_id else []
+    raw_author_role = data.get("author_role")
+    if raw_author_role in (None, ""):
+        raw_author_role = data.get("role")
+    author_role = str(raw_author_role or "any").strip().lower()
+    if author_role not in ("any", "first", "corresponding"):
+        raise ValueError("作者角色须为 any、first 或 corresponding")
+    author_name = " ".join(str(data.get("author_name") or "").split())[:200]
+    author_institution = " ".join(
+        str(data.get("author_institution") or "").split()
+    )[:200]
     sources = data.get("sources", ["openalex", "crossref"])
     if (
         not isinstance(sources, list)
@@ -71,6 +139,8 @@ def params_for(data):
         raise ValueError("agent 参数必须为布尔值")
     if agent and mode != "sentence":
         raise ValueError("智能体模式仅支持一句话找文献")
+    if agent and raw_author_id:
+        raise ValueError("作者直达检索无需智能体，请关闭智能体模式")
     prefer_recent = data.get("prefer_recent", False)
     if type(prefer_recent) is not bool:
         raise ValueError("prefer_recent 参数必须为布尔值")
@@ -119,7 +189,40 @@ def params_for(data):
     journal_scope = explore_scope.validate_journal_scope(data.get("journal_scope"))
     if journal_scope and set(sources) == {"arxiv"}:
         raise ValueError("arXiv 预印本不适用期刊筛选，请清除期刊范围或选择其他来源")
-    return dict(
+    plan = _validate_adaptive(adaptive_raw) if adaptive_raw is not None else None
+    if raw_author_id and plan is not None:
+        if data.get("author_role") in (None, "") and data.get("role") in (None, ""):
+            author_role = str(plan.get("role") or "any")
+        plan = dict(plan)
+        plan["author_id"] = raw_author_id
+        if author_name:
+            plan["author_name"] = author_name
+        elif not plan.get("author_name"):
+            plan["author_name"] = ""
+        plan["role"] = author_role
+        if author_institution:
+            plan["institution"] = author_institution
+        if len(author_ids) > 1:
+            plan["author_ids"] = author_ids
+        else:
+            plan.pop("author_ids", None)
+    if raw_author_id:
+        if not author_name and plan:
+            author_name = str(plan.get("author_name") or "")
+        if not author_name:
+            author_name = raw_author_id
+    elif plan and not author_name:
+        author_name = str(plan.get("author_name") or "").strip()[:200]
+    if validate_adaptive and agent and adaptive_raw is not None:
+        if author_name and not raw_author_id:
+            raise ValueError(
+                "请先选择并确认作者身份后再检索，未确认的作者条件不会按关键词检索"
+            )
+        if not _adaptive_has_criteria(plan):
+            raise ValueError(
+                "自适应智能体检索计划缺少有效的研究判据，请重新生成计划后再检索"
+            )
+    result = dict(
         mode=mode,
         query=query,
         focus=str(data.get("focus") or "").strip()[:1000],
@@ -136,6 +239,24 @@ def params_for(data):
         type=kind,
         use_ai=mode == "sentence" or (mode == "research" and data.get("use_ai") is True),
     )
+    if plan is not None:
+        result["adaptive_plan"] = plan
+    if (
+        raw_author_id
+        or author_name
+        or author_institution
+        or author_role != "any"
+        or (plan is not None and plan.get("author_name"))
+    ):
+        result.update(
+            author_id=raw_author_id,
+            author_name=author_name,
+            author_role=author_role,
+            author_institution=author_institution,
+        )
+        if len(author_ids) > 1:
+            result["author_ids"] = author_ids
+    return result
 
 
 def article_row(db, p):
@@ -402,6 +523,8 @@ class Explorer:
                         raise ValueError("检索正在进行中")
                     if automatic and old.get("agent"):
                         raise ValueError("智能体探索每次更新会调用模型，不支持自动追踪更新")
+                    if automatic and old.get("author_name") and not old.get("author_id"):
+                        raise ValueError("尚未确认作者身份，不支持自动更新")
                     if automatic and (
                         old["archived"] or not old["interval"] or old["due"] > stamp()
                     ):
@@ -412,14 +535,31 @@ class Explorer:
                     )
                 else:
                     params = params_for(data)
+                    if params.get("author_name") and not params.get("author_id"):
+                        raise ValueError(
+                            "请先选择并确认作者身份后再检索，未确认的作者条件不会按关键词检索"
+                        )
+                    plan = params.get("adaptive_plan")
+                    if isinstance(plan, dict):
+                        keywords = dump(plan)
+                    elif params.get("author_id"):
+                        keywords = dump(
+                            author_search.author_plan(
+                                params,
+                                params["author_id"],
+                                params.get("author_name") or "",
+                            )
+                        )
+                    else:
+                        keywords = ""
                     name = (
                         str(data.get("name") or "").strip()[:180]
                         or params["query"][:80]
                     )
                     eid = db.execute(
-                        """INSERT INTO explorations(name,params,created,updated,status)
-                        VALUES(?,?,?,?,'running')""",
-                        (name, dump(params), stamp(), stamp()),
+                        """INSERT INTO explorations(name,params,created,updated,status,keywords)
+                        VALUES(?,?,?,?,'running',?)""",
+                        (name, dump(params), stamp(), stamp(), keywords),
                     ).lastrowid
                 item = self.item(db, eid)
             threading.Thread(
@@ -514,11 +654,41 @@ class Explorer:
         eid = item["id"]
         cancel = self._begin_run(eid, mode="continue")
         try:
-            params = params_for(item)
+            params = params_for(item, validate_adaptive=False)
             words = item["keywords"]
             rule = None
             if params["mode"] == "sentence" and words:
                 rule = json.loads(words)
+            author_id = str(params.get("author_id") or "").strip().upper()
+            if not author_id and isinstance(rule, dict):
+                author_id = str(rule.get("author_id") or "").strip().upper()
+            author_name = str(
+                params.get("author_name")
+                or (rule or {}).get("author_name")
+                or ""
+            ).strip()
+            if not author_id and author_name:
+                raise ValueError(
+                    "请先选择并确认作者身份后再检索，未确认的作者条件不会按关键词检索"
+                )
+            author_ids = []
+            if author_id:
+                author_ids = _resolve_author_ids(params, rule, author_id)
+                author_id = author_ids[0]
+            if author_id and not isinstance(rule, dict):
+                rule = author_search.author_plan(params, author_id, author_name)
+            if author_id and isinstance(rule, dict):
+                rule = dict(rule)
+                rule["author_id"] = author_id
+                if len(author_ids) > 1:
+                    rule["author_ids"] = author_ids
+                else:
+                    rule.pop("author_ids", None)
+                if not rule.get("author_name") and author_name:
+                    rule["author_name"] = author_name
+                words = dump(rule)
+                if len(author_ids) > 1:
+                    params["author_ids"] = author_ids
             from integrations import elsevier
 
             params.update(
@@ -527,7 +697,7 @@ class Explorer:
                 elsevier_api_key=elsevier.api_key(config),
                 elsevier_inst_token=elsevier.inst_token(config),
             )
-            if rule:
+            if rule and not author_id:
                 explore_intent.prepare(params, rule)
             params["db_path"] = self.ctx.db_path
             if pause_every_override is not None:
@@ -548,14 +718,25 @@ class Explorer:
                 existing_keys=existing_keys,
                 existing_count=len(existing_keys),
             )
-            result = explore_search.search(
-                params,
-                cancel=cancel,
-                progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
-                resume_state=resume_state,
-            )
-            if rule:
-                explore_intent.screen(result, rule, self.ctx.db_path)
+            if author_id:
+                result = author_search.search_author(
+                    params,
+                    config,
+                    cancel=cancel,
+                    progress_cb=lambda f, u, s, m: self._update_progress(
+                        eid, f, u, s, m
+                    ),
+                    resume_state=resume_state,
+                )
+            else:
+                result = explore_search.search(
+                    params,
+                    cancel=cancel,
+                    progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
+                    resume_state=resume_state,
+                )
+                if rule:
+                    explore_intent.screen(result, rule, self.ctx.db_path)
             new_papers = {}
             next_rank = max_rank
             for p in result.get("papers") or []:
@@ -625,8 +806,8 @@ class Explorer:
                     (new_count, len(new_papers), dump(merged_info), eid, version),
                 )
                 db.execute(
-                    "UPDATE explorations SET status='ready', updated=?, error='' WHERE id=?",
-                    (stamp(), eid),
+                    "UPDATE explorations SET status='ready', updated=?, error='', keywords=? WHERE id=?",
+                    (stamp(), words, eid),
                 )
             if new_papers:
                 try:
@@ -655,71 +836,161 @@ class Explorer:
         eid = item["id"]
         cancel = self._begin_run(eid, mode="search")
         try:
-            params = params_for(item)
+            params = params_for(item, validate_adaptive=False)
             agent = params.get("agent") is True
             words = item["keywords"]
             rule = None
             planned_now = False
-            if params["mode"] == "sentence":
-                if automatic and agent:
-                    raise ValueError("智能体探索每次更新会调用模型，不支持自动追踪更新")
-                if automatic and not words:
-                    raise ValueError("尚无英文检索计划，请手动更新一次")
-                if words:
+            if automatic and agent:
+                raise ValueError("智能体探索每次更新会调用模型，不支持自动追踪更新")
+            if params["mode"] == "sentence" and words:
+                try:
                     rule = json.loads(words)
-                else:
-                    self._update_stage(eid, "正在生成英文检索计划…")
-                    rule = explore_intent.plan(
-                        config, item["query"],
-                        guidance=explore_agent.planning_guidance() if agent else "",
-                    )
-                    planned_now = True
-                if not agent:
-                    words = dump(rule)
-            elif params["use_ai"] and not words:
-                if automatic:
-                    raise ValueError("尚无生成的检索词，请手动更新一次")
-                words = explore_ai.keywords(config, item["query"])
+                except ValueError:
+                    rule = None
+            author_id = str(params.get("author_id") or "").strip().upper()
+            if not author_id and isinstance(rule, dict):
+                author_id = str(rule.get("author_id") or "").strip().upper()
+            author_name = str(
+                params.get("author_name")
+                or (rule or {}).get("author_name")
+                or ""
+            ).strip()
+            author_role = str(
+                params.get("author_role")
+                or (rule or {}).get("role")
+                or "any"
+            ).strip().lower()
+            author_institution = str(
+                params.get("author_institution") or ""
+            ).strip()
+            if not author_id and author_name:
+                raise ValueError(
+                    "请先选择并确认作者身份后再检索，未确认的作者条件不会按关键词检索"
+                )
+            author_ids = []
+            if author_id:
+                author_ids = _resolve_author_ids(params, rule, author_id)
+                author_id = author_ids[0]
             from integrations import elsevier
 
-            params.update(
-                keywords=words,
-                openalex_api_key=(config.get("openalex") or {}).get("api_key", ""),
-                elsevier_api_key=elsevier.api_key(config),
-                elsevier_inst_token=elsevier.inst_token(config),
-            )
-            if rule:
-                explore_intent.prepare(params, rule)
-                if agent:
-                    words = dump(rule)
-            params["db_path"] = self.ctx.db_path
-            if agent:
-                try:
-                    result = explore_agent.run(
-                        params,
-                        rule,
-                        config,
-                        self.ctx.db_path,
-                        planned=planned_now,
-                        cancel=cancel,
-                        progress_cb=lambda msg, u=None: self._update_stage(eid, msg, u),
-                    )
-                except TypeError:
-                    result = explore_agent.run(
-                        params, rule, config, self.ctx.db_path, planned=planned_now
-                    )
+            if author_id:
+                if not isinstance(rule, dict):
+                    rule = author_search.author_plan(params, author_id, author_name)
+                else:
+                    rule = dict(rule)
+                rule["author_id"] = author_id
+                if len(author_ids) > 1:
+                    rule["author_ids"] = author_ids
+                else:
+                    rule.pop("author_ids", None)
+                if author_name:
+                    rule["author_name"] = author_name
+                elif not rule.get("author_name"):
+                    rule["author_name"] = ""
+                rule["role"] = author_role
+                if author_institution:
+                    rule["institution"] = author_institution
+                words = dump(rule)
+                if len(author_ids) > 1:
+                    params["author_ids"] = author_ids
+                params.update(
+                    keywords=words,
+                    openalex_api_key=(config.get("openalex") or {}).get("api_key", ""),
+                    elsevier_api_key=elsevier.api_key(config),
+                    elsevier_inst_token=elsevier.inst_token(config),
+                )
+                params["db_path"] = self.ctx.db_path
+                result = author_search.search_author(
+                    params,
+                    config,
+                    cancel=cancel,
+                    progress_cb=lambda f, u, s, m: self._update_progress(
+                        eid, f, u, s, m
+                    ),
+                )
             else:
-                try:
-                    result = explore_search.search(
-                        params,
-                        cancel=cancel,
-                        progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
-                    )
-                except TypeError:
-                    # 兼容测试里用单参 lambda/mock 替换 explore_search.search 的情况
-                    result = explore_search.search(params)
+                if params["mode"] == "sentence":
+                    if automatic and not words:
+                        raise ValueError("尚无英文检索计划，请手动更新一次")
+                    if words:
+                        rule = json.loads(words)
+                        if isinstance(rule, dict) and (
+                            params.get("adaptive_plan") is not None
+                            or "criteria" in rule
+                            or "author_name" in rule
+                        ):
+                            rule = _validate_adaptive(rule)
+                    elif params.get("adaptive_plan") is not None:
+                        rule = _validate_adaptive(params["adaptive_plan"])
+                    else:
+                        self._update_stage(eid, "正在生成英文检索计划…")
+                        if agent:
+                            rule = explore_intent.plan(
+                                config, item["query"],
+                                guidance=explore_agent.planning_guidance(),
+                                adaptive=True,
+                            )
+                        else:
+                            rule = explore_intent.plan(
+                                config, item["query"], guidance="",
+                            )
+                        planned_now = True
+                    if isinstance(rule, dict) and not author_id:
+                        planned_author = str(rule.get("author_name") or "").strip()
+                        if planned_author:
+                            raise ValueError(
+                                "请先选择并确认作者身份后再检索，未确认的作者条件不会按关键词检索"
+                            )
+                    if not agent:
+                        words = dump(rule)
+                elif params["use_ai"] and not words:
+                    if automatic:
+                        raise ValueError("尚无生成的检索词，请手动更新一次")
+                    words = explore_ai.keywords(config, item["query"])
+
+                params.update(
+                    keywords=words,
+                    openalex_api_key=(config.get("openalex") or {}).get("api_key", ""),
+                    elsevier_api_key=elsevier.api_key(config),
+                    elsevier_inst_token=elsevier.inst_token(config),
+                )
                 if rule:
-                    explore_intent.screen(result, rule, self.ctx.db_path)
+                    explore_intent.prepare(params, rule)
+                    if agent:
+                        words = dump(rule)
+                params["db_path"] = self.ctx.db_path
+                if agent:
+                    first_run = int(item.get("version") or 0) == 0
+                    planned = planned_now or first_run
+                    try:
+                        result = explore_agent.run(
+                            params,
+                            rule,
+                            config,
+                            self.ctx.db_path,
+                            planned=planned,
+                            cancel=cancel,
+                            progress_cb=lambda msg, u=None: self._update_stage(eid, msg, u),
+                        )
+                    except TypeError:
+                        result = explore_agent.run(
+                            params, rule, config, self.ctx.db_path, planned=planned
+                        )
+                else:
+                    try:
+                        result = explore_search.search(
+                            params,
+                            cancel=cancel,
+                            progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
+                        )
+                    except TypeError:
+                        # 兼容测试里用单参 lambda/mock 替换 explore_search.search 的情况
+                        result = explore_search.search(params)
+                    if rule:
+                        explore_intent.screen(result, rule, self.ctx.db_path)
+                if isinstance(rule, dict):
+                    result.setdefault("intent", rule)
             missing = sum(
                 1
                 for p in result.get("papers", [])
@@ -831,6 +1102,32 @@ class Explorer:
             if action == "cancelTranslation":
                 return self.translations.cancel(data)
             return self.translations.retry(data, config)
+        if action == "adaptive_plan":
+            query = data.get("query")
+            if not isinstance(query, str) or not query.strip() or len(query.strip()) > 3000:
+                raise ValueError("请输入有效的检索需求（最多 3000 字）")
+            return dict(
+                plan=_adaptive_plan(copy.deepcopy(self.ctx.config), query.strip())
+            )
+        if action == "author_lookup":
+            query = data.get("query")
+            if not isinstance(query, str) or not query.strip() or len(query.strip()) > 300:
+                raise ValueError("请输入作者姓名、ORCID 或 OpenAlex 作者 ID")
+            institution = " ".join(
+                str(
+                    data.get("institution")
+                    or data.get("affiliation")
+                    or data.get("institution_hint")
+                    or ""
+                ).split()
+            )[:200]
+            return dict(
+                authors=author_search.lookup_authors(
+                    query.strip(),
+                    copy.deepcopy(self.ctx.config),
+                    affiliation=institution,
+                )
+            )
         if action == "create":
             return self.launch(data)
         eid = int(data.get("id") or 0)
@@ -897,7 +1194,7 @@ class Explorer:
                     threshold = data.get("highlight", item.get("highlight"))
                     if threshold is not None and not 0 <= float(threshold) <= 10:
                         raise ValueError("精选分数必须在 0 至 10 之间")
-                    params = params_for(item)
+                    params = params_for(item, validate_adaptive=False)
                     params["highlight"] = (
                         None if threshold is None else float(threshold)
                     )

@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 import requests
 
+from core import explore_authors
 from core.rate_limiter import get_domain_limiter
 
 ELSEVIER_PREFIXES = (
@@ -359,6 +360,9 @@ def _normalize_scopus_entry(entry):
         type=ptype,
         url=url,
         sources=["scopus"],
+        author_items=explore_authors.from_scopus_authors(
+            entry.get("author"), entry.get("dc:creator") or ""
+        ),
     )
     if abstract:
         out["abstract_source"] = "Elsevier Scopus API"

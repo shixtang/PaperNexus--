@@ -268,6 +268,226 @@ def search_authors(name: str, limit: int = 5) -> list[dict[str, Any]]:
     return out
 
 
+def _author_affiliation_history(a: dict[str, Any]) -> list[str]:
+    """Collect every known institution name, preserving order and bounded to 100."""
+    names: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        if not isinstance(value, str):
+            return
+        name = " ".join(value.split()).strip()
+        if not name:
+            return
+        key = name.casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        names.append(name)
+
+    for entry in a.get("last_known_institutions") or []:
+        if isinstance(entry, dict):
+            add(entry.get("display_name"))
+    for entry in a.get("affiliations") or []:
+        if not isinstance(entry, dict):
+            continue
+        inst = entry.get("institution") or entry
+        if isinstance(inst, dict):
+            add(inst.get("display_name"))
+    return names[:100]
+
+
+def _normalize_author(a: dict[str, Any]) -> dict[str, Any]:
+    raw_id = str(a.get("id") or "")
+    aff_names = _author_affiliation_history(a)
+    affil = aff_names[0] if aff_names else ""
+    topics = []
+    for entry in (a.get("topics") or a.get("x_concepts") or []):
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("display_name") or "").strip()
+        if name and name not in topics:
+            topics.append(name)
+        if len(topics) >= 4:
+            break
+    summary = a.get("summary_stats") or {}
+    if not isinstance(summary, dict):
+        summary = {}
+    return {
+        "openalex_id": raw_id.rsplit("/", 1)[-1] if raw_id else "",
+        "name": a.get("display_name") or "",
+        "orcid": _normalize_orcid(a.get("orcid")),
+        "affiliation": affil,
+        "affiliations": aff_names,
+        "works_count": a.get("works_count") or 0,
+        "cited_by_count": a.get("cited_by_count") or 0,
+        "h_index": summary.get("h_index") or 0,
+        "topics": topics,
+    }
+
+
+def _normalize_orcid(raw: Any) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^https?://(?:www\.)?orcid\.org/", "", text, flags=re.I)
+    text = re.sub(r"[\s-]+", "", text).upper()
+    if len(text) != 16 or not text[:-1].isdigit() or text[-1] not in "0123456789X":
+        return ""
+    normalized = "-".join([text[0:4], text[4:8], text[8:12], text[12:16]])
+    return normalized if re.fullmatch(r"\d{4}-\d{4}-\d{4}-\d{3}[\dX]", normalized) else ""
+
+
+def _short_author_id(raw: Any) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^https?://(?:www\.)?openalex\.org/", "", text, flags=re.I)
+    text = text.strip().upper()
+    return text if re.fullmatch(r"A\d+", text) else ""
+
+
+def _candidate_author_ids(candidate: dict[str, Any]) -> list[str]:
+    ids: list[str] = []
+    for raw in (
+        candidate.get("id"),
+        candidate.get("openalex_id"),
+        *(candidate.get("author_ids") or [] if isinstance(candidate.get("author_ids"), list) else []),
+    ):
+        aid = _short_author_id(raw)
+        if aid and aid not in ids:
+            ids.append(aid)
+    return ids
+
+
+def group_author_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge OpenAlex profiles only when they share a valid non-empty ORCID.
+
+    Names never merge candidates.  The profile with the highest works_count is
+    primary and its works_count is kept as-is (never summed across overlapping
+    profiles).  Merged candidates expose all IDs (primary first) and the full
+    known institution history (bounded to 100).
+    """
+    out: list[dict[str, Any]] = []
+    by_orcid: dict[str, int] = {}
+    for raw in candidates or []:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        orcid = _normalize_orcid(item.get("orcid"))
+        item["orcid"] = orcid
+        ids = _candidate_author_ids(item)
+        if ids:
+            item["openalex_id"] = ids[0]
+        if not orcid:
+            out.append(item)
+            continue
+        if orcid not in by_orcid:
+            by_orcid[orcid] = len(out)
+            out.append(item)
+            continue
+        base = out[by_orcid[orcid]]
+        base_ids = _candidate_author_ids(base)
+        merged_ids = list(base_ids)
+        for aid in ids:
+            if aid not in merged_ids:
+                merged_ids.append(aid)
+        base_affs = list(base.get("affiliations") or [])
+        incoming_affs = list(item.get("affiliations") or [])
+        incoming_wins = int(item.get("works_count") or 0) > int(
+            base.get("works_count") or 0
+        )
+        primary, secondary = (item, base) if incoming_wins else (base, item)
+        primary_id = (
+            (_candidate_author_ids(primary) or [""])[0]
+            or (_candidate_author_ids(secondary) or [""])[0]
+        )
+        ordered_ids = [primary_id] + [x for x in merged_ids if x != primary_id]
+        ordered_affs: list[str] = []
+        seen_affs: set[str] = set()
+        for value in (incoming_affs + base_affs if incoming_wins else base_affs + incoming_affs):
+            name = " ".join(str(value or "").split()).strip()
+            if not name or name.casefold() in seen_affs:
+                continue
+            seen_affs.add(name.casefold())
+            ordered_affs.append(name)
+        merged = dict(primary)
+        merged["openalex_id"] = primary_id
+        if primary.get("name"):
+            merged["name"] = primary.get("name")
+        elif secondary.get("name"):
+            merged["name"] = secondary.get("name")
+        if primary.get("affiliation"):
+            merged["affiliation"] = primary.get("affiliation")
+        elif secondary.get("affiliation"):
+            merged["affiliation"] = secondary.get("affiliation")
+        merged["orcid"] = orcid
+        merged["works_count"] = max(
+            int(base.get("works_count") or 0), int(item.get("works_count") or 0)
+        )
+        merged["affiliations"] = ordered_affs[:100]
+        if len(ordered_ids) > 1:
+            merged["author_ids"] = ordered_ids
+        out[by_orcid[orcid]] = merged
+    return out
+
+
+def search_authors_detailed(query: str, limit: int = 8) -> list[dict[str, Any]]:
+    """Resolve author names, ORCIDs or OpenAlex author ids into rich dicts."""
+    text = str(query or "").strip()
+    if not text:
+        return []
+    limit = max(1, min(int(limit or 8), 25))
+    orcid_match = re.search(r"(?:^|orcid\.org/)(\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{3}[\dX])", text, re.I)
+    author_match = re.search(r"(?:openalex\.org/)?(A\d+)", text, re.I)
+    if orcid_match:
+        orcid = _normalize_orcid(orcid_match.group(1))
+        if orcid:
+            data = _get("/authors", {"filter": f"orcid:{orcid}", "per-page": 5})
+            raw = (data or {}).get("results") or []
+            return group_author_candidates(
+                [_normalize_author(a) for a in raw if isinstance(a, dict)]
+            )
+    if author_match:
+        aid = author_match.group(1).upper()
+        data = _get(f"/authors/{aid}", {})
+        if isinstance(data, dict):
+            return [_normalize_author(data)]
+        return []
+    data = _get("/authors", {"search": text, "per-page": limit})
+    raw = (data or {}).get("results") or []
+    return group_author_candidates(
+        [_normalize_author(a) for a in raw if isinstance(a, dict)]
+    )
+
+
+def _normalize_institution(inst: dict[str, Any]) -> dict[str, Any]:
+    raw_id = str(inst.get("id") or "")
+    geo = inst.get("geo") or {}
+    return {
+        "openalex_id": raw_id.rsplit("/", 1)[-1] if raw_id else "",
+        "name": inst.get("display_name") or "",
+        "country_code": str(inst.get("country_code") or (geo.get("country_code") if isinstance(geo, dict) else "") or ""),
+        "type": inst.get("type") or "",
+        "works_count": inst.get("works_count") or 0,
+        "cited_by_count": inst.get("cited_by_count") or 0,
+    }
+
+
+def search_institutions(query: str, limit: int = 8) -> list[dict[str, Any]]:
+    """Resolve institution names or OpenAlex institution ids into rich dicts."""
+    text = str(query or "").strip()
+    if not text:
+        return []
+    limit = max(1, min(int(limit or 8), 25))
+    inst_match = re.search(r"(?:openalex\.org/)?(I\d+)", text, re.I)
+    if inst_match:
+        iid = inst_match.group(1).upper()
+        data = _get(f"/institutions/{iid}", {})
+        if isinstance(data, dict):
+            return [_normalize_institution(data)]
+        return []
+    data = _get("/institutions", {"search": text, "per-page": limit})
+    raw = (data or {}).get("results") or []
+    return [_normalize_institution(i) for i in raw if isinstance(i, dict)]
+
+
 def get_author_recent_works(openalex_id: str, from_date: str, limit: int = 25) -> list[dict[str, Any]]:
     from_day = _normalize_from_date(from_date)
     params: dict[str, Any] = {
@@ -279,6 +499,162 @@ def get_author_recent_works(openalex_id: str, from_date: str, limit: int = 25) -
     if not data:
         return []
     return _work_list(data, limit)
+
+
+MAX_AUTHOR_IDS = 20
+
+
+def _validate_author_ids(author_id: str = "", author_ids: Any = None) -> list[str]:
+    if author_ids is None:
+        raw_ids = [author_id] if isinstance(author_id, (list, tuple)) else [author_id]
+    else:
+        raw_ids = author_ids
+    if not isinstance(raw_ids, (list, tuple)):
+        raise ValueError("无效的 OpenAlex 作者 ID")
+    ids: list[str] = []
+    for raw in raw_ids:
+        if not isinstance(raw, str):
+            raise ValueError("无效的 OpenAlex 作者 ID")
+        aid = raw.strip().upper()
+        aid = aid.rsplit("/", 1)[-1] if aid.startswith("HTTPS://OPENALEX.ORG/") else aid
+        if not re.fullmatch(r"A\d+", aid):
+            raise ValueError("无效的 OpenAlex 作者 ID")
+        if aid in ids:
+            raise ValueError("OpenAlex 作者 ID 重复")
+        ids.append(aid)
+    if not ids or len(ids) > MAX_AUTHOR_IDS:
+        raise ValueError("OpenAlex 作者 ID 数量无效")
+    primary = _short_author_id(author_id)
+    if author_ids is not None and primary and primary not in ids:
+        raise ValueError("author_ids 必须包含主作者 ID")
+    return ids
+
+
+def get_author_works_page(
+    author_id: str = "",
+    *,
+    author_ids: Any = None,
+    year_from: int = 0,
+    year_to: int = 0,
+    cursor: str = "*",
+    page: int = 1,
+    per_page: int = 100,
+    timeout: int = 20,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return one raw OpenAlex author-works page with completeness metadata.
+
+    Uses cursor pagination when a project API key is configured and falls back
+    to bounded page numbers otherwise.  Raw works keep authorships so callers
+    can verify identity/role evidence without a title screen.
+    """
+    ids = _validate_author_ids(author_id, author_ids)
+    filt = "author.id:" + "|".join(ids)
+    if year_from:
+        filt += f",from_publication_date:{int(year_from)}-01-01"
+    if year_to:
+        filt += f",to_publication_date:{int(year_to)}-12-31"
+    per_page = max(1, min(int(per_page or 100), 200))
+    params: dict[str, Any] = {
+        "filter": filt,
+        "sort": "publication_date:desc",
+        "per-page": per_page,
+    }
+    if _API_KEY:
+        params["cursor"] = cursor or "*"
+    else:
+        page = max(1, int(page or 1))
+        match = re.fullmatch(r"page:(\d+)", str(cursor or "").strip())
+        if match:
+            page = max(1, int(match.group(1)))
+        offset = (page - 1) * per_page
+        if offset >= MAX_SEARCH_RESULTS:
+            return [], {
+                "complete": False,
+                "truncated": True,
+                "next_cursor": None,
+                "raw_count": 0,
+                "page": page,
+                "use_cursor": False,
+            }
+        params["page"] = page
+    data = _get("/works", params, timeout=timeout)
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        raise RuntimeError("OpenAlex 响应为空或格式无效")
+    raw_results = data["results"]
+    meta = data.get("meta") or {}
+    raw = len(raw_results)
+    count = meta.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        count = None
+    if _API_KEY:
+        nxt = meta.get("next_cursor")
+        complete = not bool(nxt) and (
+            raw < per_page or (count is not None and raw >= count)
+        )
+        return raw_results, {
+            "complete": complete,
+            "truncated": not complete,
+            "next_cursor": nxt,
+            "raw_count": raw,
+            "page": page,
+            "use_cursor": True,
+            "count": count,
+        }
+    offset = (page - 1) * per_page
+    if raw == 0:
+        if count is not None and count > offset:
+            raise RuntimeError("OpenAlex 返回空页但结果总数尚未完成")
+        return raw_results, {
+            "complete": True,
+            "truncated": False,
+            "next_cursor": None,
+            "raw_count": 0,
+            "page": page,
+            "use_cursor": False,
+            "count": count,
+        }
+    if count is not None and raw < per_page and offset + raw < count:
+        return raw_results, {
+            "complete": False,
+            "truncated": True,
+            "next_cursor": None,
+            "raw_count": raw,
+            "page": page,
+            "use_cursor": False,
+            "count": count,
+        }
+    has_more = (count is not None and offset + raw < count) or (
+        count is None and raw >= per_page
+    )
+    if not has_more:
+        return raw_results, {
+            "complete": True,
+            "truncated": False,
+            "next_cursor": None,
+            "raw_count": raw,
+            "page": page,
+            "use_cursor": False,
+            "count": count,
+        }
+    if page * per_page >= MAX_SEARCH_RESULTS:
+        return raw_results, {
+            "complete": False,
+            "truncated": True,
+            "next_cursor": None,
+            "raw_count": raw,
+            "page": page,
+            "use_cursor": False,
+            "count": count,
+        }
+    return raw_results, {
+        "complete": False,
+        "truncated": True,
+        "next_cursor": f"page:{page + 1}",
+        "raw_count": raw,
+        "page": page,
+        "use_cursor": False,
+        "count": count,
+    }
 
 
 MAX_SEARCH_RESULTS = 10000

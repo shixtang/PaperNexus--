@@ -27,21 +27,61 @@ cas 为中科院分区数字数组，jcr 为 Q1-Q4 数组，scu 为川大 A,A-,B
 需求较宽泛或未限定具体子对象时，不要自行窄化为单一分支，也不要把多个并列子分支堆进同一条检索式；用第 1 条主干式保召回，其余检索式分别探索互补方向，并在 note 中提示可按需细化。"""
 
 
-def plan(config, query, *, guidance=""):
+ADAPTIVE_PROMPT = """
+在以上字段之外，自适应探索计划还必须输出（最终只返回单个完整 JSON 对象，不要输出解释或第二个候选对象）：
+"criteria":[{"label":"中文判据","kind":"must|prefer|exclude","terms":["英文匹配词组"]}],
+"hard_exclude":[],
+"author_name":"","institution":"","role":"any"
+- 主题型自适应计划必须给出非空且有意义的 criteria：至少一条包含明确的 label 或 terms，覆盖研究设计/方法、关键研究结果、作者角色或主要贡献，并明确区分主要贡献与附带提及；不得返回空 criteria 或占位判据。
+- 判据优先使用正向、可核验的必须证据（如“主要贡献是计算筛选”“研究采用……设计”），避免双重否定（如“不是不包含……”）或含糊措辞。
+- must 仅用于用户明确要求必须具备的核心条件；prefer 用于倾向性/加分条件；exclude 用于用户明确排除的内容，由模型结合语境逐条核验，不能当作关键词黑名单。
+- 如果用户说“只有 X 除外”而同时要求 Y，则必须把 Y 设为 must；X 只能作为需要语境核验的排除判据，不能把 X 当成字面关键词黑名单，也不要因此省略 Y 的 must 判据。
+- 不要把可选方法、推测的子分支或宽泛问题的某一种路线写成 must；不要擅自限定期刊分区。
+- 每条判据区分核心贡献与附带提及：只有方法名出现、缺少实际贡献证据时应留待核验。
+- exclude 与 hard_exclude 必须是空数组 []，不要生成关键词排除列表；硬排除词只能由用户在预览界面手动填写。
+author_name 仅在用户明确指定作者/课题组负责人时填写（保留常用英文名或拼音，不加机构），否则留空字符串。
+institution 填写用户指定的作者机构（用于认人，不能自动变成每篇论文的署名限制），否则留空字符串。
+role 仅取 any/first/corresponding，表示用户对作者署名身份的要求，未指定为 any。
+如果用户只查询某位作者（没有主题要求），queries、concepts 和 criteria 可以为空数组，并填写 author_name；纯作者查询不受非空 criteria 限制。有主题时仍须给出检索式、概念与至少一条有效判据。"""
+
+
+def _base_prompt(adaptive):
+    """Keep ordinary plan instructions unchanged; drop exclude rules that conflict with adaptive plans."""
+    if not adaptive:
+        return PROMPT
+    return PROMPT.replace("exclude 仅放明确排除的英文术语，最多 12 个。", "").replace(
+        "不要综述时用 article 并将 review 放入 exclude。", ""
+    )
+
+
+def _is_adaptive_payload(raw):
+    return isinstance(raw, dict) and any(
+        key in raw for key in ("criteria", "hard_exclude", "author_name", "institution", "role")
+    )
+
+
+def plan(config, query, *, guidance="", adaptive=None, agent=False):
+    strict_adaptive = adaptive is True or agent is True
+    prompt_adaptive = strict_adaptive or (adaptive is None and bool(guidance))
+    extra = ADAPTIVE_PROMPT if prompt_adaptive else ""
     text = explore_ai._complete(
         config,
-        PROMPT + ("\n" + guidance if guidance else "")
-        + "\n最终只返回示例结构的一个 JSON 对象。不同分支合并为最多 3 条 queries（第 1 条为 2–4 词高召回主干式，不混写并列子对象），"
+        _base_prompt(prompt_adaptive) + extra + ("\n" + guidance if guidance else "")
+        + "\n最终只返回示例结构的单个完整 JSON 对象，不要输出多个候选计划或解释。不同分支合并为最多 3 条 queries（第 1 条为 2–4 词高召回主干式，不混写并列子对象），"
           "concepts 精简为核心必选组且每组含基础词（最多 8 个 terms），可选子类、机理和方法不单独列为必选概念。"
-          "“高质量”本身不限定分区，未指定的条件不要填 null。",
+          + ("自适应主题计划必须输出非空且有意义的 criteria（研究设计/方法、关键研究结果、作者角色与主要贡献，区分主要贡献与附带提及），优先正向 must 证据；"
+             "用户说“只有 X 除外”且要求 Y 时必须把 Y 设为 must，X 不是关键词黑名单；exclude 和 hard_exclude 必须为空数组 []，不要生成关键词排除列表。"
+             if prompt_adaptive else "")
+          + "“高质量”本身不限定分区，未指定的条件不要填 null。",
         {"request": query, "today": date.today().isoformat()},
         limit=8192,
         search_plan=True,
     )
-    return _parse_plan(text, explore_ai.model_name(config))
+    mode = True if strict_adaptive else (None if adaptive is None else False)
+    return _parse_plan(text, explore_ai.model_name(config), adaptive=mode)
 
 
-def _parse_plan(text, model):
+def _parse_plan(text, model, *, adaptive=False):
     """Accept harmless formatting differences without relaxing explicit filters."""
     def invalid(field, reason):
         raise ValueError(f"英文检索计划无效，{field} {reason}。请点击「更新检索」重新生成。")
@@ -60,6 +100,8 @@ def _parse_plan(text, model):
         invalid("JSON", "不是完整的单个对象")
     if not isinstance(raw, dict):
         invalid("JSON", "应为一个对象")
+    if adaptive is True or (adaptive is None and _is_adaptive_payload(raw)):
+        return _parse_adaptive_raw(raw, model)
 
     notices = []
 
@@ -142,6 +184,208 @@ def _parse_plan(text, model):
     return result
 
 
+def _adaptive_terms(values, field, cap, *, strict=False, notices=None):
+    if values is None:
+        values = []
+    if isinstance(values, str):
+        values = [values]
+    if not isinstance(values, list):
+        if strict:
+            raise ValueError(f"自适应计划无效，{field} 应为英文短语列表。")
+        return []
+    clean = []
+    for word in values:
+        if not isinstance(word, str):
+            if strict:
+                raise ValueError(f"自适应计划无效，{field} 包含非文本值。")
+            continue
+        word = word.strip()
+        if not word:
+            continue
+        if (len(word) > 180 or not re.search("[a-zA-Z]", word)
+                or re.search(r"[\u3400-\u9fff\x00-\x1f]|://", word)):
+            if strict:
+                raise ValueError(f"自适应计划无效，{field} 须为 180 字符以内的单行英文短语，不能包含网址或中文。")
+            continue
+        if word not in clean:
+            clean.append(word)
+    if len(clean) > cap:
+        if notices is not None:
+            notices.append(f"{field} 已去重并保留前 {cap} 项。")
+        clean = clean[:cap]
+    return clean
+
+
+def _sanitize_adaptive_rule(raw, *, strict=False, model="", generated=False):
+    """Validate/normalize an adaptive plan (model output or user-edited object)."""
+    if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("自适应计划无效，应为一个对象。")
+        raise ValueError("自适应检索计划应为一个 JSON 对象。")
+    notices = []
+
+    def invalid(field, reason):
+        raise ValueError(f"自适应计划无效，{field} {reason}。")
+
+    queries = _adaptive_terms(raw.get("queries"), "queries", 3, strict=strict, notices=notices)
+    raw_concepts = raw.get("concepts")
+    if raw_concepts is None:
+        raw_concepts = []
+    if not isinstance(raw_concepts, list):
+        if strict:
+            invalid("concepts", "应为列表")
+        raw_concepts = []
+    concepts = []
+    for index, group in enumerate(raw_concepts[:5], 1):
+        if not isinstance(group, dict):
+            if strict:
+                invalid(f"concepts 第 {index} 组", "应包含 label 和 terms")
+            continue
+        words = _adaptive_terms(group.get("terms"), f"concepts 第 {index} 组 terms", 8,
+                                strict=strict, notices=notices)
+        label = group.get("label")
+        if not isinstance(label, str):
+            if strict and label is not None:
+                invalid(f"concepts 第 {index} 组 label", "应为文本")
+            label = ""
+        label = label.strip()[:50] or (words[0] if words else "")
+        if not label and not words:
+            if strict:
+                invalid(f"concepts 第 {index} 组", "缺少 label 或 terms")
+            continue
+        concepts.append({"label": label or f"概念{index}", "terms": words})
+    exclude = [] if generated else _adaptive_terms(raw.get("exclude"), "exclude", 12, strict=strict, notices=notices)
+    hard_exclude = [] if generated else _adaptive_terms(
+        raw.get("hard_exclude"), "hard_exclude", 12, strict=strict, notices=notices
+    )
+
+    raw_criteria = raw.get("criteria")
+    if raw_criteria is None:
+        raw_criteria = []
+    if not isinstance(raw_criteria, list):
+        if strict:
+            invalid("criteria", "应为列表")
+        raw_criteria = []
+    criteria = []
+    meaningful_criteria = False
+    for index, item in enumerate(raw_criteria, 1):
+        if len(criteria) >= 12:
+            notices.append("criteria 已保留前 12 项。")
+            break
+        if not isinstance(item, dict):
+            if strict:
+                invalid(f"criteria 第 {index} 项", "应包含 label、kind 和 terms")
+            continue
+        kind = str(item.get("kind") or "prefer").strip().lower()
+        if kind not in ("must", "prefer", "exclude"):
+            if strict:
+                invalid(f"criteria 第 {index} 项 kind", "应为 must、prefer 或 exclude")
+            continue
+        terms = _adaptive_terms(item.get("terms"), f"criteria 第 {index} 项 terms", 12,
+                                strict=strict, notices=notices)
+        label = item.get("label")
+        if not isinstance(label, str):
+            if strict and label is not None:
+                invalid(f"criteria 第 {index} 项 label", "应为文本")
+            label = ""
+        raw_label = label.strip()
+        if not raw_label and not terms:
+            if strict:
+                label = f"条件{index}"
+                criteria.append({"label": label, "kind": kind, "terms": terms})
+            continue
+        meaningful_criteria = True
+        label = raw_label[:80] or terms[0]
+        criteria.append({"label": label, "kind": kind, "terms": terms})
+
+    author_name = raw.get("author_name")
+    author_name = author_name.strip()[:120] if isinstance(author_name, str) else ""
+    institution = raw.get("institution")
+    institution = institution.strip()[:160] if isinstance(institution, str) else ""
+    role = str(raw.get("role") or "any").strip().lower()
+    if role not in ("any", "first", "corresponding"):
+        if strict:
+            invalid("role", "应为 any、first 或 corresponding")
+        role = "any"
+
+    pure_author = bool(author_name) and not queries and not concepts
+    if strict:
+        if not queries and not concepts and not author_name:
+            invalid("queries", "缺少有效的英文检索式")
+        if not concepts and not author_name:
+            invalid("concepts", "应包含 1 至 5 组必选概念")
+        if not pure_author and not meaningful_criteria:
+            invalid(
+                "criteria",
+                "缺少有效的研究判据（需覆盖研究设计、关键结果或主要贡献等，至少一条有名称或匹配词）；"
+                "请调整需求后点击「重新生成计划」手动重试，系统不会自动重复调用模型",
+            )
+
+    result = dict(queries=queries, concepts=concepts, model=model)
+    result["exclude"] = exclude
+    result["hard_exclude"] = hard_exclude
+    for key, allowed in (("cas", {"1", "2", "3", "4"}),
+                         ("jcr", {"Q1", "Q2", "Q3", "Q4"}),
+                         ("scu", {"A", "A-", "B", "C", "D", "E"})):
+        values = raw.get(key)
+        if values is None or values == "":
+            values = []
+        if not isinstance(values, list):
+            values = [values]
+        values = [str(v).strip().upper() for v in values]
+        if not set(values) <= allowed:
+            if strict:
+                invalid(key, "包含无法识别的分区或等级")
+            values = [v for v in values if v in allowed]
+        result[key] = list(dict.fromkeys(values))
+    kind = str(raw.get("type") or "").strip().lower()
+    if kind not in ("", "review", "article"):
+        if strict:
+            invalid("type", "应为 article、review 或空值")
+        kind = ""
+    result["type"] = kind
+    top = raw.get("top")
+    if isinstance(top, str) and top.strip().lower() in ("true", "false", ""):
+        top = top.strip().lower() == "true"
+    if top is not None and type(top) is not bool:
+        if strict:
+            invalid("top", "应为布尔值")
+        top = False
+    result["top"] = bool(top)
+    for key in ("year_from", "year_to", "limit"):
+        value = raw.get(key)
+        if value is None or value == "":
+            value = 0
+        if not re.fullmatch(r"[0-9]{1,5}", str(value).strip()):
+            if strict:
+                invalid(key, "应为整数")
+            value = 0
+        number = int(value)
+        if number and not (1 <= number <= 100000 if key == "limit" else 1000 <= number <= 2100):
+            if strict:
+                invalid(key, "超出允许范围")
+            number = 0
+        result[key] = number
+    result["note"] = ("".join(notices) + str(raw.get("note") or ""))[:300]
+    result.update(criteria=criteria, author_name=author_name, institution=institution, role=role)
+    return result
+
+
+def _parse_adaptive_raw(raw, model):
+    # Model output must never become a keyword blacklist: ignore any model-supplied
+    # exclude/hard_exclude values. Only a user-edited preview plan may carry hard_exclude.
+    clean = dict(raw)
+    clean["exclude"] = []
+    clean["hard_exclude"] = []
+    return _sanitize_adaptive_rule(clean, strict=True, model=model, generated=True)
+
+
+def validate_adaptive(raw):
+    """Sanitize a user-edited adaptive plan without requiring model output."""
+    rule = _sanitize_adaptive_rule(raw, strict=False, model=str(raw.get("model") or "") if isinstance(raw, dict) else "")
+    return rule
+
+
 def _concept_backbone(concepts):
     """Build a minimal cross-domain backbone query from the primary base term of each
     concept group (2-3 groups), preserving multi-word disambiguated terms like 'AI agent'
@@ -209,7 +453,7 @@ def prepare(params, rule):
     else:
         cap = 0
     concepts = rule.get("concepts") or []
-    base_queries = list(rule["queries"])
+    base_queries = list(rule.get("queries") or [])
     expanded = []
     seen_norm = set()
 
@@ -235,7 +479,7 @@ def prepare(params, rule):
     final_queries = expanded[:4] if expanded else base_queries
     params.update(
         mode="keyword",
-        keywords=final_queries[0],
+        keywords=final_queries[0] if final_queries else "",
         extra_queries=final_queries[1:],
         limit=cap,
     )
@@ -304,6 +548,15 @@ def _match_concept_term(raw_text, norm_text, term):
     return False
 
 
+def _literal_excludes(rule):
+    """Ordinary plans use exclude; adaptive plans only honor user-typed hard_exclude."""
+    if not isinstance(rule, dict):
+        return []
+    if "hard_exclude" in rule or "criteria" in rule:
+        return list(rule.get("hard_exclude") or [])
+    return list(rule.get("exclude") or [])
+
+
 def metadata_filter(papers, rule, path):
     """Enforce explicit journal-rank and exclusion metadata without concept screening."""
     path = path or "."
@@ -315,6 +568,7 @@ def metadata_filter(papers, rule, path):
         and not index
     ):
         raise ValueError("所需期刊分级目录未加载，请检查本地缓存。")
+    literal = _literal_excludes(rule)
     kept = []
     for p in papers:
         journal = {"journal": p.get("journal")}
@@ -334,7 +588,7 @@ def metadata_filter(papers, rule, path):
         ):
             continue
         title, abstract = norm(p.get("title")), norm(p.get("abstract"))
-        if any(match(title, t) or match(abstract, t) for t in rule.get("exclude", [])):
+        if any(match(title, t) or match(abstract, t) for t in literal):
             continue
         kept.append(p)
     return kept
@@ -372,7 +626,7 @@ def screen(result, rule, path):
             continue
         raw_title, raw_abstract = p.get("title") or "", p.get("abstract") or ""
         title, abstract = norm(raw_title), norm(raw_abstract)
-        if any(match(title, t) or match(abstract, t) for t in rule["exclude"]):
+        if any(match(title, t) or match(abstract, t) for t in _literal_excludes(rule)):
             continue
         hits = []
         for group in rule["concepts"]:

@@ -38,11 +38,18 @@ def _complete(config, instruction, payload, limit=4096, *, search_plan=False):
         raise ValueError("请在设置中检查模型 Base URL。")
     budget = min(limit, int(config["llm"].get("max_tokens") or limit))
     options = {}
-    if search_plan and url.hostname == "api.deepseek.com" and model in (
+    deepseek_models = (
         "deepseek-flash", "deepseek-pro", "deepseek-v4-flash", "deepseek-v4-pro"
-    ):
-        options = dict(response_format={"type": "json_object"},
-                       extra_body={"thinking": {"type": "disabled"}})
+    )
+    if url.hostname == "api.deepseek.com" and model in deepseek_models:
+        if search_plan:
+            options = dict(
+                response_format={"type": "json_object"},
+                extra_body={"thinking": {"type": "disabled"}},
+            )
+        elif isinstance(payload, dict) and "candidates" in payload:
+            # Judgments return a JSON array, so disable thinking without forcing json_object.
+            options = {"extra_body": {"thinking": {"type": "disabled"}}}
     try:
         with openai.OpenAI(api_key=key, base_url=base, timeout=90, max_retries=0) as client:
             result = client.chat.completions.create(
