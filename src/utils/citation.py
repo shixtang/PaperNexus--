@@ -265,6 +265,18 @@ def format_csl_item(
     return item
 
 
+def _csv_safe(value: Any) -> Any:
+    """Neutralize Excel/spreadsheet formula injection on untrusted string cells."""
+    if not isinstance(value, str) or not value:
+        return value
+    first = value[0]
+    if first in ("=", "+", "@", "\t", "\r") or (
+        first == "-" and not re.match(r"^-\d+(?:\.\d+)?$", value)
+    ):
+        return "'" + value
+    return value
+
+
 def _safe_filename(prefix: str, ext: str) -> str:
     slug = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", str(prefix or "papers")).strip("_")[:48] or "papers"
     return f"{slug}.{ext}"
@@ -435,7 +447,7 @@ def export_papers(
         if include_notes:
             row.append(_paper_note(p))
         row.append(_paper_url(p, doi))
-        writer.writerow(row)
+        writer.writerow([_csv_safe(cell) for cell in row])
     return dict(
         content="\ufeff" + buf.getvalue(),
         ext="csv",

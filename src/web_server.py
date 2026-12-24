@@ -1005,11 +1005,15 @@ def _batch_citation(ctx: WebContext, data: dict[str, Any]) -> tuple[str, int, st
 def _export_articles(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
     from utils.citation import export_papers
 
-    raw_ids = data.get("ids") or []
-    ids = [int(i) for i in raw_ids if str(i).isdigit()]
+    raw_ids = data.get("ids")
+    if not isinstance(raw_ids, list):
+        return {"ok": False, "error": "ids 必须是文章 ID 列表"}, 400
+    ids = list(dict.fromkeys(int(i) for i in raw_ids if not isinstance(i, bool) and str(i).isdigit()))
     if not ids:
         return {"ok": False, "error": "请先选择至少一篇文献"}, 400
-    items = ctx.db.get_articles_by_ids(ids)
+    items: list[dict[str, Any]] = []
+    for start in range(0, len(ids), 500):
+        items.extend(ctx.db.get_articles_by_ids(ids[start:start + 500]))
     order = {aid: idx for idx, aid in enumerate(ids)}
     items.sort(key=lambda a: order.get(a["id"], len(ids)))
     try:

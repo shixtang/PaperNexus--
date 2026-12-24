@@ -1039,7 +1039,9 @@ class Explorer:
             if len(errors) == len(papers):
                 raise ValueError(errors[0])
             with self.connection() as db:
-                for p, r in zip(papers, results, strict=True):
+                if len(papers) != len(results):
+                    raise ValueError("评分结果数量与输入论文不一致")
+                for p, r in zip(papers, results):
                     if not r.get("error"):
                         if p.get("title_zh"):
                             r.update(

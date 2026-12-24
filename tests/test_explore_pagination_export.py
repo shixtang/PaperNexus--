@@ -272,6 +272,35 @@ class CitationExportTests(unittest.TestCase):
         self.assertTrue(csv_out["content"].startswith("\ufeffrank,doi,doi_url,"))
         self.assertIn("10.1016/j.cej.2026.1", csv_out["content"])
 
+    def test_csv_neutralizes_formula_injection_and_export_articles_validates_ids(self):
+        import csv
+        import io
+        import web_server
+
+        out = export_papers(
+            [
+                dict(
+                    rank=1,
+                    doi="10.1016/j.test.1",
+                    title='=HYPERLINK("http://evil.invalid","Click")',
+                    authors="+Author, @Bot",
+                    journal="-NonNumericJournal",
+                    year=2026,
+                    abstract="Normal abstract",
+                )
+            ],
+            fmt="csv",
+        )
+        rows = list(csv.reader(io.StringIO(out["content"].lstrip("\ufeff"))))
+        by_col = dict(zip(rows[0], rows[1]))
+        self.assertTrue(by_col["title"].startswith("'="))
+        self.assertTrue(by_col["authors"].startswith("'+"))
+        self.assertTrue(by_col["journal"].startswith("'-"))
+
+        payload, code = web_server._export_articles(None, {"ids": "123"})
+        self.assertEqual(code, 400)
+        self.assertFalse(payload["ok"])
+
 
 class ExplorerContinueAndExportIntegrationTests(unittest.TestCase):
     def setUp(self):
