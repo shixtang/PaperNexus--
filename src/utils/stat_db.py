@@ -147,7 +147,7 @@ def build_html_index(conn, threshold: int, output_path: str):
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>📚 文献数据库 | Daily Paper Digest</title>
+<title>📚 文献数据库 | PaperNexus</title>
 <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
 <style>
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}

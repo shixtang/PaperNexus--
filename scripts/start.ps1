@@ -1,4 +1,4 @@
-# Daily Paper Digest 启动脚本（Windows PowerShell）
+# PaperNexus 启动脚本（Windows PowerShell）
 # 用法：在仓库目录下执行
 #   powershell -ExecutionPolicy Bypass -File scripts\start.ps1
 # 可选参数：

@@ -9,7 +9,7 @@ const App = {
 
   async shutdownServer() {
     if (this._stopping) return;
-    if (!confirm("确定要停止 Daily Paper Digest 网页服务进程吗？\n停止后当前页面将断开连接，需要重新启动服务才能再次访问。")) {
+    if (!confirm("确定要停止 PaperNexus 网页服务进程吗？\n停止后当前页面将断开连接，需要重新启动服务才能再次访问。")) {
       return;
     }
     const navBtn = document.getElementById("nav-shutdown");
@@ -46,7 +46,7 @@ const App = {
         banner.id = "serverStoppedBanner";
         banner.className = "server-stopped-banner";
         banner.setAttribute("role", "status");
-        banner.textContent = "Daily Paper Digest 服务进程已停止，当前页面已断开连接，可安全关闭此标签页；如需再次使用请重新启动服务。";
+        banner.textContent = "PaperNexus 服务进程已停止，当前页面已断开连接，可安全关闭此标签页；如需再次使用请重新启动服务。";
         mainEl.prepend(banner);
       }
       msgFlash("服务进程已停止");

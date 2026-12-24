@@ -1,6 +1,6 @@
 {
   "name": "daily-papers-local",
-  "description": "Daily Paper Digest 文献工作台插件（仓库根市场清单）：MCP 服务器 + Skill 工作流指引。",
+  "description": "PaperNexus 文献工作台插件（仓库根市场清单）：MCP 服务器 + Skill 工作流指引。",
   "plugins": [
     {
       "name": "daily-papers",

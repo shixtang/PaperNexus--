@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230071e3'/%3E%3Cpath fill='white' d='M4 10 16 4l12 6-12 6zM4 14l12 6 12-6v4l-12 6-12-6zM4 21l12 6 12-6v3l-12 6-12-6z'/%3E%3C/svg%3E" />
-  <title>个人科研文献工作台 · Daily Paper</title>
+  <title>个人科研文献工作台 · PaperNexus</title>
   <link rel="stylesheet" href="/static/css/style.css" />
   <link rel="stylesheet" href="/static/css/explorer.css" />
   <link rel="stylesheet" href="/static/css/read_view.css" />
@@ -20,10 +20,10 @@
 <body>
 <a class="skip-link" href="#workspaceMain">跳到主要内容</a>
 <div class="shell">
-  <button id="menuToggle" aria-label="打开导航" aria-controls="workspaceNav" aria-expanded="false">☰ Daily Paper</button>
+  <button id="menuToggle" aria-label="打开导航" aria-controls="workspaceNav" aria-expanded="false">☰ PaperNexus</button>
   <div id="menuShade" hidden></div>
   <aside class="sidebar" id="workspaceNav">
-    <div class="brand"><span class="mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" d="M2 8 16 1l14 7-14 7zM2 12l14 7 14-7v5l-14 7-14-7zM2 21l14 7 14-7v4l-14 7-14-7z"/></svg>Daily Paper</span>
+    <div class="brand"><span class="mark"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#00866d" d="M3 5a3 3 0 0 1 3-3h12l8 8v17a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"/><path fill="#86edd1" d="M18 2v6a2 2 0 0 0 2 2h6z"/><path fill="none" stroke="white" stroke-width="2" d="m9 21 7-7 10 8"/><circle fill="white" cx="9" cy="21" r="2.5"/><circle fill="white" cx="16" cy="14" r="2.5"/><circle fill="#8956d9" stroke="white" stroke-width="1.6" cx="26" cy="22" r="4.5"/></svg>PaperNexus</span>
       <button id="menuClose" aria-label="关闭导航">×</button>
     </div>
     <nav aria-label="科研工作台">
@@ -198,7 +198,7 @@
     <section class="view" id="view-today" hidden>
       <section class="digest-home" aria-label="科研首页">
         <div class="digest-head">
-          <div class="digest-copy"><div class="digest-kicker" aria-hidden="true">DAILY PAPER DIGEST</div><h1>个人科研文献工作台</h1><p id="digestSchedule">正在读取定时设置…</p>
+          <div class="digest-copy"><div class="digest-kicker" aria-hidden="true">PaperNexus</div><h1>个人科研文献工作台</h1><p id="digestSchedule">正在读取定时设置…</p>
           <div class="row"><button class="secondary" data-go="monitor">新刊速览</button><button data-go="explorer">文献探索</button><button class="secondary" data-go="database">我的文献库</button></div></div>
           <svg class="digest-art" aria-hidden="true" viewBox="0 0 440 266" fill="none">
             <defs>
@@ -638,7 +638,7 @@
       <div class="card">
         <h3>服务进程</h3>
         <p class="small muted" style="margin-top:0;">
-          结束当前 Daily Paper Digest 网页服务进程。停止后当前页面将断开连接，需要重新执行启动命令才能再次访问。
+          结束当前 PaperNexus 网页服务进程。停止后当前页面将断开连接，需要重新执行启动命令才能再次访问。
         </p>
         <div class="row">
           <button type="button" class="danger" id="settingsShutdownBtn" onclick="App.shutdownServer()">⏻ 停止服务进程</button>

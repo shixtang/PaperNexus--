@@ -1,6 +1,6 @@
 # 安装与配置完整指南
 
-Daily Paper Digest（AI 化学/材料文献日报与个人文献工作台）。
+PaperNexus（AI 化学/材料文献日报与个人文献工作台）。
 覆盖三种使用方式：**网页控制台**（推荐，所有系统）、**命令行 CLI**、**AI Agent 插件**（ZCode / Codex / Claude Desktop，可选）。
 
 ---

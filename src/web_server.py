@@ -3630,7 +3630,7 @@ def run_web_server(config_path: str = "config/config.yaml", host: str = "127.0.0
 def main() -> None:
     import argparse
 
-    parser = argparse.ArgumentParser(description="Daily Paper Digest 网页控制台")
+    parser = argparse.ArgumentParser(description="PaperNexus 网页控制台")
     parser.add_argument("--config", default="config/config.yaml", help="配置文件路径")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址")
     parser.add_argument("--port", type=int, default=8080, help="监听端口")

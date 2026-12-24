@@ -34,7 +34,7 @@ function historyList(q=""){
 }
 function rail(){
  document.body.classList.toggle("thin",state.collapsed);
- $("rail").innerHTML=`<div class="brand"><svg viewBox="0 0 32 32"><path fill="#17645a" d="M2 8 16 1l14 7-14 7zM2 12l14 7 14-7v5l-14 7-14-7zM2 21l14 7 14-7v4l-14 7-14-7z"/></svg><b>Daily Paper</b></div>
+ $("rail").innerHTML=`<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#00866d" d="M3 5a3 3 0 0 1 3-3h12l8 8v17a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"/><path fill="#86edd1" d="M18 2v6a2 2 0 0 0 2 2h6z"/><path fill="none" stroke="white" stroke-width="2" d="m9 21 7-7 10 8"/><circle fill="white" cx="9" cy="21" r="2.5"/><circle fill="white" cx="16" cy="14" r="2.5"/><circle fill="#8956d9" stroke="white" stroke-width="1.6" cx="26" cy="22" r="4.5"/></svg><b>PaperNexus</b></div>
  ${btn("new",ico("plus")+"<span>新建探索</span>","primary wide","新建探索")}
  <nav>${nav.slice(0,5).map((n,i)=>btn("nav:"+i,ico(["home","find","books","folder","pulse"][i])+"<span>"+n+"</span>",state.page===i?"on":"",n)).join("")}</nav>
  <section class="recent"><div class="line"><small>最近探索</small>${btn("search",ico("find"),"","搜索探索")}</div><input hidden id="hq" placeholder="搜索探索" aria-label="搜索探索"><div id="history"></div></section>

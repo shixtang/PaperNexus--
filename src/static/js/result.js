@@ -20,7 +20,7 @@ const Result = {
       this.item = await API.get("/api/results/" + this.id);
       document.getElementById("content").innerHTML = MarkdownLite.render(this.item.content || "");
       const kindLabel = this.item.kind === "related" ? "Related Work 草稿" : "多论文对比";
-      document.title = `${kindLabel} · Daily Paper Digest`;
+      document.title = `${kindLabel} · PaperNexus`;
       document.getElementById("meta").textContent =
         `${kindLabel} · ${this.item.model || ""} · ${this.item.created_at || ""}`;
     } catch (e) {

@@ -1,4 +1,4 @@
-# Daily Paper Digest — 文献工作台
+# PaperNexus — 文献工作台
 FROM python:3.12-slim
 
 # Chromium（DrissionPage 浏览器渲染）+ 中文字体

@@ -1,5 +1,5 @@
 """
-mcp_server.py - Daily Paper Digest 的 MCP 服务器
+mcp_server.py - PaperNexus 的 MCP 服务器
 
 把文献工作台的 HTTP API 包装成语义化工具，供 AI agent（ZCode / Codex /
 Claude Desktop / Cursor 等任何 MCP 客户端）调用。

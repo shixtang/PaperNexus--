@@ -1,4 +1,4 @@
-# Daily Paper Digest
+# PaperNexus
 
 个人科研文献工作台。通过定时采集或主动探索发现论文，在 AI 精选中判断相关性，再将需要长期保留的论文加入个人库或推送到 Zotero。
 
