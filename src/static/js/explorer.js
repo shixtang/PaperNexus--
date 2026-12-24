@@ -17,6 +17,33 @@ const Explorer = (() => {
     `<button type="button" data-action="${a}" data-value="${esc(v)}" class="${cls}">${esc(t)}</button>`;
   const tabbar = (action,names,current) => `<div class="xp-tabs">${Object.entries(names).map(([k,v]) =>
     `<button type="button" data-action="${action}" data-value="${k}" aria-pressed="${current===k}">${v}</button>`).join("")}</div>`;
+  // Decorative lattice inside the flexible gap, independent of paper data.
+  const lattice = `<svg aria-hidden="true" viewBox="0 0 360 116" fill="none">
+    <defs>
+      <radialGradient id="xp-pearl" cx=".32" cy=".22" r=".8">
+        <stop stop-color="white"/><stop offset=".26" stop-color="white" stop-opacity=".53"/>
+        <stop offset=".78" stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white" stop-opacity=".72"/>
+      </radialGradient>
+      <g id="xp-atom"><circle r="12" fill="currentColor"/><circle r="12" fill="url(#xp-pearl)" stroke="white" stroke-width=".7"/></g>
+      <path id="xp-bonds" d="M12 89 54 61 105 78 148 38 202 56 246 18 296 37 344 13M54 61 46 19M105 78 119 109M148 38 137 8M202 56 218 99 271 106 310 76 296 37M310 76 349 92"/>
+    </defs>
+    <use href="#xp-bonds" stroke="#91b7b9" stroke-width="5"/>
+    <use href="#xp-bonds" stroke="white" stroke-width="2.5" y="-1"/>
+    <g color="#42c5aa">
+      <use href="#xp-atom" x="54" y="61"/><use href="#xp-atom" transform="translate(148 38) scale(1.32)"/>
+      <use href="#xp-atom" x="218" y="99"/><use href="#xp-atom" x="296" y="37"/>
+    </g>
+    <g color="#a18ae2">
+      <use href="#xp-atom" transform="translate(105 78) scale(1.2)"/><use href="#xp-atom" transform="translate(202 56) scale(1.5)"/>
+      <use href="#xp-atom" x="310" y="76"/><use href="#xp-atom" transform="translate(46 19) scale(.72)"/>
+    </g>
+    <g color="#b7cbd9">
+      <use href="#xp-atom" x="246" y="18"/><use href="#xp-atom" transform="translate(271 106) scale(.75)"/>
+      <use href="#xp-atom" transform="translate(12 89) scale(.7)"/><use href="#xp-atom" transform="translate(119 109) scale(.55)"/>
+      <use href="#xp-atom" transform="translate(137 8) scale(.6)"/><use href="#xp-atom" transform="translate(344 13) scale(.8)"/>
+      <use href="#xp-atom" transform="translate(349 92) scale(.6)"/>
+    </g>
+  </svg>`;
   const empty = msg => `<div class="xp-muted">${esc(msg)}</div>`;
   const date = s => esc(String(s||"").replace("T"," ").slice(0,16));
   const meta = p => [p.year,p.abstract_zh?"已译摘要":p.abstract_source?.startsWith("OpenAIRE")?"文献描述":hasAbstract(p)?"有摘要":"缺摘要",p.citations!=null ? `引用 ${p.citations}` : "",p.oa?"开放获取":"",p.saved?"已入库":"",p.zotero?"已关联 Zotero":"",p.new?"新增":""].filter(Boolean).map(esc).join(" · ");
@@ -330,7 +357,7 @@ const Explorer = (() => {
       ${x.error?`<div class="xp-warning">${esc(x.error)}</div>`:""}
       <div class="xp-group"><select aria-label="版本" id="xp-version">
         ${data.versions.map(v=>`<option value="${Number(v.version)}" ${v.version==data.version?"selected":""}>版本 ${Number(v.version)} · ${date(v.created)} · ${Number(v.count)} 篇</option>`).join("")}
-      </select><span class="xp-fill"></span><span class="xp-meta">服务运行时追踪</span>
+      </select><span class="xp-fill xp-lattice">${lattice}</span><span class="xp-meta">服务运行时追踪</span>
       <select id="xp-interval" aria-label="更新频率">${[0,1,7,30].map(i=>`<option value="${i}" ${i==x.interval?"selected":""}>${i?"每 "+i+" 天":"不自动更新"}</option>`).join("")}</select>
       ${x.interval?'<label>追踪新增展示于今日精选 <select id="xp-highlight"><option value="">不展示</option>'+[0,5,6,7,8,9].map(n=>'<option value="'+n+'" '+(x.highlight===n?'selected':'')+'>检索分 ≥ '+n+'</option>').join("")+'</select></label>':""}</div>
       <div class="xp-abstract-bar" id="xp-abstractBar" role="status"></div>
@@ -514,7 +541,7 @@ const Explorer = (() => {
   function papers(){
     const journals=[...new Set(data.papers.map(p=>p.journal).filter(Boolean))].sort();
     $("body").innerHTML=`<div class="xp-group"><input class="xp-fill" id="xp-term" type="search" placeholder="中英文标题、作者、DOI、摘要">
-      <select id="xp-journal" style="max-width:210px" aria-label="期刊"><option value="">全部期刊</option>${journals.map(j=>`<option>${esc(j)}</option>`).join("")}</select>
+      <select id="xp-journal" aria-label="期刊"><option value="">全部期刊</option>${journals.map(j=>`<option>${esc(j)}</option>`).join("")}</select>
       <select id="xp-rank" aria-label="期刊等级"><option value="">全部等级</option>
         <option value="top">中科院 TOP</option>${[1,2,3,4].map(z=>`<option value="${z}">中科院 ${z}区</option>`).join("")}
         ${[1,2,3,4].map(q=>`<option value="Q${q}">JCR Q${q}</option>`).join("")}
