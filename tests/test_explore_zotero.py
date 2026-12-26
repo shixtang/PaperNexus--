@@ -124,6 +124,33 @@ class ExploreZoteroTests(unittest.TestCase):
         self.zot.item_template.side_effect = lambda kind, **kwargs: {"itemType": kind}
         self.zot.update_item.return_value = True
 
+    def test_retry_only_missing_files_and_preserve_notes(self):
+        p = dict(self.p, ai_reason="test")
+        child = dict(itemType="note", tags=[dict(tag="papernexus-exploration-note")])
+        pdf = dict(itemType="attachment", title="OA PDF", contentType="application/pdf",
+                   linkMode="imported_file", key="PDF00001")
+        with patch("integrations.explore_zotero._client") as make:
+            client = make.return_value
+            client.zot = self.zot
+            client.resolve_existing.side_effect = [(None, None)] + [("PARENT01", {"collections": [], "tags": []})] * 3
+            client.create_article_item.return_value = "PARENT01"
+            client._resolve_pdf_url.return_value = "https://example.invalid/pdf"
+            client._attach_pdf.side_effect = [OSError("upload failed"), None]
+            self.zot.create_items.return_value = {"success": {"0": "NOTE0001"}}
+            self.zot.children.side_effect = [[{"data": child}, {"data": pdf}],
+                                              [{"data": child}, {"data": dict(pdf, md5="uploaded")}],
+                                              TimeoutError()]
+            first, retry, again, timeout = [push_detailed(self.config, self.options, [p], self.db)
+                                            for _ in range(4)]
+            self.assertIn("PDF 附加失败", first["report"])
+            self.assertEqual(retry["attachments"], {"note_present": 1, "pdf_created": 1})
+            self.assertEqual(again["attachments"]["pdf_present"], 1)
+            self.assertIn("无法核验", timeout["report"])
+            client.create_article_item.assert_called_once()
+            self.zot.create_items.assert_called_once()
+            self.assertEqual(client._attach_pdf.call_count, 2)
+            self.assertEqual(client._attach_pdf.call_args.args[-1]["key"], "PDF00001")
+
     def test_existing_both_doi_casings(self):
         for field in ("DOI", "doi"):
             with self.subTest(field=field):

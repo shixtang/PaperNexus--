@@ -26,7 +26,7 @@ from typing import Any, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from core.analyzer import LLMAnalyzer
-from core.db import Database
+from core.db import Database, open_database
 from core.explorer import Explorer
 from core.tracking_dashboard import DashboardQueryError, tracking_dashboard
 from core.batch_tasks import BatchTaskRunner, BatchTaskError, article_ids, task_view
@@ -151,11 +151,26 @@ class TaskRunner:
             analyzer_cfg["analyze_abstract_only"] = False
         return cfg
 
+    @staticmethod
+    def _run_error(config, mode, run_mode):
+        if (config.get("web") or {}).get("readonly"):
+            return "只读模式无法启动任务"
+        if mode == "weekly" and run_mode != "normal":
+            return "周报仅支持正式运行"
+        if run_mode not in {"normal", "trial", "preview"}:
+            return "run_mode 必须是 normal/trial/preview"
+        llm = config.get("llm") or {}
+        if (mode != "weekly" and run_mode != "preview" and llm.get("provider")
+                and not (llm.get(llm["provider"]) or {}).get("api_key")):
+            return "采集评分需要模型密钥，请先配置或使用采集预览"
+        return ""
+
     def start_run(self, trigger: str, mode: str = "default", date_str: Optional[str] = None,
                   run_mode: str = "normal", refresh: bool = False) -> tuple[bool, str]:
-        if run_mode not in {"normal", "trial", "preview"}:
-            return False, "run_mode 必须是 normal/trial/preview"
         with self._lock:
+            error = self._run_error(self._base_config, mode, run_mode)
+            if error:
+                return False, error
             if self.state["running"]:
                 return False, "任务正在运行"
 
@@ -187,12 +202,18 @@ class TaskRunner:
                   run_mode: str = "normal", refresh: bool = False,
                   config_snapshot: Optional[dict[str, Any]] = None) -> None:
         base = config_snapshot if config_snapshot is not None else copy.deepcopy(self._base_config)
+        error = self._run_error(base, mode, run_mode)
+        if error:
+            with self._lock:
+                self.state.update(running=False, last_status="failed", last_error=error,
+                                  ended_at=datetime.now().isoformat(timespec="seconds"))
+            return
         cfg = self._make_run_cfg(mode, base)
         status = "failed"
         error_msg = None
         stats: Optional[dict[str, Any]] = None
 
-        if self._db is not None:
+        if self._db is not None and run_mode != "preview":
             self._db.task_start(task_id, trigger=trigger, mode=mode, date_str=date_str)
 
         try:
@@ -229,7 +250,7 @@ class TaskRunner:
                 self.state["failure_count"] += 1
                 self.state["last_error"] = error_msg
 
-        if self._db is not None:
+        if self._db is not None and run_mode != "preview":
             self._db.task_finish(task_id, status=status, stats=stats, error=error_msg,
                                  stage="failed" if status == "failed" else "done")
 
@@ -243,6 +264,8 @@ class TaskRunner:
             self._base_config = new_config
 
     def start_scheduler(self, run_time: Optional[str] = None) -> None:
+        if (self._base_config.get("web") or {}).get("readonly"):
+            return
         if run_time is None:
             run_time = (self._base_config.get("scheduler") or {}).get("run_time", "08:00")
         run_time = validate_scheduler_time(run_time)
@@ -269,6 +292,8 @@ class TaskRunner:
         logger.info("已停止网页端调度线程")
 
     def _scheduler_tick(self, now, run_time):
+        if (self._base_config.get("web") or {}).get("readonly"):
+            return
         web = self._base_config.get("web") or {}
         sched = self._base_config.get("scheduler") or {}
         today = now.date().isoformat()
@@ -300,18 +325,28 @@ class TaskRunner:
 
 
 class WebContext:
-    def __init__(self, config_path: str) -> None:
+    def __init__(self, config_path: str, *, config=None, recover=False) -> None:
         self.config_path = str(resolve_config_file(config_path))
-        self.config = load_config(self.config_path)
-        validate_config(self.config)
+        self.config = config if config is not None else load_config(self.config_path)
+        self.readonly = bool((self.config.get("web") or {}).get("readonly"))
+        self.recover = recover and not self.readonly
+        validate_config(self.config, require_llm=False)
         configure_topic_groups(self.config)
         self.runner = TaskRunner(self.config)
-        self.db = Database(self.config["database"]["path"])
-        self.runner.attach_db(self.db)
-        # 上次异常退出遗留的 running 任务标记为 interrupted
-        interrupted = self.db.mark_interrupted_tasks()
+        self.db = Database(self.config["database"]["path"], readonly=self.readonly)
+        try:
+            self._initialize()
+        finally:
+            # Request threads open their own SQLite connections.
+            if str(self.db.db_path) != ":memory:":
+                self.db.close()
+
+    def _initialize(self):
+        # Recover only when the server holds this database's writer lock.
+        interrupted = self.db.mark_interrupted_tasks(cli_only=False) if self.recover else 0
         if interrupted:
             logger.info("已将 %d 个遗留运行中的任务标记为 interrupted", interrupted)
+        self.runner.attach_db(self.db)
         orphan_counts = self.db.integrity_report()
         orphan_total = sum(orphan_counts.values())
         if orphan_total:
@@ -320,21 +355,19 @@ class WebContext:
 
         output_cfg = self.config.get("output", {})
         self.output_dir = resolve_against_root(output_cfg.get("output_dir", "data/output"))
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        if not self.readonly:
+            self.output_dir.mkdir(parents=True, exist_ok=True)
 
         db_path = self.config.get("database", {}).get("path", "data/db/chem_daily.db")
         self.db_path = Path(db_path).resolve()
 
         web_cfg = self.config.get("web", {})
         self.api_token = os.environ.get("WEB_API_TOKEN") or web_cfg.get("api_token")
-        self.enable_scheduler = bool(web_cfg.get("enable_scheduler", False))
+        self.enable_scheduler = not self.readonly and bool(web_cfg.get("enable_scheduler", False))
         self.explorer = Explorer(self)
-        # Request threads open their own SQLite connections.
-        if str(self.db.db_path) != ":memory:":
-            self.db.close()
 
     def connect_db(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
+        conn = open_database(self.db_path, readonly=self.readonly)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -1515,7 +1548,9 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
 
         # ★ 写入前先用更新后的配置跑一次启动校验，非法配置不落盘
         try:
-            validate_config(load_config_from_obj(cfg))
+            candidate = load_config_from_obj(cfg)
+            changed_provider = candidate["llm"]["provider"] != ctx.config["llm"]["provider"]
+            validate_config(candidate, require_llm=changed_provider)
         except Exception as e:
             return {"ok": False, "error": f"配置校验未通过，未保存: {e}"}, 400
 
@@ -1528,7 +1563,7 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
     # 写入成功后热重载（后续任务/Token/调度均用新配置）
     try:
         ctx.config = load_config(ctx.config_path)
-        validate_config(ctx.config)
+        validate_config(ctx.config, require_llm=False)
     except Exception as e:
         return {"ok": True, "changed": changed, "warning": f"已写入文件，但重载校验失败: {e}"}, 200
 
@@ -1558,16 +1593,17 @@ def _save_settings(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str, Any
     return {"ok": True, "changed": changed}, 200
 
 
+_EXPLORE_SCORE_SQL = "COALESCE(score_basis,'') IN ('explore_ai','explore_search')"
 _MANUAL_SCORE_SQL = (
-    "(COALESCE(score_model,'')='manual' OR COALESCE(score_basis,'')='manual' "
-    "OR COALESCE(discovered_via,'')='manual')"
+    f"(NOT ({_EXPLORE_SCORE_SQL}) AND (COALESCE(score_model,'')='manual' OR COALESCE(score_basis,'')='manual' "
+    "OR COALESCE(discovered_via,'')='manual'))"
 )
 _MODEL_SCORE_SQL = (
-    f"(relevance IS NOT NULL AND NOT {_MANUAL_SCORE_SQL} "
+    f"(relevance IS NOT NULL AND NOT ({_EXPLORE_SCORE_SQL}) AND NOT {_MANUAL_SCORE_SQL} "
     "AND trim(COALESCE(score_model,'')) != '')"
 )
 _UNKNOWN_SCORE_SQL = (
-    f"(relevance IS NOT NULL AND NOT {_MANUAL_SCORE_SQL} AND NOT {_MODEL_SCORE_SQL})"
+    f"(relevance IS NOT NULL AND NOT ({_EXPLORE_SCORE_SQL}) AND NOT {_MANUAL_SCORE_SQL} AND NOT {_MODEL_SCORE_SQL})"
 )
 
 
@@ -1583,7 +1619,9 @@ def _db_summary(ctx: WebContext) -> dict[str, Any]:
             f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance IS NOT NULL THEN 1 ELSE 0 END), "
             f"ROUND(AVG(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN relevance END), 2), "
             f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN 1 ELSE 0 END), "
-            "ROUND(AVG(relevance), 2) FROM articles"
+            "ROUND(AVG(relevance), 2), "
+            "SUM(CASE WHEN score_basis='explore_search' THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN score_basis='explore_ai' THEN 1 ELSE 0 END) FROM articles"
         ).fetchone()
         model_avg = row[2] or 0
         return {
@@ -1598,6 +1636,7 @@ def _db_summary(ctx: WebContext) -> dict[str, Any]:
             "avg_unknown_relevance": row[6] or 0,
             "unknown_scored": row[7] or 0,
             "avg_all_scored_relevance": row[8] or 0,
+            "explore_search_scored": row[9] or 0, "explore_ai_scored": row[10] or 0,
         }
     finally:
         conn.close()
@@ -2508,7 +2547,9 @@ def _trends_view(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, Any]
         f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance IS NOT NULL THEN 1 ELSE 0 END), "
         f"SUM(CASE WHEN {_MANUAL_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END), "
         f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} THEN 1 ELSE 0 END), "
-        f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END)"
+        f"SUM(CASE WHEN {_UNKNOWN_SCORE_SQL} AND relevance >= ? THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN score_basis='explore_search' THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN score_basis='explore_ai' THEN 1 ELSE 0 END)"
     )
 
     def score_row(row, *, label: str) -> dict[str, Any]:
@@ -2520,6 +2561,7 @@ def _trends_view(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, Any]
             "model_scored": row[2] or 0, "model_relevant": row[3] or 0,
             "manual_scored": row[4] or 0, "manual_relevant": row[5] or 0,
             "unknown_scored": row[6] or 0, "unknown_relevant": row[7] or 0,
+            "explore_search_scored": row[8] or 0, "explore_ai_scored": row[9] or 0,
         }
 
     conn = ctx.connect_db()
@@ -2756,6 +2798,32 @@ class Handler(BaseHTTPRequestHandler):
             self.ctx.db.add_chat_message(article_id, "assistant", answer)
         self._sse_send({"done": True})
 
+    def _finish_rejected_post(self):
+        # On Windows closing a socket with pending input can reset it before the
+        # client receives the 401/403. Discard small bodies only, without parsing.
+        if getattr(self, "command", None) != "POST" or not getattr(self, "connection", None):
+            return
+        self.close_connection = True
+        try:
+            remaining = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            return
+        if not 0 < remaining <= 65536:
+            return
+        deadline = time.monotonic() + 0.2
+        try:
+            while remaining > 0:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                data = self.rfile.read1(remaining)
+                if not data:
+                    break
+                remaining -= len(data)
+        except OSError:
+            pass  # The response has already been sent.
+
     def _require_token(self) -> bool:
         token = self.ctx.api_token
         if not token:
@@ -2764,11 +2832,13 @@ class Handler(BaseHTTPRequestHandler):
         if hmac.compare_digest(req_token, token):
             return True
         self._json_response({"error": "unauthorized"}, code=401)
+        self._finish_rejected_post()
         return False
 
     def _require_writable(self) -> bool:
         if (self.ctx.config.get("web") or {}).get("readonly", False):
             self._json_response({"error": "web 服务处于只读模式"}, code=403)
+            self._finish_rejected_post()
             return False
         return True
 
@@ -2795,6 +2865,17 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/explore":
                 try:
+                    if "candidates" in query:
+                        self._json_response(self.ctx.explorer.candidate_page(
+                            int(query.get("id", ["0"])[0]), int(query.get("version", ["0"])[0]),
+                            page=int(query.get("page", ["1"])[0]), source=query.get("source", [""])[0],
+                            branch=query.get("branch", [""])[0], selection=query.get("selection", [""])[0],
+                            search=query.get("search", [""])[0]))
+                        return
+                    if "embedding_status" in query:
+                        from core import explore_embeddings
+                        self._json_response(explore_embeddings.status(query.get("model", [explore_embeddings.MODEL])[0]))
+                        return
                     if "translation_jobs" in query:
                         explorer = self.ctx.explorer
                         with explorer.connection() as db:
@@ -3039,7 +3120,8 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(stats, dict):
                         public = ("trial", "preview", "fetched", "fetched_raw", "batch_duplicates",
                                   "cross_source_duplicates", "db_duplicates", "already_in_db", "new_articles",
-                                  "new_article_scored", "backlog_scored", "merge_savings",
+                                  "new_article_scored", "backlog_scored", "historical_rescore",
+                                  "rescored_ok", "merge_savings",
                                   "score_deferred", "profile_scored", "local_priority_selected", "local_vector_selected")
                         item["stats"] = {k: stats[k] for k in public if isinstance(stats.get(k), (int, bool))}
                     items.append(item)
@@ -3267,6 +3349,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json_response({"error": "run_mode must be one of normal/trial/preview"}, code=400)
                     return
 
+                if mode == "weekly" and run_mode != "normal":
+                    self._json_response({"error": "周报仅支持正式运行"}, code=400)
+                    return
                 ok, msg = self.ctx.runner.start_run(
                     trigger="manual", mode=mode, date_str=date_str, run_mode=run_mode,
                     refresh=bool(data.get("refresh")),
@@ -3925,16 +4010,32 @@ class Handler(BaseHTTPRequestHandler):
 
 def run_web_server(config_path: str = "config/config.yaml", host: str = "127.0.0.1", port: int = 8080) -> None:
     setup_logging(config_path)
-    ctx = WebContext(config_path=config_path)
-    validate_bind_host(host, ctx.api_token)
+    config = load_config(config_path)
+    web = config.get("web") or {}
+    validate_bind_host(host, os.environ.get("WEB_API_TOKEN") or web.get("api_token"))
+    lock = None if web.get("readonly") else RunLock(config, web=True)
+    if lock:
+        try:
+            lock.acquire()
+        except RunBusyError as exc:
+            raise RunBusyError("此数据库已有可写网页服务，请使用原服务或只读模式") from exc
+    try:
+        _serve(WebContext(config_path, config=config, recover=True), host, port)
+    finally:
+        if lock:
+            lock.release()
+
+
+def _serve(ctx, host, port):
 
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     server.context = ctx  # type: ignore[attr-defined]
-    threading.Thread(target=ctx.explorer.schedule, daemon=True).start()
+    if not ctx.readonly:
+        threading.Thread(target=ctx.explorer.schedule, daemon=True).start()
 
     web_cfg = ctx.config.get("web", {})
-    scheduled = ctx.enable_scheduler or (ctx.config.get("web") or {}).get("enable_weekly_scheduler")
+    scheduled = not ctx.readonly and (ctx.enable_scheduler or web_cfg.get("enable_weekly_scheduler"))
     if scheduled:
         ctx.runner.start_scheduler()
 

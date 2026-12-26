@@ -590,7 +590,10 @@ def metadata_filter(papers, rule, path):
         title, abstract = norm(p.get("title")), norm(p.get("abstract"))
         if any(match(title, t) or match(abstract, t) for t in literal):
             continue
-        kept.append(p)
+        # Freeze only the metrics actually available when the hard filters ran.
+        metrics = {key: journal[key] for key in ("cas_zone", "cas_top", "jcr", "impact_factor",
+                   "metric_source", "metric_date", "scu_grade") if journal.get(key) is not None}
+        kept.append(dict(p, screen_metrics=metrics) if metrics else p)
     return kept
 
 

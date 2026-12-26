@@ -12,6 +12,28 @@ const Explorer = (() => {
     similar:"10.1038/46248",
     research:"不同力场如何影响 MOF 的高通量筛选排名？"
   };
+  const EMBEDDING_MODELS = {
+    "Qwen3-Embedding-0.6B": {
+      label:"Qwen3-Embedding-0.6B", note:"多语言", bytes:1207470234,
+      repo:"Qwen/Qwen3-Embedding-0.6B",
+      sourceUrl:"https://huggingface.co/Qwen/Qwen3-Embedding-0.6B",
+      directory:"data/models/Qwen3-Embedding-0.6B"
+    },
+    "all-MiniLM-L6-v2": {
+      label:"MiniLM", note:"英文计划 · CPU", bytes:90871461,
+      repo:"sentence-transformers/all-MiniLM-L6-v2",
+      sourceUrl:"https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
+      directory:"data/models/all-MiniLM-L6-v2"
+    }
+  };
+  const EMBEDDING_POLL_MS = 1000;
+  function formatBytes(value){
+    const n=Math.max(0,Number(value)||0);
+    if(n>=1e9)return (n/1e9).toFixed(2)+" GB";
+    if(n>=1e6)return (n/1e6).toFixed(1)+" MB";
+    if(n>=1e3)return (n/1e3).toFixed(1)+" KB";
+    return Math.round(n)+" B";
+  }
   const tabs = {overview:"探索概览",papers:"文献列表",reading:"AI 统读",ai:"AI 调研",graph:"引文网络",log:"检索记录"};
   const btn = (a,t,v="",cls="secondary small-btn") =>
     `<button type="button" data-action="${a}" data-value="${esc(v)}" class="${cls}">${esc(t)}</button>`;
@@ -357,7 +379,126 @@ const Explorer = (() => {
   let adaptivePlanSeq=0,authorSeq=0;
   let syncState=null, syncTimer=null, syncSeq=0;
   const SYNC_POLL_MS=1500, SYNC_TIMEOUT_MS=15000;
+  let embeddingSeq=0, embeddingTimer=null, embeddingStatus=null;
   const post=(action,body={})=>API.post(endpoint,{action,...body});
+  function stopEmbeddingPoll(){
+    clearTimeout(embeddingTimer);
+    embeddingTimer=null;
+  }
+  function embeddingActive(){
+    return ["running","cancelling"].includes(embeddingStatus?.download?.status);
+  }
+  function renderEmbeddingMeta(){
+    const model=$("embeddingModel").value, info=EMBEDDING_MODELS[model];
+    if(!info)return;
+    $("embeddingMeta").innerHTML=`<div class="xp-embedding-facts">
+        <span>下载大小 <b>${esc(formatBytes(info.bytes))}</b></span>
+        <span>服务端保存位置 <code>${esc(info.directory)}</code></span></div>
+      <div class="xp-meta">来源 <a href="${esc(info.sourceUrl)}" target="_blank" rel="noopener noreferrer">Hugging Face · ${esc(info.repo)} ↗</a></div>`;
+  }
+  function renderEmbeddingState(){
+    const panel=$("embeddingPanel");
+    if(!panel)return;
+    const model=$("embeddingModel").value;
+    const state=embeddingStatus?.model===model?embeddingStatus:null;
+    const d=state?.download, legacy=state&&!d;
+    const status=d?.status||"idle", active=embeddingActive();
+    const ready=Boolean(state?.files_ready), personal=ready&&state.files_verified===false;
+    const deps=Boolean(state?.dependencies_ready);
+    Object.assign(panel.dataset,{model,status,filesReady:String(ready),dependenciesReady:String(deps),
+      hasContract:state?String(!legacy):""});
+    const files=$("embeddingFilesState"), libraries=$("embeddingDepsState");
+    const fileStates={running:"下载中",cancelling:"正在取消",failed:"下载失败",cancelled:"已取消"};
+    files.textContent="模型文件 · "+(!d?"未检查":fileStates[status]||
+      (personal?"已找到本地版本":ready?"已校验就绪":"尚未就绪"));
+    libraries.textContent="运行依赖 · "+(!d?"未检查":deps?"已安装":"未安装");
+    files.dataset.ready=String(ready);
+    libraries.dataset.ready=String(deps);
+    $("embeddingInstallBox").hidden=!d||deps||!state.install_command;
+    $("embeddingInstall").textContent=state?.install_command||"";
+    const download=$("embeddingDownload"), cancel=$("embeddingCancel");
+    const conflict=status==="failed"&&d?.retryable===false;
+    download.disabled=Boolean(legacy||active||ready||conflict);
+    download.textContent=conflict?"请先处理文件冲突":legacy?"当前服务不支持模型下载":ready?"已有模型文件":
+      ({running:"正在下载…",cancelling:"正在取消…",failed:"重试下载",cancelled:"重新下载"}[status]||"下载模型文件");
+    cancel.hidden=!active;
+    cancel.disabled=status==="cancelling";
+    const progress=$("embeddingProgress"), text=$("embeddingProgressText");
+    progress.hidden=!(active||status==="completed");
+    text.textContent="";
+    if(!progress.hidden){
+      const total=Number(state.total_bytes)||EMBEDDING_MODELS[model].bytes;
+      const done=status==="completed"?total:Math.min(total,Math.max(0,Number(d.downloaded_bytes)||0));
+      progress.max=total;
+      progress.value=done;
+      text.textContent=`${formatBytes(done)} / ${formatBytes(total)} · ${(100*done/total).toFixed(1)}%`+
+        (d.file?" · "+d.file:"");
+    }
+    const error=$("embeddingDownloadError");
+    error.hidden=status!=="failed";
+    error.textContent=d?.error||"";
+    let note="选择模型后可直接下载，已有模型可点「检查本地模型」。下载不会安装依赖或开启探索语义排序。";
+    if(legacy)note="当前服务版本较旧，请重启服务后再下载。";
+    else if(active)note=status==="cancelling"?"正在取消下载…":"模型下载到运行 PaperNexus 的电脑，可稍后点「检查本地模型」查看进度。";
+    else if(conflict)note="本地文件已保留。处理后点「检查本地模型」，也可继续使用基础排序。";
+    else if(status==="failed")note="下载未完成，可重试或继续使用基础排序。";
+    else if(status==="cancelled")note="已取消下载，可重新下载。";
+    else if(state?.available)note=personal?"已找到手动配置的模型，将保留现有文件。":"模型和运行依赖已就绪。";
+    else if(state)note=(state.reason||"模型尚未就绪")+"，可使用基础排序。";
+    if(model==="all-MiniLM-L6-v2")note+=" MiniLM 就绪后，新刊速览会自动用于本地预选。";
+    $("embeddingStatus").textContent=note;
+  }
+  function scheduleEmbeddingPoll(seq){
+    if(seq!==embeddingSeq||embeddingTimer)return;
+    embeddingTimer=setTimeout(()=>{
+      embeddingTimer=null;
+      if(seq===embeddingSeq&&!root.hidden&&$("embeddingPanel")&&!$("screenOptions").hidden)
+        updateEmbedding("poll");
+    },EMBEDDING_POLL_MS);
+  }
+  async function updateEmbedding(action="check"){
+    const model=$("embeddingModel")?.value;
+    if(!model)return;
+    const seq=++embeddingSeq;
+    stopEmbeddingPoll();
+    const valid=()=>seq===embeddingSeq&&$("embeddingModel")?.value===model&&$("embeddingPanel");
+    const write=action==="downloadEmbedding"||action==="cancelEmbedding";
+    if(action!=="poll"){
+      $("embeddingDownload").disabled=true;
+      $("embeddingCancel").disabled=true;
+      $("embeddingStatus").textContent=write?"正在提交请求…":"正在检查本地模型…";
+    }
+    try{
+      const result=write?await post(action,{model}):
+        await API.get(endpoint+"?embedding_status=1&model="+encodeURIComponent(model));
+      if(!valid())return;
+      if(result.model!==model)throw Error("模型状态不匹配，请刷新后重试");
+      embeddingStatus=result;
+      renderEmbeddingState();
+      if(embeddingActive())scheduleEmbeddingPoll(seq);
+    }catch(e){
+      if(!valid())return;
+      renderEmbeddingState();
+      const msg=e.message||"无法获取模型状态";
+      $("embeddingStatus").textContent=msg+"。点击「检查本地模型」重新获取进度。";
+      if(action==="downloadEmbedding"&&!embeddingActive())$("embeddingDownload").textContent="重试下载";
+      if(action!=="poll")notice(msg,true);
+    }
+  }
+  async function copyEmbeddingInstall(){
+    const code=$("embeddingInstall"); if(!code)return;
+    const text=code.textContent||"";
+    try{
+      await navigator.clipboard.writeText(text);
+      const b=$("embeddingCopyInstall"); if(b)b.textContent="已复制";
+    }catch{
+      try{
+        const range=document.createRange(); range.selectNodeContents(code);
+        const selection=window.getSelection(); selection.removeAllRanges(); selection.addRange(range);
+      }catch{}
+      notice("已选中安装命令，请按 Ctrl+C 复制");
+    }
+  }
   function normalizeJob(raw){
     if(!raw||typeof raw!=="object"||!raw.job_id)return null;
     return {job_id:String(raw.job_id),id:Number(raw.id),version:Number(raw.version),
@@ -924,6 +1065,8 @@ const Explorer = (() => {
   async function open(n,v=0,page="overview") {
     const prev=[id,version,tab];
     const nextId=Number(n);
+    stopEmbeddingPoll();
+    embeddingSeq++;
     if(nextId!==id){stopSyncPoll();syncState=null;}
     id=nextId; version=Number(v); tab=page;
     try { await refresh(); }
@@ -935,6 +1078,9 @@ const Explorer = (() => {
     else root.scrollIntoView({block:"start"});
   }
   function home() {
+    stopEmbeddingPoll();
+    embeddingSeq++;
+    embeddingStatus=null;
     $("content").innerHTML=`<header class="view-head row"><div class="xp-fill"><h2>你想研究什么？</h2>
       <p class="lede">从研究问题或一篇论文出发。每次探索单独保存，选中的文献才加入文献库。</p></div></header>
       <form class="xp-box" id="xp-search">
@@ -990,6 +1136,37 @@ const Explorer = (() => {
           <span class="xp-fill"></span><button type="submit" id="xp-submit">开始探索 →</button></div>
         <p class="xp-meta" id="xp-deepHint"></p>
         <p class="xp-meta" id="xp-agentHint" hidden>智能体在共享调用预算内自动进行多轮检索、摘要补查、小批判读与引文扩展；预算用尽或达到上限即停止并保留已判读结果，未判读文献单独统计。会向当前模型发送研究需求、候选论文题名和可用摘要，可能产生额外费用；不读取全文，不自动保存到文献库，也不支持自动追踪更新。</p>
+        <p id="xp-screenUpgrade" class="xp-warning" hidden>当前服务仍在使用旧版初筛。重启网页服务并刷新页面后，才能使用完整候选列表和本地向量排序。</p>
+        <div id="xp-screenOptions" class="xp-screen-options" hidden>
+          <strong>初筛增强</strong> <span class="xp-meta">两项均可关闭，基础排序始终可用。</span>
+          <div class="xp-group"><label><input type="checkbox" id="xp-localEmbedding"> 本地 Embedding 排序</label>
+          <select id="xp-embeddingModel" aria-label="本地向量模型">
+            ${Object.entries(EMBEDDING_MODELS).map(([value,info])=>`<option value="${esc(value)}">${esc(info.label)} · ${esc(info.note)} · 约 ${esc(formatBytes(info.bytes))}</option>`).join("")}
+          </select>
+          <button type="button" class="secondary small-btn" id="xp-embeddingCheck">检查本地模型</button>
+          <button type="button" class="secondary small-btn" id="xp-embeddingClear">清理向量缓存</button></div>
+          <div id="xp-embeddingStatus" role="status" class="xp-meta"></div>
+          <div id="xp-embeddingPanel" class="xp-embedding-panel" data-model="">
+            <div id="xp-embeddingMeta" class="xp-embedding-meta"></div>
+            <div class="xp-embedding-states">
+              <span id="xp-embeddingFilesState" class="xp-embedding-state">模型文件：未检查</span>
+              <span id="xp-embeddingDepsState" class="xp-embedding-state">运行依赖：未检查</span>
+            </div>
+            <div id="xp-embeddingInstallBox" class="xp-embedding-install" hidden>
+              <div class="xp-meta">请在运行 PaperNexus 的 Python 环境中安装依赖，完成后重新检查。</div>
+              <div class="xp-group"><code id="xp-embeddingInstall" class="xp-embedding-command"></code><button type="button" class="secondary small-btn" id="xp-embeddingCopyInstall">复制命令</button></div>
+            </div>
+            <div class="xp-group xp-embedding-actions">
+              <button type="button" class="secondary small-btn" id="xp-embeddingDownload">下载模型文件</button>
+              <button type="button" class="secondary small-btn" id="xp-embeddingCancel" hidden>取消下载</button>
+              <span id="xp-embeddingProgressText" class="xp-meta" role="status"></span>
+            </div>
+            <progress id="xp-embeddingProgress" aria-label="模型下载进度" class="xp-embedding-progress" value="0" max="1" hidden></progress>
+            <div id="xp-embeddingDownloadError" class="xp-warning" role="alert" hidden></div>
+          </div>
+          <div class="xp-group"><label><input type="checkbox" id="xp-semantic"> OpenAlex 语义检索</label>
+          <span id="xp-semanticHint" class="xp-meta"></span></div>
+        </div>
         <div id="xp-adaptivePanels" class="xp-adaptive-panels"></div>
         <details><summary>数据来源与命名</summary><div class="xp-group">
         <label><input name="source" type="checkbox" value="openalex" checked> OpenAlex</label>
@@ -1022,7 +1199,32 @@ const Explorer = (() => {
       };
     });
     root.querySelectorAll("input[name=source]").forEach(el=>{el.onchange=updateSourceHint;});
+    $("embeddingModel").onchange=()=>{
+      embeddingSeq++;
+      stopEmbeddingPoll();
+      embeddingStatus=null;
+      renderEmbeddingMeta();
+      renderEmbeddingState();
+      $("embeddingCopyInstall").textContent="复制命令";
+      if($("localEmbedding").checked)updateEmbedding();
+    };
+    $("embeddingCheck").onclick=()=>updateEmbedding();
+    $("embeddingDownload").onclick=()=>updateEmbedding("downloadEmbedding");
+    $("embeddingCancel").onclick=()=>updateEmbedding("cancelEmbedding");
+    $("embeddingCopyInstall").onclick=()=>copyEmbeddingInstall();
+    $("localEmbedding").onchange=()=>{
+      if($("localEmbedding").checked)updateEmbedding();
+    };
+    $("embeddingClear").onclick=()=>task(async()=>{
+      if(confirm("清理本机全部探索向量缓存？不会删除论文、模型或探索历史。")){
+        const res=await post("clearEmbeddingCache");
+        if($("embeddingStatus"))$("embeddingStatus").textContent=res.message;
+      }
+    });
     if(draft){
+      $("localEmbedding").checked=Boolean(draft.local_embedding);
+      if(draft.embedding_model)$("embeddingModel").value=draft.embedding_model;
+      $("semantic").checked=Boolean(draft.openalex_semantic);
       for(const [name,value] of Object.entries(draft.fields)) $(name).value=value;
       root.querySelectorAll("input[name=source]").forEach(el=>{el.checked=draft.sources.includes(el.value);});
       if(draft.deep!==undefined)$("deep").checked=Boolean(draft.deep);
@@ -1031,6 +1233,8 @@ const Explorer = (() => {
       draft=null;
     }
     if(adaptive.plan&&adaptive.planForQuery!==($("query")?.value.trim()||""))adaptive=emptyAdaptive();
+    renderEmbeddingMeta();
+    renderEmbeddingState();
     syncDeep();
     switchMode(mode);
 
@@ -1127,7 +1331,7 @@ const Explorer = (() => {
           if(!isPureAuthorPlan(plan)&&!hasMeaningfulCriteria(plan))throw Error("主题探索至少需要一条有效的研究判据（如研究设计、主要结果或主要贡献）；仅按作者检索时可留空判据。请添加判据或重新生成计划。");
           if(plan.year_from&&plan.year_to&&plan.year_from>plan.year_to)throw Error("起始年份不能晚于截止年份。");
           if(plan.author_name&&!adaptive.author)throw Error("计划中提到作者，请先在上方选择候选作者，或清空计划中的作者姓名后按主题检索。");
-          const result=await post("create",{...base,agent:true,adaptive_plan:plan});
+          const result=await post("create",{...base,agent:true,adaptive_plan:plan,local_embedding:Boolean(data.prescreen_available&&$("localEmbedding").checked),embedding_model:$("embeddingModel").value,openalex_semantic:Boolean(data.prescreen_available&&$("semantic").checked&&sources.includes("openalex"))});
           adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
           await open(result.id,0,"papers");
           return;
@@ -1187,11 +1391,13 @@ const Explorer = (() => {
   function syncAgent(){
     const enabled=mode==="sentence" && $("agent").checked;
     $("agentHint").hidden=!enabled;
+    syncScreenOptions();
     $("sentence").hidden=mode!=="sentence" || enabled;
     $("deepHint").hidden=enabled;
     updateSubmitLabel();
   }
   function updateSourceHint(){
+    syncScreenOptions();
     const hint=$("similarHint");
     if(!hint)return;
     const checked=[...root.querySelectorAll("input[name=source]:checked")].map(x=>x.value);
@@ -1650,6 +1856,102 @@ const Explorer = (() => {
       if(again)again.focus({preventScroll:true});
     }
   }
+  function syncScreenOptions(){
+    const agent=mode==="sentence" && $("agent")?.checked;
+    if(!$("screenOptions"))return;
+    $("screenOptions").hidden=!agent||!data.prescreen_available;
+    if($("screenOptions").hidden)stopEmbeddingPoll();
+    else if(embeddingStatus && ["running","cancelling"].includes(embeddingStatus.download?.status))scheduleEmbeddingPoll(embeddingSeq);
+    $("screenUpgrade").hidden=!agent||Boolean(data.prescreen_available);
+    const oa=Boolean(root.querySelector("input[name=source][value=openalex]:checked"));
+    $("semantic").disabled=!agent||!oa;
+    if(!oa)$("semantic").checked=false;
+    $("semanticHint").textContent=oa?"将研究需求发送给 OpenAlex，额外消耗数据库额度。":"请先在数据来源中选中 OpenAlex。";
+  }
+
+  const laneNames={relevance:"主题",recent:"近年",semantic:"语义",impact:"高被引",citation:"引文"};
+  const branchName=b=>b==="cites"?"后续引用":b==="references"?"参考文献":b;
+  function screenSummary(){
+    const s=data.prescreen,a=data.agent;
+    if(!s){
+      if(!a)return "";
+      const total=Number(a.pool_total??data.total), queued=Number(a.judged||0)+Number(a.unjudged||0);
+      return `<section class="xp-box xp-screen"><strong>历史初筛</strong>
+        <span>候选 ${total} 篇 · 进入判读 ${queued} 篇 · 未进入 ${Math.max(0,total-queued)} 篇</span>
+        <p class="xp-meta">此版本未保存完整快照，只能查看已保留的 ${data.papers.length} 篇。重新检索会生成新版本。</p></section>`;
+    }
+    const last=s.rounds.at(-1)||{}, paths=s.paths||[];
+    const pending=paths.filter(p=>p.has_more).length;
+    const partial=paths.some(p=>p.stop_reason!=="来源已取完");
+    const cont=s.has_more&&data.item.status!=="running"&&Number(data.version)===Number(data.item.version);
+    const options=(key,label)=>`<option value="">${label}</option>`+[...new Set(paths.map(p=>p[key]).filter(Boolean))].map(v=>
+      `<option value="${esc(v)}">${esc(key==="branch"?branchName(v):v)}</option>`).join("");
+    return `<section class="xp-box xp-screen" aria-label="初筛候选">
+      <div class="xp-group"><strong>文献初筛</strong><span class="xp-mark">${last.mode==="local"?"本地向量增强":"基础排序"}</span>
+        <span class="xp-meta">${partial?"部分路径未取完":"已完成本次检索路径"} · ${pending} 条可续查</span>
+        <span class="xp-fill"></span>${cont?btn("continueScreen","继续取数 · 不调用 AI 判读"):""}</div>
+      <div class="xp-screen-counts">${[[s.fetched_unique,"已取回去重"],[s.eligible,"符合硬条件"],[s.selected,"进入判读"],[s.outside_queue,"未进入判读"],[data.papers.length,"最终保留"]].map(([n,t])=>`<span><b>${Number(n)}</b>${t}</span>`).join("")}</div>
+      ${s.added_candidates!=null?`<p class="xp-meta">续查新增 ${Number(s.added_candidates)} 篇候选。保留原有判读结果，下方智能体记录来自原检索。</p>`:""}
+      ${s.rounds.filter(r=>r.fallback_reason).map(r=>`<p class="xp-warning">第 ${Number(r.round)} 轮 · ${esc(r.fallback_reason)}，已整轮使用基础排序。</p>`).join("")}
+      ${(s.warnings||[]).map(w=>`<p class="xp-warning">${esc(w)}</p>`).join("")}
+      <details><summary>检索路径与停止原因 · ${paths.length} 条</summary>
+        <p class="xp-meta">各路径可能重复命中同一篇文献。原始返回量与去重后篇数分别统计。来源请求共 ${Number(s.requests)} 次，其中语义检索 ${paths.filter(p=>p.lane==="semantic").reduce((n,p)=>n+(p.attempts??p.pages),0)} 次。</p>
+        ${s.rounds.map(r=>`<div class="xp-meta">第 ${Number(r.round)} 轮 · ${r.mode==="local"?esc(r.model)+" · "+esc(r.device)+" · 缓存命中 "+Number(r.cache_hits)+" 篇":"基础排序"}</div>`).join("")}
+        ${paths.map(p=>`<div class="xp-screen-path"><b>${esc(p.source)} · ${esc(laneNames[p.lane]||p.lane)} · ${esc(p.stop_reason)}</b>
+          <span>${Number(p.pages)} 页 · 返回 ${Number(p.raw_count)} · 去重 ${Number(p.unique_count)} · 本轮首次取回 ${Number(p.added||0)}${p.source_total!=null?" · 来源估计 "+Number(p.source_total):""}</span>
+          <div class="xp-meta">第 ${Number(p.round)} 轮 · ${p.year_from||p.year_to?Number(p.year_from||0)+" 至 "+(Number(p.year_to)||"至今"):"不限年份"} · ${p.lane==="citation"?esc(branchName(p.branch))+" · ":""}${esc(p.expression||p.query)}</div></div>`).join("")}
+      </details>
+      <details id="xp-candidateBox"><summary>查看全部候选（${Number(s.eligible)}）</summary>
+        <div class="xp-group xp-screen-filters">
+          <input id="xp-candidateText" type="search" placeholder="题名或 DOI" maxlength="300" aria-label="搜索初筛候选">
+          <select id="xp-candidateSource" aria-label="候选来源">${options("source","全部来源")}</select>
+          <select id="xp-candidateBranch" aria-label="检索分支">${options("branch","全部分支")}</select>
+          <select id="xp-candidateSelection" aria-label="入选状态"><option value="">全部状态</option><option value="selected">进入判读</option><option value="outside">未进入判读</option></select>
+          ${btn("filterCandidates","筛选")}</div>
+        <div id="xp-candidatePage" aria-live="polite"></div>
+      </details></section>`;
+  }
+
+  let candidateSeq=0;
+  async function candidatePage(page=1){
+    const host=$("candidatePage"), seq=++candidateSeq;
+    if(!host)return;
+    const val=k=>$(k).value.trim();
+    const params=new URLSearchParams({candidates:1,id,version:data.version,page,
+      source:val("candidateSource"),branch:val("candidateBranch"),selection:val("candidateSelection"),
+      search:val("candidateText")});
+    host.textContent="正在读取本版候选…";
+    try{
+      const r=await API.get(endpoint+"?"+params);
+      if(seq!==candidateSeq||host!==$("candidatePage"))return;
+      const pages=Math.max(1,Math.ceil(r.total/r.page_size));
+      const pager=`<div class="xp-group xp-meta">共 ${r.total} 篇 · 第 ${r.page} / ${pages} 页
+        ${r.page>1?btn("candidatePage","上一页",r.page-1):""}${r.page<pages?btn("candidatePage","下一页",r.page+1):""}</div>`;
+      host.innerHTML=pager+(r.candidates.length?r.candidates.map(p=>{
+        const sig=p.prescreen_signals||{}, fmt=x=>x==null?"未使用":Number(x).toFixed(4);
+        const metrics=p.screen_metrics||{};
+        const badges=[metrics.cas_zone?"中科院 "+metrics.cas_zone+" 区":"",metrics.jcr,
+          metrics.impact_factor!=null?"IF "+metrics.impact_factor:"",metrics.scu_grade,
+          metrics.metric_source,metrics.metric_date].filter(Boolean).join(" · ");
+        return `<details class="xp-screen-row"><summary>
+          <span class="xp-mark">${p.selected?"进入判读":"未进入判读"}</span>
+          ${p.selected?"第 "+Number(p.selected_round)+" 轮入选 · ":""}${data.prescreen.added_candidates==null?"第 "+Number(p.round)+" 轮 ":"续查 "}#${Number(p.prescreen_rank)} · ${esc(p.title)}
+          </summary><div class="xp-meta">${esc(p.journal||"")} · ${esc(p.year||"年份未知")} · ${esc(p.doi||"无 DOI")}</div>
+          <div class="xp-meta">${esc(badges||"期刊指标未知")} · ${p.citation_source?"被引 "+Number(p.citations)+"（"+esc(p.citation_source)+"）":"被引未知"}</div>
+          ${p.outcome?`<div class="xp-meta">${esc(p.outcome)} · ${p.retained?"已保留在结果列表":"未保留在结果列表"}</div>`:""}
+          <p>${esc(p.abstract||"初筛时仅有标题")} </p>
+          ${p.enriched_abstract?`<details><summary>初筛后补查的摘要 ${esc(p.enriched_source||"")}</summary><p>${esc(p.enriched_abstract)}</p></details>`:""}
+          <p class="xp-meta">融合 ${fmt(p.prescreen_score)} · 基础名次 ${Number(p.basic_rank)} · RRF ${fmt(sig.rrf)} · BM25 ${fmt(sig.bm25)} · 概念 ${fmt(sig.concept)} · 向量 ${fmt(sig.embedding)}</p>
+          <p class="xp-meta">匹配词 · ${esc((sig.matched_terms||[]).join("、")||"无")}${sig.best_query?" · 最匹配检索式 "+esc(sig.best_query):""}</p>
+          ${(p.origins||[]).map(o=>`<div class="xp-meta">${esc(o.source)} · ${esc(laneNames[o.lane]||o.lane)} 第 ${Number(o.rank)} 名 · ${esc(o.query)}</div>`).join("")}
+          ${(p.history||[]).map(h=>`<div class="xp-meta">第 ${Number(h.round)} 轮 · 初筛第 ${Number(h.rank)} 名 · ${h.selected?"本轮进入判读":"本轮未新增判读"}${h.selection_reason?" · "+esc(h.selection_reason):""}</div>`).join("")}
+          </details>`;
+      }).join(""):"<p>当前筛选条件没有匹配候选。</p>");
+    }catch(e){
+      if(seq===candidateSeq)host.textContent="读取候选失败，请重试。"+e.message;
+    }
+  }
+
   function detail(){
     const x=data.item;
     const detailsOpen=$("criteria")?.open && $("criteria").dataset.id===String(id);
@@ -1671,6 +1973,7 @@ const Explorer = (() => {
           <textarea id="xp-refineText" rows="2" maxlength="1000" placeholder="例如：只看水分子扩散，不限制期刊分区"></textarea>
           <div class="xp-group"><button type="button" data-action="refineAdaptive">生成追问计划并新建</button></div>
         </details></header>
+      ${screenSummary()}
       ${data.agent?agentSummary(data.agent):""}
       ${x.error?`<div class="xp-warning">${esc(x.error)}</div>`:""}
       <div class="xp-run-banner" id="xp-runBanner" role="status" hidden></div>
@@ -1683,6 +1986,11 @@ const Explorer = (() => {
       <div class="xp-abstract-bar" id="xp-abstractBar" role="status"></div>
       <div class="xp-sync-bar" id="xp-syncBar" role="status" hidden></div>
       <div id="xp-tabs"></div><div id="xp-body"></div>`;
+    if($("candidateBox")){
+      $("candidateBox").ontoggle=()=>{if($("candidateBox")?.open&&!$("candidatePage").childNodes.length)candidatePage();};
+      for(const field of ["candidateSource","candidateBranch","candidateSelection"])$(field).onchange=()=>candidatePage();
+      $("candidateText").onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();candidatePage();}};
+    }
     $("version").onchange=e=>task(()=>open(id,e.target.value,tab));
     if($("highlight")) $("highlight").onchange=e=>task(async()=>{
       try {await post("edit",{id,highlight:e.target.value===""?null:Number(e.target.value)});await refresh();}
@@ -1736,7 +2044,7 @@ const Explorer = (() => {
   function conditionText(x){
     const parts=ExploreScope.summary(x?.journal_scope,Boolean(x?.deep),x?.limit);
     if(x?.prefer_recent)parts.push("优先新文献");
-    if(x?.agent)parts.push("智能体检索（共享调用预算）");
+    if(x?.agent)parts.push("智能体检索（共享调用预算）",x.local_embedding?"本地向量 · "+(x.embedding_model||"Qwen3-Embedding-0.6B"):"基础排序",x.openalex_semantic?"OpenAlex 语义检索已开启":"在线语义检索已关闭");
     return parts.length?"检索条件："+parts.join(" · "):"";
   }
   function agentTierLabel(t){
@@ -1754,9 +2062,9 @@ const Explorer = (() => {
       return arr.slice(0,max).join("；")+(arr.length>max?` 等 ${arr.length} 项`:"");
     };
     const topGaps=listLine(a.coverage_gaps,8);
-    return `<details class="xp-box" open><summary><b>智能体检索记录</b> · 推荐 ${num(a.recommended)} 篇 · 待核实 ${num(a.uncertain)} 篇${unjudged!=null?` · 未判读 ${num(unjudged)} 篇`:""}${conflicts!=null?` · 判据冲突 ${num(conflicts)} 篇`:""}</summary>
+    return `<details class="xp-box" open><summary><b>智能体检索记录</b> · 推荐 ${num(a.recommended)} 篇 · 待核实 ${num(a.uncertain)} 篇${unjudged!=null?` · 队列内未判读 ${num(unjudged)} 篇`:""}${conflicts!=null?` · 判据冲突 ${num(conflicts)} 篇`:""}</summary>
       <p class="xp-meta">${esc(a.stop_reason||"")}</p>
-      <p class="xp-meta">模型 ${esc(a.model||"")} · 检索 ${num(b.searches)}/${num(lim.searches)} · 摘要补查 ${num(b.abstract_lookups)}/${num(lim.abstract_lookups)} · 模型调用 ${num(b.model_calls)}/${num(lim.model_calls)}${b.citations!=null?` · 引文扩展 ${num(b.citations)}/${num(lim.citations)}`:""} · 判断 ${num(a.judged)} 篇${unjudged!=null?` · 未判读 ${num(unjudged)} 篇`:""} · 失败 ${num(a.failed)} 篇</p>
+      <p class="xp-meta">模型 ${esc(a.model||"")} · 检索 ${num(b.searches)}/${num(lim.searches)} · 摘要补查 ${num(b.abstract_lookups)}/${num(lim.abstract_lookups)} · 模型调用 ${num(b.model_calls)}/${num(lim.model_calls)}${b.citations!=null?` · 引文扩展 ${num(b.citations)}/${num(lim.citations)}`:""} · 判断 ${num(a.judged)} 篇${unjudged!=null?` · 队列内未判读 ${num(unjudged)} 篇`:""} · 失败 ${num(a.failed)} 篇</p>
       <p class="xp-meta">每批最多 ${num(lim.batch_size||6)} 篇。规划、判读、复核和补搜决策共用模型调用预算。请单独核对失败、未判读和判据冲突的条目。</p>
       ${topGaps?`<div class="xp-warning xp-coverage-gaps"><b>覆盖缺口</b> ${esc(topGaps)}</div>`:""}
       ${rounds.map(r=>{const roundUnjudged=r.unjudged??r.unprocessed??r.not_judged;const gaps=listLine(r.coverage_gaps,8);const queries=listLine(r.queries,6);const nextQueries=listLine(r.next?.queries,6);return `<div class="xp-note"><b>第 ${num(r.round)} 轮 · ${esc(r.action||"")}</b> · 候选 ${num(r.pool)} · 判断 ${num(r.judged)}${roundUnjudged!=null?` · 未判读 ${num(roundUnjudged)}`:""} · 高相关 ${num(r.high)} · 部分相关 ${num(r.medium)} · 待核实 ${num(r.uncertain)} · 不相关 ${num(r.irrelevant)} · 失败 ${num(r.failed)}
@@ -2668,7 +2976,7 @@ const Explorer = (() => {
       case "settings":
         if(!id){
           const fields=Object.fromEntries(["query","focus","start","end","preferRecent","type","limit","limitMode","pauseEvery","name"].map(k=>[k,$(k)?.value??""]));
-          draft={fields,sources:[...root.querySelectorAll("input[name=source]:checked")].map(x=>x.value),deep:$("deep").checked,agent:$("agent").checked,scope:scopeCtrl?scopeCtrl.value(false):null};
+          draft={fields,sources:[...root.querySelectorAll("input[name=source]:checked")].map(x=>x.value),deep:$("deep").checked,agent:$("agent").checked,local_embedding:$("localEmbedding").checked,embedding_model:$("embeddingModel").value,openalex_semantic:$("semantic").checked,scope:scopeCtrl?scopeCtrl.value(false):null};
         }
         showView("settings");return;
       case "mode":switchMode(v);return;
@@ -2771,6 +3079,11 @@ const Explorer = (() => {
         }
         if($("preferRecent"))$("preferRecent").value=x.prefer_recent?"recent":"relevance";
         root.querySelectorAll("input[name=source]").forEach(el=>{el.checked=(x.sources||[]).includes(el.value);});
+        $("localEmbedding").checked=Boolean(x.local_embedding);
+        if(x.embedding_model)$("embeddingModel").value=x.embedding_model;
+        renderEmbeddingMeta();
+        renderEmbeddingState();
+        $("semantic").checked=Boolean(x.openalex_semantic);
         scopeCtrl.restore(x.journal_scope);
         updateSourceHint();
         $("query").focus(); return;
@@ -2788,6 +3101,12 @@ const Explorer = (() => {
         const res=await post("stop",{id});
         await refresh(true);
         return res.message||"正在停止…";
+      }
+      case "candidatePage":return candidatePage(Number(v));
+      case "filterCandidates":return candidatePage();
+      case "continueScreen":{
+        await post("continue",{id,version:data.version});
+        return open(id,0,tab);
       }
       case "continue":{
         const res=await post("continue",{id,version:data.version});

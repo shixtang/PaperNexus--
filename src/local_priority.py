@@ -247,6 +247,11 @@ def _encoder(folder):
     return tokenizer, session
 
 
+def _encode_minilm(session, tokenizer, texts, np, dimensions=384):
+    from core.explore_embeddings import encode_minilm
+    return encode_minilm(session, tokenizer, texts, np, dimensions=dimensions)
+
+
 def semantic_matches(rows, topics_by_id):
     """Use only local files. Missing optional packages or model never block collection."""
     from utils.paths import resolve_against_root
@@ -265,13 +270,7 @@ def semantic_matches(rows, topics_by_id):
             tokenizer, session = _encoder(folder)
 
             def encode(texts):
-                batch = tokenizer.encode_batch(texts)
-                inputs = {"input_ids": np.asarray([x.ids for x in batch], dtype=np.int64),
-                          "attention_mask": np.asarray([x.attention_mask for x in batch], dtype=np.int64)}
-                vectors = session.run(None, inputs)[0]
-                if vectors.ndim != 2 or vectors.shape != (len(batch), 384) or not np.isfinite(vectors).all():
-                    raise ValueError("invalid pooled embeddings")
-                return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
+                return _encode_minilm(session, tokenizer, texts, np)
 
             index = {topic: i for i, topic in enumerate(topics)}
             matrix = np.vstack([encode(topics[i:i+24]) for i in range(0, len(topics), 24)])

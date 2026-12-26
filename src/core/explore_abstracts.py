@@ -75,10 +75,22 @@ def europe_pmc(dois):
     return out
 
 
-def enrich(db, paper, created):
+def preload(db, keys):
+    originals, translations = {}, {}
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i+500]
+        where = " WHERE key IN (" + ",".join("?" for _ in chunk) + ")"
+        for r in db.execute("SELECT * FROM explore_abstracts" + where, chunk):
+            originals[r["key"]] = r
+        for r in db.execute("SELECT * FROM explore_abstract_translations" + where, chunk):
+            translations[r["key"], r["digest"]] = r
+    return originals, translations
+
+
+def enrich(db, paper, created, *, preloaded=None):
     key = paper["key"]
     original = (paper.get("abstract") or "").strip()
-    cached = db.execute(
+    cached = preloaded[0].get(key) if preloaded is not None else db.execute(
         "SELECT * FROM explore_abstracts WHERE key=?", (key,)
     ).fetchone()
     if not original and cached:
@@ -96,7 +108,7 @@ def enrich(db, paper, created):
         )
         paper.setdefault("abstract_date", created)
         paper.setdefault("abstract_url", paper.get("url") or "")
-        t = db.execute(
+        t = preloaded[1].get((key, digest(original))) if preloaded is not None else db.execute(
             "SELECT * FROM explore_abstract_translations WHERE key=? AND digest=?",
             (key, digest(original)),
         ).fetchone()

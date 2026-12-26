@@ -35,12 +35,13 @@ setup(
         "dpd_resources": ["config_template.yaml"],
     },
     py_modules=["main", "web_server", "mcp_server", "processing", "local_priority"],
-    python_requires=">=3.9",
+    python_requires=">=3.10",
     install_requires=requirements,
     extras_require={
+        "embedding": ["sentence-transformers>=4.1", "transformers>=4.51", "torch>=2.2"],
         "priority": ["numpy>=1.24", "onnxruntime>=1.17", "tokenizers>=0.20"],
         # MCP 服务器（供 AI agent 调用文献工作台）；SDK 2.x 改了 API，锁定 1.x
-        # 当前 MCP SDK 测试/运行基线为 Python 3.10+；核心包仍支持 Python 3.9。
+        # 核心包与 MCP SDK 的运行基线均为 Python 3.10+。
         "mcp": ["mcp>=1.2,<2; python_version >= '3.10'"],
     },
     entry_points={

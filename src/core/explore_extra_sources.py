@@ -17,6 +17,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from integrations import arxiv, europepmc
+from core import explore_authors
 
 _PUBMED_SEARCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
 _PUBMED_FETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
@@ -87,7 +88,7 @@ def _clean_issns(issns) -> list[str]:
 def _paper(src: str, *, title: str, doi: str = "", journal: str = "", url: str = "",
            authors: str = "", abstract: str = "", year: int = 0, type_: str = "article",
            citations: int = 0, oa: bool = False, issns=None, pub_date: str = "",
-           date_source: str = "missing", keep_url: bool = False) -> dict:
+           date_source: str = "missing", keep_url: bool = False, author_items=None) -> dict:
     doi = _valid_doi(doi)
     title = (title or "").strip()
     if doi and not keep_url:
@@ -99,12 +100,17 @@ def _paper(src: str, *, title: str, doi: str = "", journal: str = "", url: str =
         citations = max(0, int(citations or 0))
     except (TypeError, ValueError):
         citations = 0
+    if isinstance(author_items, list) and author_items:
+        items = [dict(x) for x in author_items if isinstance(x, dict)]
+    else:
+        items = explore_authors.from_names(authors)
     paper = {
         "doi": doi,
         "title": title,
         "journal": journal or "",
         "url": url,
         "authors": authors or "",
+        "author_items": items,
         "abstract": abstract,
         "year": _year(year),
         "type": type_ if type_ in ("article", "review") else (type_ or ""),
@@ -207,8 +213,12 @@ def _pubmed_get_text(url: str, params: dict, *, label: str) -> str:
     return _pubmed_get(url, params, label=label, as_json=False)
 
 
-def _pubmed_query(text: str, start: int, end: int, kind: str, issns: list[str]) -> str:
-    parts = [f"({text.strip()})"]
+def _pubmed_query(text: str, start: int, end: int, kind: str, issns: list[str], author_query: str = "") -> str:
+    parts = []
+    if text.strip():
+        parts.append(f"({text.strip()})")
+    if author_query:
+        parts.append(f'"{author_query}"[Author]')
     if start or end:
         parts.append(f"{start or 1800}:{end or 3000}[dp]")
     if issns:
@@ -320,8 +330,8 @@ def _parse_pubmed_xml(text: str) -> list[dict]:
 
 
 def _search_pubmed(text: str, start: int, end: int, kind: str, offset: int, limit: int,
-                   issns: list[str]) -> tuple[list[dict], bool]:
-    term = _pubmed_query(text, start, end, kind, issns)
+                   issns: list[str], author_query: str = "") -> tuple[list[dict], bool]:
+    term = _pubmed_query(text, start, end, kind, issns, author_query)
     search_params = {
         "db": "pubmed",
         "term": term,
@@ -354,10 +364,14 @@ def _search_pubmed(text: str, start: int, end: int, kind: str, offset: int, limi
     return papers[:limit], has_more
 
 
-def _europepmc_query(text: str, start: int, end: int, kind: str, issns: list[str]) -> str:
+def _europepmc_query(text: str, start: int, end: int, kind: str, issns: list[str], author_query: str = "") -> str:
     cleaned = re.sub(r"[\r\n\t]+", " ", text).strip()
     escaped = cleaned.replace("\\", "\\\\").replace('"', '\\"')
-    parts = [f'TITLE_ABS:"{escaped}"']
+    parts = []
+    if escaped:
+        parts.append(f'TITLE_ABS:"{escaped}"')
+    if author_query:
+        parts.append(f'AUTH:"{author_query}"')
     if start or end:
         date_from = f"{start or 1800}-01-01"
         date_to = f"{end or 3000}-12-31"
@@ -489,8 +503,8 @@ def _europepmc_page(query: str, cursor: str, page_size: int, timeout=_TIMEOUT):
 
 
 def _search_europepmc(text: str, start: int, end: int, kind: str, offset: int, limit: int,
-                      issns: list[str], state=None, cursor=None) -> tuple[list[dict], bool]:
-    query = _europepmc_query(text, start, end, kind, issns)
+                      issns: list[str], state=None, cursor=None, author_query: str = "") -> tuple[list[dict], bool]:
+    query = _europepmc_query(text, start, end, kind, issns, author_query)
     explicit = _cursor_value(state, cursor)
     if explicit:
         raw_items, hit_count, next_cursor = _europepmc_page(query, explicit, limit)
@@ -544,9 +558,14 @@ def _search_europepmc(text: str, start: int, end: int, kind: str, offset: int, l
     return papers, has_more
 
 
-def _arxiv_query(text: str, start: int, end: int) -> str:
+def _arxiv_query(text: str, start: int, end: int, author_query: str = "") -> str:
     cleaned = re.sub(r'["\r\n\t]+', " ", text).strip()
-    query = f'all:"{cleaned}"'
+    parts = []
+    if cleaned:
+        parts.append(f'all:"{cleaned}"')
+    if author_query:
+        parts.append(f'au:"{author_query}"')
+    query = " AND ".join(parts) if parts else 'all:""'
     if start or end:
         date_from = f"{start or 1991}01010000"
         date_to = f"{end or 3000}12312359"
@@ -598,9 +617,9 @@ def _normalize_arxiv_entry(entry) -> dict | None:
 
 
 def _search_arxiv(text: str, start: int, end: int, kind: str, offset: int, limit: int,
-                  issns: list[str]) -> tuple[list[dict], bool]:
+                  issns: list[str], author_query: str = "") -> tuple[list[dict], bool]:
     params = {
-        "search_query": _arxiv_query(text, start, end),
+        "search_query": _arxiv_query(text, start, end, author_query),
         "start": offset,
         "max_results": limit + 1,
         "sortBy": "submittedDate",
@@ -644,7 +663,8 @@ def _search_arxiv(text: str, start: int, end: int, kind: str, offset: int, limit
 
 def search_page(src: str, text: str, *, start: int = 0, end: int = 0, kind: str = "",
                 offset: int = 0, limit: int = 50, issns=None, state=None, cursor=None,
-                api_key: str = "", inst_token: str = ""):
+                api_key: str = "", inst_token: str = "", author_query: str = "",
+                author_id: str = ""):
     """Search one source page, returning ``(papers, has_more)``.
 
     ``start``/``end`` are optional year bounds (0 means open).  ``issns`` is a
@@ -654,7 +674,11 @@ def search_page(src: str, text: str, *, start: int = 0, end: int = 0, kind: str 
     if src not in ("pubmed", "europepmc", "arxiv", "scopus"):
         raise ValueError("不支持的数据库")
     text = str(text or "").strip()
-    if not text:
+    author_query = " ".join(str(author_query or "").split()).strip()
+    clean_author = re.sub(r'[()"{}\[\]\\:*?]', " ", author_query)
+    clean_author = " ".join(clean_author.split()).strip()
+    author_id = re.sub(r"\D", "", str(author_id or ""))
+    if not text and not clean_author and not author_id:
         raise ValueError("请输入检索词")
     try:
         start = max(0, int(start or 0))
@@ -668,9 +692,10 @@ def search_page(src: str, text: str, *, start: int = 0, end: int = 0, kind: str 
     kind = kind if kind in ("", "article", "review") else ""
     issns = _clean_issns(issns)
     if src == "pubmed":
-        return _search_pubmed(text, start, end, kind, offset, limit, issns)
+        return _search_pubmed(text, start, end, kind, offset, limit, issns, clean_author)
     if src == "europepmc":
-        return _search_europepmc(text, start, end, kind, offset, limit, issns, state=state, cursor=cursor)
+        return _search_europepmc(text, start, end, kind, offset, limit, issns,
+                                 state=state, cursor=cursor, author_query=clean_author)
     if src == "scopus":
         from integrations import elsevier
 
@@ -685,5 +710,7 @@ def search_page(src: str, text: str, *, start: int = 0, end: int = 0, kind: str 
             offset=offset,
             limit=limit,
             cursor_state=state,
+            author_query=clean_author,
+            author_id=author_id,
         )
-    return _search_arxiv(text, start, end, kind, offset, limit, issns)
+    return _search_arxiv(text, start, end, kind, offset, limit, issns, clean_author)

@@ -130,6 +130,10 @@ def get_scheduler_timezone(config: dict) -> ZoneInfo:
 
 def _apply_env_overrides(cfg: dict) -> dict:
     """环境变量覆盖（适配 GitHub Actions Secrets），优先级高于配置文件。"""
+    for settings in (cfg.get("llm") or {}).values():
+        if isinstance(settings, dict) and str(settings.get("api_key") or "").strip() in {
+                "填入你的_DEEPSEEK_API_KEY", "填入你的_QWEN_API_KEY"}:
+            settings["api_key"] = ""
     # LLM API Key: 优先读取环境变量 DEEPSEEK_API_KEY / QWEN_API_KEY
     provider = cfg.get("llm", {}).get("provider", "deepseek")
     env_key_map = {"deepseek": "DEEPSEEK_API_KEY", "qwen": "QWEN_API_KEY"}
@@ -185,7 +189,7 @@ def load_config(path: str = "config/config.yaml") -> dict:
         cfg: dict = yaml.safe_load(f)
     cfg = resolve_config_paths(_apply_env_overrides(cfg))
     db_path = cfg.get("database", {}).get("path")
-    if db_path and db_path != ":memory:":
+    if db_path and db_path != ":memory:" and not (cfg.get("web") or {}).get("readonly"):
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     return cfg
 
@@ -196,7 +200,7 @@ def load_config_from_obj(cfg: dict) -> dict:
     return resolve_config_paths(_apply_env_overrides(copy.deepcopy(cfg)))
 
 
-def validate_config(config: dict) -> None:
+def validate_config(config: dict, *, require_llm=True) -> None:
     """启动前校验必填配置项，缺失时 raise ValueError。"""
     required_paths = [
         ("database", "path"),
@@ -214,7 +218,7 @@ def validate_config(config: dict) -> None:
     # 校验 LLM provider 配置
     provider = config["llm"]["provider"]
     provider_cfg = config.get("llm", {}).get(provider, {})
-    if not provider_cfg.get("api_key"):
+    if require_llm and not provider_cfg.get("api_key"):
         raise ValueError(
             f"LLM provider '{provider}' 缺少 api_key，"
             f"请在 config.yaml 或环境变量 {provider.upper()}_API_KEY 中配置"
@@ -301,7 +305,7 @@ class RunLock:
     进程崩溃时由操作系统自动释放，不产生死锁残留。
     """
 
-    def __init__(self, config: dict) -> None:
+    def __init__(self, config: dict, *, web=False) -> None:
         try:
             import fcntl
         except ImportError:  # Windows 使用 msvcrt 文件锁
@@ -309,7 +313,8 @@ class RunLock:
         self._fcntl_available = fcntl is not None
         db_path = resolve_against_root(config.get("database", {}).get("path", "data/db/chem_daily.db"))
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._lock_path = db_path.parent / ".pipeline.lock"
+        self._lock_path = (db_path.resolve().with_suffix(db_path.suffix + ".web.lock") if web
+                           else db_path.parent / ".pipeline.lock")
         self._handle: Optional[Any] = None
 
     def acquire(self) -> None:
@@ -358,34 +363,16 @@ class RunLock:
 
 
 def dedupe_batch(articles: list[dict]) -> list[dict]:
-    """批次内去重：同一 DOI/URL/标题只保留第一条。
-
-    同一文章常被多个订阅源同时收录，先在批次内去重再评分，
-    避免对同一篇文章重复调用 LLM 计费。
-    """
-    seen: set[str] = set()
-    unique: list[dict] = []
-    for a in articles:
-        doi = (a.get("doi") or "").strip()
-        url = (a.get("url") or "").strip()
-        title = (a.get("title") or "").strip()
-        # Register and check *every* key: the same paper often arrives twice with
-        # different DOIs (article DOI plus a figshare supplemental DOI), so
-        # keying on DOI alone lets identical titles through twice.
-        keys = []
-        if doi:
-            keys.append(f"doi:{doi.lower()}")
-        if url:
-            keys.append(f"url:{url}")
-        if title:
-            keys.append("title:" + " ".join(title.lower().split()))
-        if not keys:
-            continue
-        if any(key in seen for key in keys):
-            continue
-        seen.update(keys)
-        unique.append(a)
-    return unique
+    """Prefer a DOI-bearing record, retaining source associations for each identity."""
+    from core.paper_identity import groups
+    records = []
+    for group in groups(articles):
+        primary = next((a for a in group if a.get("doi")), group[0])
+        if len(group) > 1:
+            sources = [s for a in group for s in (a.get("_sources") or [a.get("discovered_via") or "rss"])]
+            primary = dict(primary, _sources=list(dict.fromkeys(sources)))
+        records.append(primary)
+    return records
 
 
 def _preview_cache_path(config: dict, date_str: str) -> Path:
@@ -406,25 +393,50 @@ def preview_collection(config: dict, date_str: str, *, refresh: bool = False) ->
     refresh=True 强制重新采集。
     """
     import sqlite3
-    from processing import (admission_decision, build_queue, discovered_metadata_updates,
+    from core.db import DEFAULT_QUEUE_ACTIVE
+    from core.paper_identity import ArticleIndex
+    from core import track_profiles
+    from processing import (admission_decision, build_score_plan, discovered_metadata_updates,
                             needs_abstract_rescore, scoring_candidates, validate_budget)
     cache_path = _preview_cache_path(config, date_str)
+    path = Path(config["database"]["path"]).resolve()
+
+    def cache_signature():
+        files = []
+        for file in (path, Path(str(path) + "-wal")):
+            try:
+                stat = file.stat()
+                if stat.st_size:
+                    files.append((stat.st_ino, stat.st_mtime_ns, stat.st_size))
+            except FileNotFoundError:
+                continue
+        # Never persist configuration values or credentials in the cache.
+        payload = json.dumps([str(path), files, config], sort_keys=True, default=str)
+        return hashlib.sha256(payload.encode()).hexdigest()
+
+    signature = cache_signature()
     if not refresh:
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("date") == date_str and isinstance(cached.get("result"), dict):
+            if (cached.get("signature") == signature and cached.get("date") == date_str
+                    and isinstance(cached.get("result"), dict)):
                 return {**cached["result"], "cached": True,
                         "cached_at": cached.get("created_at")}
         except (OSError, ValueError):
             pass
     config = copy.deepcopy(config)
     config["_run_date"] = date_str
-    path = Path(config["database"]["path"]).resolve()
     from contextlib import closing
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         journals = [dict(r) for r in conn.execute("SELECT * FROM journals WHERE enabled=1 ORDER BY id")]
-        existing = [dict(r) for r in conn.execute("SELECT * FROM articles")]
+        existing = [dict(r) for r in conn.execute(f"""
+            SELECT id,doi,title,url,journal,pub_date,abstract,created_at,queued_at,processing_status,
+                   score_basis,score_model,score_status,score_error,processed,discovered_via,date_source,
+                   ({DEFAULT_QUEUE_ACTIVE}) AS queue_active
+            FROM articles ORDER BY COALESCE(queued_at,created_at),id""")]
+        profiles = conn.execute("SELECT id FROM track_profiles WHERE enabled=1 ORDER BY id")
+        profile_queues = [track_profiles.pending_rows(conn, r[0], config) for r in profiles]
     config["journals"] = journals
     fetcher = JournalFetcher(config)
     try:
@@ -444,28 +456,18 @@ def preview_collection(config: dict, date_str: str, *, refresh: bool = False) ->
             result_item["name"] = source.get("name") or source.get("rss") or ""
     unique = dedupe_batch(raw)
     result["cross_source_duplicates"] = len(raw) - len(unique)
-    known = dedupe_batch(existing)
-    dois = {a.get("doi") for a in known if a.get("doi")}
-    urls = {a.get("url") for a in known if a.get("url")}
-    titles = {" ".join(str(a.get("title") or "").lower().split()) for a in known}
-    by_doi = {str(a["doi"]).strip().lower(): a for a in existing if a.get("doi")}
-    by_url = {a["url"]: a for a in existing if a.get("url")}
+    known = ArticleIndex(existing)
     for discovery in raw:
-        doi = str(discovery.get("doi") or "").strip().lower()
-        current = by_doi.get(doi) or by_url.get(discovery.get("url"))
+        current, _ = known.match(discovery, title=False)
         if current is not None:
-            current_doi = str(current.get("doi") or "").strip().lower()
-            if doi and current_doi and doi != current_doi:
-                continue
             candidate = {**discovery, "_admission": admission_decision(discovery, date_str, config)}
             current.update(discovered_metadata_updates(current, candidate))
-    pending = scoring_candidates(existing, date_str, config)
+    pending = scoring_candidates((r for r in existing if r["queue_active"]), date_str, config)
     for index, a in enumerate(unique, 1):
         decision = admission_decision(a, date_str, config)
         if decision["decision"] != "eligible":
             result[decision["decision"]] += 1
-        title = " ".join(str(a.get("title") or "").lower().split())
-        if (a.get("doi") and a["doi"] in dois) or (a.get("url") and a["url"] in urls) or (title and title in titles):
+        if known.match(a)[0]:
             result["already_in_db"] += 1
             continue
         if decision["decision"] == "eligible":
@@ -473,9 +475,12 @@ def preview_collection(config: dict, date_str: str, *, refresh: bool = False) ->
             pending.append({**a, "id": -index, "processing_status": "eligible"})
         else:
             result["new_quarantined"] += 1
-    selected = build_queue(pending, config, validate_budget(config))
-    result.update(score_queue_total=len(pending), score_planned=len(selected),
-                  score_deferred=len(pending) - len(selected),
+    entries, total = build_score_plan(pending, profile_queues, budget=validate_budget(config),
+                                      config=config, run_date=date_str, use_vectors=False,
+                                      new_ids={r["id"] for r in pending if r["id"] < 0})
+    selected = [e["article"] for e in entries]
+    result.update(score_queue_total=total, score_planned=len(selected),
+                  score_deferred=total - len(selected),
                   rescore_queued=sum(needs_abstract_rescore(row) for row in pending),
                   rescore_selected=sum(needs_abstract_rescore(row) for row in selected))
     # Truncation is normal (we keep the newest N), so only real failures block
@@ -488,7 +493,7 @@ def preview_collection(config: dict, date_str: str, *, refresh: bool = False) ->
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(json.dumps(
                 {"date": date_str, "created_at": datetime.now().isoformat(timespec="seconds"),
-                 "result": result}, ensure_ascii=False), encoding="utf-8")
+                 "signature": signature, "result": result}, ensure_ascii=False), encoding="utf-8")
         except OSError as exc:
             logger.debug("写入预览缓存失败: %s", exc)
     return result
@@ -569,6 +574,7 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
         raise
 
     if own_task:
+        db.mark_interrupted_tasks(cli_only=True)
         db.task_start(task_id, trigger="cli", mode="default", date_str=date_str)
 
     def progress(stage: str) -> None:
@@ -590,6 +596,11 @@ def run_once(config: dict, date_str: Optional[str] = None, task_id: Optional[str
                 tracking_box["articles"], tracking_box["meta"] = collect_tracking_articles(config, db)
             except Exception as exc:  # noqa: BLE001 - 追踪失败不阻断日常流水线
                 tracking_box["error"] = str(exc)
+            finally:
+                # Worker threads own a thread-local SQLite connection; close it
+                # here so file handles are not left open after the run.
+                if db.db_path != ":memory:":
+                    db.close()
 
         # Tracking hits the same throttled APIs, so run it alongside collection
         # instead of serializing it after; a stuck tracker must not block Step 1.
@@ -1476,6 +1487,8 @@ def main():
     parser.add_argument("--refresh", action="store_true",
                         help="忽略当日预览缓存，强制重新采集（与 --collect-preview 同用）")
     args = parser.parse_args()
+    if args.weekly and (args.trial or args.collect_preview):
+        parser.error("周报仅支持正式运行，不能与预览或试运行组合")
     if args.dry_run and not (args.import_sources or args.export_sources):
         parser.error("--dry-run 必须与 --import-sources 或 --export-sources 配合；采集预览使用 --collect-preview")
     setup_logging(args.config)
@@ -1559,19 +1572,6 @@ def main():
                          ensure_ascii=False, indent=2))
         return
     validate_config(config)
-
-    # 查询/发布已有文献不拥有其他进程的流水线任务，不修改其 running 状态。
-    if not (args.digest_dry_run or args.digest or args.push_only or args.backup):
-        try:
-            _db = Database(config["database"]["path"])
-            try:
-                n = _db.mark_interrupted_tasks()
-                if n:
-                    logger.info(f"已将 {n} 个遗留运行中的任务标记为 interrupted")
-            finally:
-                _db.close()
-        except Exception as e:
-            logger.warning(f"初始化任务记录失败: {e}")
 
     if args.push_only:
         result = push_only(config, args.push_only)

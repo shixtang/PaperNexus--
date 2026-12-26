@@ -7,12 +7,14 @@ import logging
 import re
 import sqlite3
 import threading
+import inspect
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 
 from core import author_search, explore_abstracts, explore_ai, explore_read, explore_intent, explore_search, explore_scope, explore_agent, explore_translations, explore_identity
 from utils.explore_ranks import annotate, name_key, ranks, scu_ranks
-from core.db import _compute_title_hash
+from core import explore_candidates, explore_prescreen
+from core.db import open_database, article_index
 from core.library_membership import promote
 
 log = logging.getLogger(__name__)
@@ -141,6 +143,13 @@ def params_for(data, *, validate_adaptive=True):
         raise ValueError("智能体模式仅支持一句话找文献")
     if agent and raw_author_id:
         raise ValueError("作者直达检索无需智能体，请关闭智能体模式")
+    options = {name: data.get(name, False) for name in ("local_embedding", "openalex_semantic")}
+    if any(type(v) is not bool for v in options.values()):
+        raise ValueError("初筛选项必须为布尔值")
+    if not agent and any(options.values()):
+        raise ValueError("初筛增强仅支持智能体主题探索")
+    if options["openalex_semantic"] and "openalex" not in sources:
+        raise ValueError("在线语义检索需要选中 OpenAlex")
     prefer_recent = data.get("prefer_recent", False)
     if type(prefer_recent) is not bool:
         raise ValueError("prefer_recent 参数必须为布尔值")
@@ -239,6 +248,12 @@ def params_for(data, *, validate_adaptive=True):
         type=kind,
         use_ai=mode == "sentence" or (mode == "research" and data.get("use_ai") is True),
     )
+    if agent:
+        from core.explore_embeddings import MODEL, MODELS
+        model = data.get("embedding_model", MODEL)
+        if model not in MODELS:
+            raise ValueError("请选择支持的本地模型")
+        result.update(options, embedding_model=model)
     if plan is not None:
         result["adaptive_plan"] = plan
     if (
@@ -260,18 +275,71 @@ def params_for(data, *, validate_adaptive=True):
 
 
 def article_row(db, p):
-    if p.get("doi"):
-        row = db.execute(
-            "SELECT id,zotero_key,title_zh,in_library,library_removed_at FROM articles WHERE doi=? COLLATE NOCASE",
-            (p["doi"],),
-        ).fetchone()
-        if row:
-            return row
-    return db.execute(
-        """SELECT id,zotero_key,title_zh,in_library,library_removed_at FROM articles WHERE title_hash=?
-                      AND (coalesce(doi,'')='' OR ?='')""",
-        (_compute_title_hash(p["title"]), p.get("doi") or ""),
-    ).fetchone()
+    return article_index(db, [p]).match(p)[0]
+
+
+def _topic(item, seed):
+    return " ".join(filter(None, [item.get("query"), item.get("focus"), (seed or {}).get("title")]))
+
+
+def _score_input(p, query):
+    return explore_abstracts.digest(dump([query, p.get("title"), p.get("doi"), p.get("year"),
+                                          (p.get("abstract") or "").strip()]))
+
+
+def _related_hits(db, keys, eid):
+    titles, others = {}, {}
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i+500]
+        marks = ",".join("?" for _ in chunk)
+        for r in db.execute(
+            f"""SELECT key,json_extract(paper,'$.title'),ai FROM explore_hits
+                WHERE key IN ({marks}) AND ai!='{{}}' AND length(json_extract(ai,'$.title_zh'))>0
+                ORDER BY rowid DESC""", chunk
+        ):
+            titles.setdefault((r[0], r[1]), json.loads(r[2]))
+        for key, name in db.execute(
+            f"""SELECT DISTINCT h.key,e.name FROM explorations e JOIN explore_hits h ON e.id=h.eid
+                WHERE h.key IN ({marks}) AND h.eid!=? ORDER BY h.eid""", [*chunk, eid]
+        ):
+            others.setdefault(key, []).append(name)
+    return titles, others
+
+
+def _insert_hits(db, eid, version, papers, query):
+    keys = list(papers)
+    previous = {}
+    for i in range(0, len(keys), 500):
+        chunk = keys[i:i+500]
+        marks = ",".join("?" for _ in chunk)
+        for key, ai in db.execute(
+            f"""SELECT key,ai FROM explore_hits WHERE eid=? AND key IN ({marks})
+                AND ai!='{{}}' ORDER BY version DESC""", [eid, *chunk]
+        ):
+            previous.setdefault(key, json.loads(ai))
+    originals, _ = explore_abstracts.preload(db, list(previous))
+    for key, p in papers.items():
+        ai = previous.get(key, {})
+        evidence = p
+        if not p.get("abstract") and key in originals:
+            evidence = dict(p, abstract=originals[key]["original"])
+        # Legacy results without an input signature stay with their original version.
+        if ai.get("_score_input") != _score_input(evidence, query):
+            ai = {}
+        db.execute("INSERT INTO explore_hits VALUES(?,?,?,?,?,?)",
+                   (eid, version, key, p["rank"], dump(p), dump(ai)))
+
+
+def _invoke_search(fn, *args, **kwargs):
+    """Adapt optional progress hooks before starting a potentially expensive call."""
+    target = getattr(fn, "side_effect", None)
+    sig = inspect.signature(target if callable(target) else fn)
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        for key in ("cancel", "progress_cb"):
+            if key not in sig.parameters:
+                kwargs.pop(key, None)
+    sig.bind(*args, **kwargs)
+    return fn(*args, **kwargs)
 
 
 class Explorer:
@@ -285,18 +353,30 @@ class Explorer:
         self.abstracts = explore_abstracts.AbstractJobs(self)
         self.readings = explore_read.ReadJobs(self)
         self.translations = explore_translations.TranslationJobs(self)
+        self.readonly = bool((ctx.config.get("web") or {}).get("readonly"))
+        if self.readonly:
+            with self.connection() as db:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if not {"explorations", "explore_candidates", "explore_recall_state",
+                        "explore_translations", "explore_readings"} <= tables:
+                    raise ValueError("只读模式缺少探索表，请先以可写模式升级数据库")
+            return
         with self.connection() as db:
             if db.execute(
                 """SELECT count(*) FROM sqlite_master
-                   WHERE name IN ('explore_readings','explore_translations','explore_article_doi_nocase')"""
-            ).fetchone()[0] < 3:
+                   WHERE name IN ('explore_readings','explore_translations','explore_article_doi_nocase',
+                    'explore_candidates','explore_recall_state')"""
+            ).fetchone()[0] < 5:
                 ctx.db._backup_before_migration(db)
             db.executescript(
                 SCHEMA
+                + explore_candidates.SCHEMA
                 + explore_abstracts.SCHEMA
                 + explore_read.SCHEMA
                 + explore_translations.SCHEMA
             )
+            if not getattr(ctx, "recover", True):
+                return
             db.execute("""UPDATE explorations SET status='error',error='服务重启，请重新检索'
                        WHERE status='running'""")
             db.execute(
@@ -306,7 +386,7 @@ class Explorer:
 
     @contextmanager
     def connection(self):
-        with closing(sqlite3.connect(self.ctx.db_path, timeout=10)) as db:
+        with closing(open_database(self.ctx.db_path, readonly=self.readonly, timeout=10)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             with db:
@@ -382,6 +462,11 @@ class Explorer:
                     )
             return {"items": hits}
 
+    def candidate_page(self, eid, version, **filters):
+        with self.connection() as db:
+            db.execute("BEGIN")
+            return explore_candidates.page(db, eid, version, **filters)
+
     def read(self, eid=0, version=0):
         from integrations import elsevier
 
@@ -399,7 +484,9 @@ class Explorer:
                         """SELECT count(CASE WHEN a.in_library=1 AND a.library_removed_at IS NULL THEN 1 END),
                                count(nullif(a.zotero_key,'')) FROM explore_hits h
                         JOIN articles a ON a.doi=h.key COLLATE NOCASE OR
-                          (substr(h.key,1,6)='title:' AND a.title_hash=substr(h.key,7))
+                          (substr(h.key,1,6)='title:' AND a.id=(
+                              SELECT min(x.id) FROM articles x WHERE x.title_hash=substr(h.key,7)
+                              HAVING count(*)=1))
                         WHERE h.eid=? AND h.version=?""",
                         (it["id"], it["version"]),
                     ).fetchone()
@@ -409,6 +496,7 @@ class Explorer:
                     items=items,
                     model=model,
                     scopus_available=scopus_available,
+                    prescreen_available=True,
                     translation_jobs=self.translations.list_all(db),
                 )
             item = self.item(db, eid)
@@ -417,6 +505,7 @@ class Explorer:
                 item=item,
                 model=model,
                 scopus_available=scopus_available,
+                prescreen_available=True,
                 version=version,
                 papers=[],
                 answers=[],
@@ -465,48 +554,39 @@ class Explorer:
                 for k in (m["name"], m["full_name"])
                 if k
             }
-            for r in db.execute(
-                "SELECT * FROM explore_hits WHERE eid=? AND version=? ORDER BY rank",
+            hits = [(json.loads(r["paper"]), json.loads(r["ai"])) for r in db.execute(
+                "SELECT paper,ai FROM explore_hits WHERE eid=? AND version=? ORDER BY rank",
                 (eid, version),
-            ):
-                p = {**json.loads(r["paper"]), **json.loads(r["ai"])}
+            )]
+            keys = [p["key"] for p, _ in hits]
+            saved = article_index(db, [p for p, _ in hits])
+            titles, others = _related_hits(db, keys, eid)
+            abstracts = explore_abstracts.preload(db, keys)
+            query = _topic(item, result.get("seed"))
+            for p, ai in hits:
+                explore_abstracts.enrich(db, p, version_created, preloaded=abstracts)
+                signature = ai.pop("_score_input", None)
+                if signature and signature != _score_input(p, query):
+                    ai = {k: v for k, v in ai.items() if k in ("title_zh", "title_time", "title_model")}
+                p.update(ai)
                 warning = explore_identity.identity_warning(p)
                 if warning:
                     p["identity_warning"] = warning
                 else:
                     p.pop("identity_warning", None)
-                a = article_row(db, p)
-                if not p.get("title_zh") and a and a["title_zh"]:
+                a, _ = saved.match(p)
+                if not p.get("title_zh") and a and a["title"] == p["title"] and a["title_zh"]:
                     p.update(title_zh=a["title_zh"], title_model="本地文献库")
-                if not p.get("title_zh"):
-                    cached = db.execute(
-                        """SELECT ai FROM explore_hits
-                        WHERE key=? AND ai!='{}' AND json_extract(paper,'$.title')=?
-                        AND length(json_extract(ai,'$.title_zh'))>0 ORDER BY rowid DESC LIMIT 1""",
-                        (p["key"], p["title"]),
-                    ).fetchone()
-                    if cached:
-                        saved = json.loads(cached[0])
-                        p.update(
-                            title_zh=saved["title_zh"],
-                            title_model=saved.get("title_model") or saved.get("model"),
-                        )
+                cached = titles.get((p["key"], p["title"]))
+                if not p.get("title_zh") and cached:
+                    p.update(title_zh=cached["title_zh"],
+                             title_model=cached.get("title_model") or cached.get("model"))
                 in_library = bool(a and a["in_library"] and a["library_removed_at"] is None)
                 p.update(
-                    saved=in_library,
-                    article_id=a[0] if in_library else None,
-                    zotero=bool(a and a[1]),
-                    zotero_key=a[1] if a else None,
+                    saved=in_library, article_id=a["id"] if in_library else None,
+                    zotero=bool(a and a["zotero_key"]), zotero_key=a["zotero_key"] if a else None,
+                    others=others.get(p["key"], []),
                 )
-                p["others"] = [
-                    other[0]
-                    for other in db.execute(
-                        """SELECT DISTINCT e.name FROM
-                    explorations e JOIN explore_hits h ON e.id=h.eid WHERE h.key=? AND h.eid!=?""",
-                        (p["key"], eid),
-                    )
-                ]
-                explore_abstracts.enrich(db, p, version_created)
                 annotate(p, index, metrics, scu)
                 result["papers"].append(p)
             return result
@@ -633,7 +713,12 @@ class Explorer:
                 if not vrow:
                     raise ValueError("该检索版本不存在")
                 info = json.loads(vrow["info"] or "{}")
-                if not info.get("has_more") or not info.get("pagination"):
+                if old.get("agent"):
+                    if target_ver != old["version"]:
+                        raise ValueError("请从最新版本继续初筛")
+                    if not info.get("prescreen", {}).get("has_more"):
+                        raise ValueError("此版本没有可继续的初筛路径")
+                elif not info.get("has_more") or not info.get("pagination"):
                     raise ValueError("当前版本已拉取完毕，没有更多来源结果")
                 db.execute(
                     "UPDATE explorations SET status='running',error='' WHERE id=?",
@@ -700,6 +785,17 @@ class Explorer:
             if rule and not author_id:
                 explore_intent.prepare(params, rule)
             params["db_path"] = self.ctx.db_path
+            if params.get("agent"):
+                if not prev_info.get("intent"):
+                    raise ValueError("缺少原始检索计划")
+                with self.connection() as db:
+                    previous = explore_candidates.restore(db, eid, version, prev_info)
+                self._update_stage(eid, "正在续取候选并重新初筛，不调用判读模型…")
+                snapshot = explore_agent.continue_prescreen(
+                    params, prev_info["intent"], previous, cancel=cancel,
+                    progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m))
+                self._save_continuation(eid, version, prev_info, snapshot, cancel)
+                return
             if pause_every_override is not None:
                 params["pause_every"] = max(0, int(pause_every_override))
             elif not params.get("pause_every"):
@@ -708,7 +804,7 @@ class Explorer:
                 params["pause_seconds"] = 120
             with self.connection() as db:
                 existing_rows = db.execute(
-                    "SELECT key, rank FROM explore_hits WHERE eid=? AND version=?",
+                    "SELECT key,rank,paper FROM explore_hits WHERE eid=? AND version=?",
                     (eid, version),
                 ).fetchall()
                 existing_keys = {r["key"] for r in existing_rows}
@@ -738,23 +834,22 @@ class Explorer:
                 if rule:
                     explore_intent.screen(result, rule, self.ctx.db_path)
             new_papers = {}
+            incoming = result.get("papers") or []
+            old_papers = [json.loads(r["paper"]) for r in existing_rows]
+            aliases = explore_prescreen.title_aliases([*old_papers, *incoming])
+            known = {aliases.get(k, k) for k in existing_keys}
             next_rank = max_rank
-            for p in result.get("papers") or []:
+            for p in incoming:
                 if explore_identity.excluded(p):
                     continue
-                key = (p.get("doi") or "").lower().strip() or "title:" + _compute_title_hash(p["title"])
-                if key in existing_keys or key in new_papers:
+                key = explore_prescreen.candidate_key(p)
+                if aliases.get(key, key) in known or key in new_papers:
                     continue
                 next_rank += 1
                 new_papers[key] = dict(p, key=key, rank=next_rank, new=True)
             with self.connection() as db:
                 db.execute("BEGIN IMMEDIATE")
-                for k, p in new_papers.items():
-                    db.execute(
-                        """INSERT INTO explore_hits VALUES(?,?,?,?,?,coalesce((SELECT ai
-                        FROM explore_hits WHERE eid=? AND key=? AND ai!='{}' ORDER BY version DESC LIMIT 1),'{}'))""",
-                        (eid, version, k, p["rank"], dump(p), eid, k),
-                    )
+                _insert_hits(db, eid, version, new_papers, _topic(self.item(db, eid), prev_info.get("seed")))
                 # Re-rank merged hits by relevance score unless Q&A / readings already cite existing ranks.
                 has_citations = bool(
                     db.execute(
@@ -831,6 +926,22 @@ class Explorer:
         finally:
             self._end_run(eid)
             self.slots.release()
+
+    def _save_continuation(self, eid, version, info, snapshot, cancel):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if cancel.is_set() or self.item(db, eid)["version"] != version:
+                raise ValueError("续查已取消或版本已变化，原版本未改变")
+            new_version = version + 1
+            info = dict(info, prescreen=explore_candidates.summary(snapshot), total=snapshot["eligible"])
+            db.execute("""INSERT INTO explore_versions
+                        SELECT eid,?,?,count,0,? FROM explore_versions WHERE eid=? AND version=?""",
+                       (new_version, stamp(), dump(info), eid, version))
+            db.execute("""INSERT INTO explore_hits SELECT eid,?,key,rank,json_set(paper,'$.new',json('false')),ai
+                        FROM explore_hits WHERE eid=? AND version=?""", (new_version, eid, version))
+            explore_candidates.save(db, eid, new_version, snapshot)
+            db.execute("UPDATE explorations SET version=?,status='ready',updated=?,error='' WHERE id=?",
+                       (new_version, stamp(), eid))
 
     def run(self, item, config, automatic):
         eid = item["id"]
@@ -963,30 +1074,16 @@ class Explorer:
                 if agent:
                     first_run = int(item.get("version") or 0) == 0
                     planned = planned_now or first_run
-                    try:
-                        result = explore_agent.run(
-                            params,
-                            rule,
-                            config,
-                            self.ctx.db_path,
-                            planned=planned,
-                            cancel=cancel,
-                            progress_cb=lambda msg, u=None: self._update_stage(eid, msg, u),
-                        )
-                    except TypeError:
-                        result = explore_agent.run(
-                            params, rule, config, self.ctx.db_path, planned=planned
-                        )
+                    result = _invoke_search(
+                        explore_agent.run, params, rule, config, self.ctx.db_path,
+                        planned=planned, cancel=cancel,
+                        progress_cb=lambda msg, u=None: self._update_stage(eid, msg, u),
+                    )
                 else:
-                    try:
-                        result = explore_search.search(
-                            params,
-                            cancel=cancel,
-                            progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
-                        )
-                    except TypeError:
-                        # 兼容测试里用单参 lambda/mock 替换 explore_search.search 的情况
-                        result = explore_search.search(params)
+                    result = _invoke_search(
+                        explore_search.search, params, cancel=cancel,
+                        progress_cb=lambda f, u, s, m: self._update_progress(eid, f, u, s, m),
+                    )
                     if rule:
                         explore_intent.screen(result, rule, self.ctx.db_path)
                 if isinstance(rule, dict):
@@ -1014,9 +1111,7 @@ class Explorer:
                 for p in result["papers"]:
                     if explore_identity.excluded(p):
                         continue
-                    key = (
-                        p.get("doi") or ""
-                    ).lower().strip() or "title:" + _compute_title_hash(p["title"])
+                    key = explore_prescreen.candidate_key(p)
                     if key not in papers:
                         papers[key] = dict(
                             p, key=key, rank=len(papers) + 1, new=key not in previous
@@ -1027,18 +1122,17 @@ class Explorer:
                               "pagination", "has_more", "paused_reason")
                     if k in result
                 }
+                if "prescreen" in result:
+                    info["prescreen"] = explore_candidates.summary(result["prescreen"])
                 info.setdefault("total", len(papers))
                 added = len(set(papers) - previous)
                 db.execute(
                     "INSERT INTO explore_versions VALUES(?,?,?,?,?,?)",
                     (eid, version, stamp(), len(papers), added, dump(info)),
                 )
-                for k, p in papers.items():
-                    db.execute(
-                        """INSERT INTO explore_hits VALUES(?,?,?,?,?,coalesce((SELECT ai
-                        FROM explore_hits WHERE eid=? AND key=? AND ai!='{}' ORDER BY version DESC LIMIT 1),'{}'))""",
-                        (eid, version, k, p["rank"], dump(p), eid, k),
-                    )
+                if "prescreen" in result:
+                    explore_candidates.save(db, eid, version, result["prescreen"])
+                _insert_hits(db, eid, version, papers, _topic(current, result.get("seed")))
                 db.execute(
                     """UPDATE explorations SET version=?,status='ready',updated=?,due=?,keywords=?
                             WHERE id=?""",
@@ -1102,6 +1196,16 @@ class Explorer:
             if action == "cancelTranslation":
                 return self.translations.cancel(data)
             return self.translations.retry(data, config)
+        if action in ("downloadEmbedding", "cancelEmbedding"):
+            from core import explore_embeddings
+            model = data.get("model")
+            if action == "downloadEmbedding":
+                return explore_embeddings.start_download(model)
+            return explore_embeddings.cancel_download(model)
+        if action == "clearEmbeddingCache":
+            from core import explore_embeddings
+            explore_embeddings.clear_cache()
+            return dict(ok=True, message="已清理本地探索向量缓存")
         if action == "adaptive_plan":
             query = data.get("query")
             if not isinstance(query, str) or not query.strip() or len(query.strip()) > 3000:
@@ -1266,16 +1370,7 @@ class Explorer:
         if action == "translateAbstract":
             return explore_abstracts.translate(self.connection, config, papers)
         item = details["item"]
-        query = " ".join(
-            filter(
-                None,
-                [
-                    item["query"],
-                    item["focus"],
-                    (details.get("seed") or {}).get("title"),
-                ],
-            )
-        )
+        query = _topic(item, details.get("seed"))
         if action == "ask":
             question = str(data.get("question") or "").strip()
             if not 1 <= len(question) <= 3000:
@@ -1340,6 +1435,7 @@ class Explorer:
                     raise ValueError("评分结果数量与输入论文不一致")
                 for p, r in zip(papers, results):
                     if not r.get("error"):
+                        r = dict(r, _score_input=_score_input(p, query))
                         if p.get("title_zh"):
                             r.update(
                                 title_zh=p["title_zh"],
@@ -1364,16 +1460,17 @@ class Explorer:
                 with self.connection() as db:
                     existing = article_row(db, p)
                     if existing:
-                        added += promote(db, [existing[0]])
+                        added += promote(db, [existing["id"]])
                 if existing:
-                    p.update(article_id=existing[0], zotero_key=existing[1])
+                    p.update(article_id=existing["id"], zotero_key=existing["zotero_key"])
                 else:
                     aid = self.ctx.db.save_manual_article(
                         dict(
                             p,
                             pub_date=str(p.get("year") or ""),
                             relevance=p.get("ai_score", p["score"]),
-                        )
+                        ),
+                        score_origin="explore_ai" if "ai_score" in p else "explore_search",
                     )
                     if not aid:
                         raise ValueError(f"已新增 {added} 篇，部分记录冲突，请刷新核对")

@@ -1,4 +1,5 @@
 """路径契约回归；配置、数据库和日志写入均隔离到临时目录。"""
+from contextlib import closing
 import copy
 import os
 from pathlib import Path
@@ -191,7 +192,7 @@ class TestDataRoot(unittest.TestCase):
             self.assertEqual(Notifier(loaded).output_dir, Path(tmp) / "data/output")
             backup = Path(main.backup_database(cfg))
             self.assertEqual(backup.parent, Path(tmp) / "data/backups")
-            with sqlite3.connect(backup) as conn:
+            with closing(sqlite3.connect(backup)) as conn, conn:
                 self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             cfg["backup"] = {"directory": "saved"}
             self.assertEqual(Path(main.backup_database(cfg)).parent, Path(tmp) / "saved")
@@ -204,21 +205,20 @@ class TestDataRoot(unittest.TestCase):
         import main
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            source = sqlite3.connect(root / "live.db")
-            self.addCleanup(source.close)
-            source.execute("PRAGMA journal_mode=WAL")
-            source.execute("CREATE TABLE proof(value TEXT)")
-            source.execute("INSERT INTO proof VALUES ('committed WAL content')")
-            source.commit()
-            config = {"database": {"path": str(root / "live.db")},
-                      "backup": {"directory": str(root / "backups")}}
-            path = main.backup_database(config)
-            backup = sqlite3.connect(path)
-            try:
-                self.assertEqual(backup.execute("SELECT value FROM proof").fetchone()[0],
-                                 "committed WAL content")
-            finally:
-                backup.close()
+            with closing(sqlite3.connect(root / "live.db")) as source:
+                source.execute("PRAGMA journal_mode=WAL")
+                source.execute("CREATE TABLE proof(value TEXT)")
+                source.execute("INSERT INTO proof VALUES ('committed WAL content')")
+                source.commit()
+                config = {"database": {"path": str(root / "live.db")},
+                          "backup": {"directory": str(root / "backups")}}
+                path = main.backup_database(config)
+                backup = sqlite3.connect(path)
+                try:
+                    self.assertEqual(backup.execute("SELECT value FROM proof").fetchone()[0],
+                                     "committed WAL content")
+                finally:
+                    backup.close()
 
     def test_cli_init_writes_only_to_explicit_data_root(self):
         with tempfile.TemporaryDirectory() as tmp:

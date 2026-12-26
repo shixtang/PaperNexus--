@@ -370,7 +370,7 @@ def _profile_direction(profile, row):
     }
 
 
-def build_score_plan(default_rows, profile_queues, *, budget, config, run_date, new_ids):
+def build_score_plan(default_rows, profile_queues, *, budget, config, run_date, new_ids, use_vectors=True):
     """Select unique papers once, preserving each direction's eligibility and revision."""
     articles = {row["id"]: row for row in default_rows}
     directions = defaultdict(list)
@@ -386,5 +386,5 @@ def build_score_plan(default_rows, profile_queues, *, budget, config, run_date, 
         for aid, items in directions.items()
     }
     selected = build_queue(articles.values(), config, budget, run_date=run_date,
-                           new_ids=new_ids, topics_by_id=topics_by_id, use_vectors=True)
+                           new_ids=new_ids, topics_by_id=topics_by_id, use_vectors=use_vectors)
     return [{"article": row, "directions": directions[row["id"]]} for row in selected], len(articles)

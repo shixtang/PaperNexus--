@@ -137,6 +137,7 @@ class BatchTranslateEndpointTests(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.ctx = web_server.WebContext(config_path=_make_config(self._tmp.name))
+        self.addCleanup(self.ctx.db.close)
         self.ids = self.ctx.db.save_articles_batch([
             {
                 "doi": f"10.1234/t{i}",

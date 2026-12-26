@@ -63,6 +63,88 @@ class ExplorerTest(unittest.TestCase):
             time.sleep(0.02)
         self.fail("search stalled")
 
+    def test_detail_lookup_batches_preserve_rank_titles_and_links(self):
+        from contextlib import contextmanager
+        self.search.return_value = {"papers": [dict(self.paper, doi=f"10.1234/{i}", title=f"Test paper {i}")
+                                               for i in range(510)]}
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        ex = self.ctx.explorer
+        real = ex.connection
+        statements = []
+
+        @contextmanager
+        def counted():
+            with real() as db:
+                db.set_trace_callback(lambda sql: statements.append(sql.split()[0].upper()))
+                yield db
+
+        with patch.object(ex, "connection", counted):
+            rows = ex.read(eid)["papers"]
+        self.assertEqual([(p["rank"], p["key"]) for p in rows], [(i+1, f"10.1234/{i}") for i in range(510)])
+        self.assertLess(statements.count("SELECT"), 40)
+
+    def test_rejected_post_with_delayed_body_returns_status_without_dispatch(self):
+        from http.client import HTTPConnection
+        from urllib.parse import urlsplit
+
+        endpoint = urlsplit(self.url)
+        with patch.object(self.ctx.explorer, "post") as dispatch:
+            for readonly, expected in [(False, 401), (True, 403)]:
+                self.ctx.config["web"]["readonly"] = readonly
+                conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=3)
+                try:
+                    conn.putrequest("POST", endpoint.path)
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", "2")
+                    conn.endheaders()
+                    with conn.sock.dup() as writer:
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, expected)
+                        writer.sendall(b"{}")
+                        self.assertIn("error", json.loads(response.read()))
+                finally:
+                    conn.close()
+            dispatch.assert_not_called()
+
+    def test_internal_typeerror_does_not_repeat_a_search(self):
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        self.search.reset_mock()
+        self.search.side_effect = TypeError("inside search")
+        self.post("update", id=eid)
+        result = self.get(id=eid)
+        self.search.assert_called_once()
+        self.assertEqual(result["item"]["status"], "error")
+        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["papers"][0]["title"], "Test")
+
+    def test_scores_follow_the_evidence_and_preserve_provenance(self):
+        eid = self.post("create", mode="keyword", query="test")["id"]
+        self.get(id=eid)
+        selection = dict(id=eid, version=1, keys=[self.paper["doi"]])
+        with patch("core.explore_ai.score", return_value=[dict(ai_score=9, model="fake", title_zh="旧译名",
+                                                              ai_reason="previous")]):
+            self.post("score", **selection)
+        self.post("save", **selection)
+        db = self.ctx.db.get_connection()
+        self.assertEqual(db.execute("SELECT score_model,score_basis,relevance FROM articles").fetchone(),
+                         ("fake", "explore_ai", 9))
+        self.post("update", id=eid)
+        self.assertEqual(self.get(id=eid)["papers"][0]["ai_score"], 9)
+        self.paper["abstract"] = "New evidence"
+        self.post("update", id=eid)
+        changed = self.get(id=eid)["papers"][0]
+        self.assertNotIn("ai_score", changed)
+        self.assertNotIn("ai_reason", changed)
+        self.assertEqual(changed["title_zh"], "旧译名")
+        self.paper["title"] = "New title"
+        db.execute("UPDATE articles SET title_zh='旧译名'")
+        db.commit()
+        self.post("update", id=eid)
+        self.assertFalse(self.get(id=eid)["papers"][0].get("title_zh"))
+        self.assertEqual(self.get(id=eid, version=1)["papers"][0]["ai_score"], 9)
+
     def test_versions_and_library(self):
         eid = self.post("create", mode="keyword", query="test")["id"]
         one = self.get(id=eid)

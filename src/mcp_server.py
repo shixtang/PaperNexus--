@@ -368,6 +368,8 @@ def _build_server():
         mode = legacy.get(mode, mode)
         if run_mode not in {"normal", "trial", "preview"}:
             raise ValueError("run_mode must be normal/trial/preview")
+        if mode == "weekly" and run_mode != "normal":
+            raise ValueError("weekly only supports normal runs")
         resp = _call("POST", "/api/run", body={"mode": mode, "run_mode": run_mode})
         status = _call("GET", "/api/status")
         return {**resp, "task": status.get("task")}

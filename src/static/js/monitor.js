@@ -830,6 +830,7 @@ ${warning}开始 AI 统读吗？`))return;
         ["新增",["new_articles"]],
         ["新文评分",["new_article_scored"]],
         ["历史补评",["backlog_scored"]],
+        ["历史重评",["historical_rescore","rescored_ok"]],
         ["合并少发请求",["merge_savings"]],
         ["延期",["score_deferred"]],
         ["主题评分",["profile_scored"]]

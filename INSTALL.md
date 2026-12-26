@@ -9,7 +9,7 @@ PaperNexus（AI 化学/材料文献日报与个人文献工作台）。
 
 | 项 | 要求 |
 |----|------|
-| Python | ≥ 3.10（MCP 插件需要；只跑主体 3.9+ 亦可，建议直接 3.10+） |
+| Python | ≥ 3.10（核心包和 MCP 插件） |
 | 系统 | macOS 12+ / Windows 10+ / 主流 Linux |
 | 网络 | 需访问期刊 RSS / arXiv / OpenAlex；LLM API 按你配置的提供方 |
 | 磁盘 | 数据目录几百 MB 起（含全文存档后增长） |
@@ -152,6 +152,24 @@ schtasks /Create /TN "DailyPaperDigest" /SC DAILY /ST 08:00 `
 | `fetcher.arxiv_min_interval_seconds` | 3 | arXiv ToU 最小请求间隔；多个 arXiv 订阅自动合并为一次查询（优先走分类 RSS） |
 | `web.api_token` | 空 | 配置后所有写操作需请求头 `X-API-Token`（网页端在侧边栏保存一次） |
 | `web.protect_read` | false | 开启后**读取接口也要求 Token**（公网/局域网暴露时建议开启） |
+
+### 文献探索的可选本地模型
+
+默认安装即可使用基础初筛。普通关键词检索无需模型。智能体生成计划和判读需要单独配置模型服务。
+
+1. 进入「文献探索 → 新建探索 → 一句话找文献」，勾选「智能体模式」。在「初筛增强」选择模型，查看下载大小、来源和服务端保存位置。已有文件可直接点「检查本地模型」。
+2. 点击「下载模型文件」后，运行 PaperNexus 的电脑会从 Hugging Face 获取指定版本的文件。网页显示当前文件、已下载大小和百分比。可取消下载，失败后可点「重试下载」。离开页面后，回到同一模型点「检查本地模型」可重新查看进度。
+3. 如提示运行依赖缺失，可复制网页中的命令，在启动 PaperNexus 的 Python 环境中运行。使用源码安装时也可在项目根目录选择下表中的对应命令。安装完成后重新检查，如有需要重启服务。网页不会自行安装 Python 软件包。
+4. 模型和依赖就绪后，勾选「本地 Embedding 排序」。下载本身不会开启排序。缺少模型、超时、内存不足或编码失败时，整轮继续使用基础排序。
+
+| 模型 | 文件下载量 | 可选依赖 | 使用方式 |
+|---|---|---|---|
+| [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 约 90.9 MB | `python -m pip install -e ".[priority]"` | CPU，使用英文检索式。与新刊预选共用 `data/models/all-MiniLM-L6-v2/`。 |
+| [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | 约 1.21 GB | `python -m pip install -e ".[embedding]"` | 多语言，CUDA 可用时使用 GPU，否则使用 CPU。文件位于 `data/models/Qwen3-Embedding-0.6B/`。 |
+
+以上大小不含运行依赖。路径相对于服务的数据根目录。网页下载会逐文件检查大小和 SHA-256，校验通过后才发布。遇到同名冲突时会保留已有文件。下载失败或取消会清理本次临时文件，重试时会复用目标目录中校验一致的完整文件。
+
+无法访问 Hugging Face 时也可离线部署。MiniLM 将官方仓库的 `onnx/model.onnx` 和 `tokenizer.json` 放在模型目录同一级，已有直接输出 384 维句向量的 ONNX 版本也可使用。Qwen3 使用包含分词器、配置、池化模块与 safetensors 权重的完整本地快照。手动配置的其他版本会标明为本地版本，实际推理以运行结果为准。「清理向量缓存」只清除 `data/cache/explore_embeddings.db` 中的向量，不影响模型和检索历史。
 
 ### 可选集成
 

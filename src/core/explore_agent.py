@@ -22,6 +22,7 @@ from core import (
     explore_identity,
     explore_intent,
     explore_search,
+    explore_prescreen,
 )
 
 SKILL_PATH = Path(__file__).with_name("research") / "SKILL.md"
@@ -867,7 +868,9 @@ def _judge_round(entries, original_query, config, budget, warnings, round_no, sk
     if not entries:
         return counts
     criteria = _clean_criteria(criteria) if criteria else []
-    ordered = _pre_rank(list(entries), criteria) if criteria else list(entries)
+    ordered = list(entries)
+    if criteria and not all("prescreen_score" in p for p in ordered):
+        ordered = _pre_rank(ordered, criteria)
     instruction = _judge_instruction(skill, criteria)
     batch_size = ADAPTIVE_JUDGE_BATCH_SIZE if criteria else JUDGE_BATCH_SIZE
     batches = [
@@ -1354,6 +1357,10 @@ def _adaptive_round_limit(round_no, max_rounds, remaining_calls):
     return usable * batch_size
 
 
+def _impact_requested(query):
+    return bool(re.search(r"高被引|高质量|影响力|highly cited|influential|high.quality", query, re.I))
+
+
 def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progress_cb=None):
     """Run the opt-in agent flow and return a normal explore_search-like result."""
     db_path = db_path or params.get("db_path") or ""
@@ -1415,6 +1422,9 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     }
     base = dict(params)
     base["agent"] = True
+    base["_prescreen"] = True
+    base["_impact"] = _impact_requested(original_query)
+    snapshot = explore_prescreen.Snapshot()
     base.pop("internal_seed", None)
     initial_queries = [
         str(q).strip()
@@ -1424,20 +1434,15 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     pending = {"action": "search", "queries": initial_queries, "initial": True}
     used_queries = []
     used_expansions = set()
-    seen_dois = set()
-    seen_titles = set()
     all_candidates = []
     next_local_id = 1
     search_logs = []
-    total_pool = 0
-    judged_dois, judged_titles = set(), set()
-    irrelevant_count = 0
+    queued_keys = set()
     failed_count = 0
     round_no = 0
     stop = ""
     stop_reason = ""
     allow_openalex = "openalex" in (base.get("sources") or [])
-    unjudged_count = 0
 
     while pending and round_no < MAX_ROUNDS:
         if cancelled():
@@ -1464,6 +1469,13 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
         report(f"第 {round_no}/{MAX_ROUNDS} 轮 · 正在{action_label}数据库…", len(all_candidates))
         try:
             call_params = _search_params(base, pending, initial)
+            if not initial:
+                # A semantic search uses the original question, so run it only once.
+                call_params["openalex_semantic"] = False
+            if action in ("cites", "references"):
+                call_params["_other_seeds"] = explore_prescreen.representative_seeds(
+                    (p for p in all_candidates if p.get("agent_verified") and
+                     p.get("agent_tier") in ("high", "medium")), pending["doi"])
         except (KeyError, ValueError, TypeError) as exc:
             _add_warning(warnings, f"第 {round_no} 轮检索参数无效：{_error_text(exc)}")
             stop = "error"
@@ -1545,32 +1557,21 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
                 continue
             filtered.append(paper)
         filtered = explore_intent.metadata_filter(filtered, filter_rule, db_path)
-        if criteria:
-            filtered = _pre_rank(filtered, criteria)
-        candidates = []
-        for paper in filtered:
-            doi = _doi(paper.get("doi"))
-            title_key = explore_intent.norm(paper.get("title"))
-            if (doi and doi in judged_dois) or (
-                not doi and title_key and title_key in judged_titles
-            ):
-                continue
-            if not (
-                (doi and doi in seen_dois)
-                or (not doi and title_key and title_key in seen_titles)
-            ):
-                total_pool += 1
-            if doi:
-                seen_dois.add(doi)
-            elif title_key:
-                seen_titles.add(title_key)
-            candidates.append(paper)
+        report(f"第 {round_no} 轮 · 正在初筛 {len(filtered)} 篇候选…", len(filtered))
+        filtered, rank_meta = explore_prescreen.rank_candidates(
+            filtered, filter_rule, call_params, cancel=cancel)
+        if rank_meta["fallback_reason"]:
+            _add_warning(warnings, f"第 {round_no} 轮使用基础排序：" + rank_meta["fallback_reason"])
+        snapshot.reconcile(filtered)
+        queued_keys = {snapshot.aliases.get(k, k) for k in queued_keys}
+        candidates = [p for p in filtered if explore_prescreen.candidate_key(p) not in queued_keys]
+        available = candidates
         pool_count = len(candidates)
         if len(candidates) > MAX_CANDIDATES_PER_ROUND:
             _add_warning(
                 warnings,
                 f"第 {round_no} 轮候选 {len(candidates)} 篇超过单轮判断上限，"
-                f"仅判断前 {MAX_CANDIDATES_PER_ROUND} 篇",
+                f"先取前 {MAX_CANDIDATES_PER_ROUND} 篇，再按剩余预算分配",
             )
             candidates = candidates[:MAX_CANDIDATES_PER_ROUND]
         remaining_judge = MAX_JUDGE_CANDIDATES - len(all_candidates)
@@ -1593,15 +1594,11 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
                     f"另有 {deferred} 篇未进入本轮判读",
                 )
                 candidates = candidates[:adaptive_limit]
+        candidates = [] if cancelled() else explore_prescreen.select_queue(available, len(candidates))
+        snapshot.record(result, filtered, candidates, round_no, rank_meta)
         round_entries = []
         for paper in candidates:
-            doi = _doi(paper.get("doi"))
-            if doi:
-                judged_dois.add(doi)
-            else:
-                title_key = explore_intent.norm(paper.get("title"))
-                if title_key:
-                    judged_titles.add(title_key)
+            queued_keys.add(explore_prescreen.candidate_key(paper))
             local_id = next_local_id
             next_local_id += 1
             paper["_agent_local_id"] = local_id
@@ -1612,6 +1609,8 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             cancel=cancel, progress_cb=lambda msg: report(msg, len(all_candidates)),
         )
         if cancelled():
+            for paper in round_entries:
+                paper["agent_unjudged"] = True
             stop = "stopped"
             stop_reason = "已按你的操作停止并保留已判读结果"
             break
@@ -1620,9 +1619,7 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             cancel=cancel, progress_cb=lambda msg: report(msg, len(all_candidates)),
             criteria=criteria,
         )
-        irrelevant_count += counts["irrelevant"]
         failed_count += counts["failed"]
-        unjudged_count += counts.get("unjudged", 0)
         coverage_gaps = _coverage_gaps(all_candidates, criteria) if criteria else []
         round_trace = {
             "round": round_no,
@@ -1764,6 +1761,9 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     actual_irrelevant = sum(
         1 for paper in all_candidates if paper.get("agent_tier") == "irrelevant"
     )
+    snapshot.annotate(all_candidates, final_papers)
+    prescreen = snapshot.finish()
+    total_pool = prescreen["eligible"]
     trace.update(
         stop=stop,
         stop_reason=stop_reason[:300],
@@ -1793,4 +1793,36 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
         "warnings": warnings,
         "queries": search_logs,
         "agent": trace,
+        "prescreen": prescreen,
     }
+
+
+def continue_prescreen(params, rule, previous, *, cancel=None, progress_cb=None):
+    """Resume retrieval only. Never replan, enrich abstracts or ask a chat model."""
+    if not previous.get("has_more") or not previous.get("resume", {}).get("streams"):
+        raise ValueError("当前版本没有可继续的初筛路径")
+    params = dict(params, _impact=_impact_requested(params["query"]))
+    snapshot = explore_prescreen.Snapshot(previous)
+    from copy import deepcopy
+    from core.paper_identity import combine
+    state = dict(deepcopy(previous["resume"]), existing_keys=list(snapshot.rows),
+                 aliases=explore_prescreen.title_aliases(snapshot.rows.values()))
+    result = explore_search.search(dict(params, _prescreen=True, agent=True),
+                                   cancel=cancel, progress_cb=progress_cb, resume_state=state)
+    if cancel and cancel.is_set():
+        raise ValueError("已停止续查，保留原版本")
+    paths = result.get("paths", [])
+    for path, stream in zip(paths, result["pagination"]["streams"]):
+        path["round"] = stream["round"]
+    if not result["pool"] and any(p["stop_reason"] == "失败或限流" for p in paths):
+        raise ValueError("来源暂时不可用，原版本和续查位置已保留")
+    new = [p for p in result["pool"] if _explicit_ok(p, params) and not explore_identity.excluded(p)]
+    eligible = explore_intent.metadata_filter(new, rule, params["db_path"])
+    snapshot.reconcile(eligible)
+    merged = list(combine([*snapshot.rows.values(), *eligible]))
+    ranked, meta = explore_prescreen.rank_candidates(merged, rule, params, cancel=cancel)
+    if cancel and cancel.is_set():
+        raise ValueError("已停止续查，保留原版本")
+    snapshot.record(result, ranked, [], len(snapshot.rounds) + 1, meta, continuation=True)
+    return dict(snapshot.finish(), warnings=result.get("warnings", []),
+                added_candidates=len(snapshot.rows) - previous["eligible"])

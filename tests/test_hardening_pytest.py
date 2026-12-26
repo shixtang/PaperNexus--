@@ -50,10 +50,11 @@ def test_json_body_rejects_large_and_non_object():
 
 
 def test_runtime_and_dev_dependency_contract():
-    root = __file__.rsplit("/tests/", 1)[0]
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
     assert not os.path.exists(f"{root}/requirement.txt")
     assert not os.path.exists(f"{root}/requirements-dev.txt")
-    text = open(f"{root}/requirements.txt", encoding="utf-8").read().lower()
+    text = (root / "requirements.txt").read_text(encoding="utf-8").lower()
     runtime, marker, dev = text.partition("# ---- 以下为开发")
     assert marker, "dev section marker missing"
     for pkg in ("requests", "feedparser", "openai", "brotli"):

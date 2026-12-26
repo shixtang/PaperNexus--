@@ -97,7 +97,7 @@ class ReportCompatTests(unittest.TestCase):
         self.assertEqual((result["date"], result["version_id"], result["version"]),
                          (DATE, latest, 2))
         self.assertEqual(result["push_results"], {"email": True, "feishu": True})
-        self.assertIn("/v2/report.md", result["report_path"])
+        self.assertIn("/v2/report.md", Path(result["report_path"]).as_posix())
         self.assertIn("Fixed snapshot paper", self.feishu.call_args.args[0])
         self.assertNotIn("LEGACY REPORT", self.feishu.call_args.args[0])
         self.email.assert_not_called()

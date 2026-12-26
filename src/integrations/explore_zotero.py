@@ -278,15 +278,20 @@ def _file_existing(zot, key, collection, tag, data=None):
     return file_existing_item(zot, key, collection, tag, data)
 
 
-def _add_note(zot, key, paper):
+def _note_html(paper):
     fields = (("AI 概括", "summary_zh"), ("AI 推荐理由", "ai_reason"),
               ("研究差异", "difference"), ("模型", "model"), ("评估时间", "evaluated_at"))
     text = "".join(f"<p><b>{label}</b> {escape(str(paper[k]))}</p>"
                    for label, k in fields if paper.get(k))
+    return text
+
+
+def _add_note(zot, key, paper):
+    text = _note_html(paper)
     if not text:
         return False
     note = zot.item_template("note")
-    note.update(parentItem=key, note=text)
+    note.update(parentItem=key, note=text, tags=[{"tag": "papernexus-exploration-note"}])
     return bool((zot.create_items([note]).get("success") or {}).get("0"))
 
 
@@ -517,6 +522,7 @@ def push_detailed(
     collection = coll_info["key"] if coll_info else ""
     new = existing = 0
     issues = Counter()
+    attachments = Counter()
     item_keys = []
     filed_item_keys = []
     for paper in papers:
@@ -544,20 +550,44 @@ def push_detailed(
                     filed_item_keys.append(key)
             except Exception:
                 issues["已有条目分类或标签更新失败"] += 1
-            continue
-        if collection and key not in filed_item_keys:
+        elif collection and key not in filed_item_keys:
             filed_item_keys.append(key)
-        if data.get("note") is True:
+        want_note, want_pdf = data.get("note") is True, data.get("pdf") is True
+        children = []
+        if not created and (want_note or want_pdf):
             try:
-                if not _add_note(client.zot, key, paper):
-                    issues["无 AI 笔记或笔记写入失败"] += 1
+                found = client.zot.everything(client.zot.children(key))
+                children = [c["data"] for c in found if not c["data"].get("deleted")]
             except Exception:
-                issues["无 AI 笔记或笔记写入失败"] += 1
-        if data.get("pdf") is True:
+                issues["无法核验已有笔记或附件，已跳过，请重试"] += 1
+                continue
+        if want_note:
+            if any(c.get("itemType") == "note" and (
+                    c.get("note") == _note_html(paper) or
+                    any(t.get("tag") == "papernexus-exploration-note" for t in c.get("tags", [])))
+                   for c in children):
+                attachments["note_present"] += 1
+            else:
+                try:
+                    if _add_note(client.zot, key, paper):
+                        attachments["note_created"] += 1
+                    else:
+                        issues["无 AI 笔记或笔记写入失败"] += 1
+                except Exception:
+                    issues["无 AI 笔记或笔记写入失败"] += 1
+        if want_pdf:
+            pdfs = [c for c in children if c.get("itemType") == "attachment"
+                    and c.get("contentType") == "application/pdf"
+                    and c.get("linkMode") == "imported_file"]
+            if any(c.get("md5") for c in pdfs):
+                attachments["pdf_present"] += 1
+                continue
+            pending = next((c for c in pdfs if c.get("title") == "OA PDF" and c.get("key")), None)
             try:
                 url = client._resolve_pdf_url(paper)
                 if url:
-                    client._attach_pdf(key, url)
+                    client._attach_pdf(key, url, pending)
+                    attachments["pdf_created"] += 1
                 else:
                     issues["未找到开放 PDF"] += 1
             except Exception:
@@ -566,6 +596,10 @@ def push_detailed(
     if not (new or existing):
         raise ValueError("Zotero 导入失败，请检查网络与写入权限。")
     report = f"Zotero 新增 {new} 篇，云端已存在 {existing} 篇"
+    if existing and attachments:
+        report += "。" + "，".join(f"{label} {attachments[k]} 篇" for k, label in (
+            ("note_created", "已写入笔记"), ("note_present", "已有笔记"),
+            ("pdf_created", "已附加 PDF"), ("pdf_present", "已有 PDF")) if attachments[k])
     if issues:
         report += "。部分未完成，" + "，".join(f"{label} {n} 篇" for label, n in issues.items())
 
@@ -619,6 +653,7 @@ def push_detailed(
         cloud_saved=True,
         new=new,
         existing=existing,
+        attachments=dict(attachments), issues=dict(issues),
         target=target,
         sync=sync,
     )

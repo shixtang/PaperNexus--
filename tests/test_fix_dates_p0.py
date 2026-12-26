@@ -1,4 +1,5 @@
 """--fix-dates: DOI-based date verification for quarantined articles."""
+from contextlib import closing
 import sqlite3
 import sys
 import tempfile
@@ -16,7 +17,7 @@ class FixDatesTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "t.db"
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             conn.executescript("""
                 CREATE TABLE articles(id INTEGER PRIMARY KEY, doi TEXT, title TEXT,
                     pub_date TEXT, journal TEXT, processing_status TEXT DEFAULT 'needs_date',
@@ -55,7 +56,7 @@ class FixDatesTests(unittest.TestCase):
                                      if doi == "10.t/crossref-only" else (None, None))
         self.assertEqual(stats["checked"], 5)          # no-DOI and scored rows are not queried
         self.assertEqual(oa.call_count, 5)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             status = dict(conn.execute("select id, processing_status from articles").fetchall())
             pub = dict(conn.execute("select id, pub_date from articles").fetchall())
         self.assertEqual(status[1], "eligible")
@@ -71,7 +72,7 @@ class FixDatesTests(unittest.TestCase):
     def test_limit_and_scored_rows_are_never_touched(self):
         stats, _, _ = self.run_fix(lambda doi: {"pub_date": "2026-09-12"}, limit=2)
         self.assertEqual(stats["checked"], 2)
-        with sqlite3.connect(self.path) as conn:
+        with closing(sqlite3.connect(self.path)) as conn, conn:
             row = conn.execute("select score_status, pub_date from articles where id=7").fetchone()
         self.assertEqual(row[0], "ok")
 

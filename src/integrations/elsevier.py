@@ -251,8 +251,10 @@ _SCOPUS_STOP = frozenset(
 )
 
 
-def build_scopus_query(text, *, start_year=0, end_year=0, kind="", issns=None):
-    """Build a safe Scopus TITLE-ABS-KEY query string from plain English terms."""
+def build_scopus_query(text, *, start_year=0, end_year=0, kind="", issns=None,
+                       author_query="", author_id=""):
+    """Build a safe Scopus query string from plain English terms and/or an author."""
+    parts = []
     cleaned = re.sub(r'[()"{}\[\]\\:*?]', " ", str(text or ""))
     raw_tokens = [t for t in re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/+]*", cleaned) if len(t) >= 2]
     tokens = []
@@ -268,14 +270,23 @@ def build_scopus_query(text, *, start_year=0, end_year=0, kind="", issns=None):
         narrowed = [t for t in tokens if t.lower() not in _SCOPUS_STOP]
         if len(narrowed) >= 3:
             tokens = narrowed
-    if not tokens:
-        return ""
-    if len(tokens) <= 4:
-        expr = " AND ".join(tokens)
+    if tokens:
+        if len(tokens) <= 4:
+            expr = " AND ".join(tokens)
+        else:
+            # Keep first 3 core terms with AND, remaining modifiers with OR for balanced recall.
+            expr = " AND ".join(tokens[:3]) + " AND (" + " OR ".join(tokens[3:10]) + ")"
+        parts.append(f"TITLE-ABS-KEY({expr})")
+    clean_id = re.sub(r"\D", "", str(author_id or ""))
+    if clean_id:
+        parts.append(f"AU-ID({clean_id})")
     else:
-        # Keep first 3 core terms with AND, remaining modifiers with OR for balanced recall.
-        expr = " AND ".join(tokens[:3]) + " AND (" + " OR ".join(tokens[3:10]) + ")"
-    parts = [f"TITLE-ABS-KEY({expr})"]
+        clean_author = re.sub(r'[()"{}\[\]\\:*?]', " ", str(author_query or ""))
+        clean_author = " ".join(clean_author.split())
+        if clean_author:
+            parts.append(f'AUTH("{clean_author}")')
+    if not parts:
+        return ""
     if start_year:
         parts.append(f"PUBYEAR > {int(start_year) - 1}")
     if end_year:
@@ -387,6 +398,8 @@ def search_scopus(
     cursor_state=None,
     sort="relevancy",
     timeout=(5, 20),
+    author_query="",
+    author_id="",
 ):
     """Search Scopus via Elsevier API with view=COMPLETE (fallback STANDARD).
 
@@ -401,7 +414,8 @@ def search_scopus(
         disabled = _disabled_until
     if time.monotonic() < disabled:
         raise ValueError("Elsevier API 暂停使用（限流或鉴权失败）")
-    query = build_scopus_query(text, start_year=start_year, end_year=end_year, kind=kind, issns=issns)
+    query = build_scopus_query(text, start_year=start_year, end_year=end_year, kind=kind, issns=issns,
+                               author_query=author_query, author_id=author_id)
     if not query:
         return [], False
 

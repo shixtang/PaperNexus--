@@ -49,14 +49,17 @@ class TrackingParallelTests(unittest.TestCase):
         }
 
     def test_tracking_runs_alongside_collection(self):
+        # Neither task can pass alone. This detects serialization independently
+        # of fixture startup, SQLite migration time and machine load.
+        overlap = threading.Barrier(2, timeout=5)
         order = []
         def slow_tracking(config, db):
-            time.sleep(0.5)
+            overlap.wait()
             order.append("tracking")
             return [], {}
         def slow_fetch(self, health_callback=None, deadline=None):
             self.source_results = []
-            time.sleep(0.5)
+            overlap.wait()
             order.append("fetch")
             return []
         patches = [
@@ -68,10 +71,8 @@ class TrackingParallelTests(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
-        start = time.monotonic()
         main.run_once(self.config, DAY, trial=True)
-        elapsed = time.monotonic() - start
-        self.assertLess(elapsed, 0.95, f"tracking must overlap collection, took {elapsed:.2f}s")
+        self.assertFalse(overlap.broken)
         self.assertEqual(set(order), {"tracking", "fetch"})
 
     def test_tracking_budget_skip_keeps_cursors(self):

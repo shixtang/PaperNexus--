@@ -1,4 +1,5 @@
 """Journal seeds must preserve user edits unless explicitly reset."""
+from contextlib import closing
 import sqlite3
 import tempfile
 import unittest
@@ -110,7 +111,7 @@ class MetricsSeedTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "no space"):
                 Database(self.db_path)
 
-        with sqlite3.connect(self.db_path) as unchanged:
+        with closing(sqlite3.connect(self.db_path)) as unchanged, unchanged:
             row = unchanged.execute(
                 "SELECT full_name, if_value, cas_zone, issn FROM journal_metrics WHERE name=?",
                 (name,),

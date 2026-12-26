@@ -34,7 +34,10 @@ class WebTests(unittest.TestCase):
         self.assertFalse(web._html(page.encode(), PAPER["doi"], PAPER["title"]))
 
     def test_pdf(self):
-        import fitz
+        try:
+            import pymupdf as fitz
+        except ImportError:
+            import fitz
 
         with fitz.open() as doc:
             page = doc.new_page()

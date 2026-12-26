@@ -4,6 +4,7 @@ db.py - SQLite 数据库模块，用于文章去重和历史记录
 import json
 import sqlite3
 import hashlib
+from core.paper_identity import ArticleIndex, doi_key
 import difflib
 import logging
 import threading
@@ -30,8 +31,60 @@ def _compute_title_hash(title: str) -> Optional[str]:
     return hashlib.md5(normalized.encode("utf-8")).hexdigest()
 
 
+def open_database(path, *, readonly=False, **kwargs):
+    if readonly:
+        uri = Path(path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, **kwargs)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    return sqlite3.connect(path, **kwargs)
+
+
+DEFAULT_QUEUE_ACTIVE = """library_removed_at IS NULL AND NOT EXISTS (
+    SELECT 1 FROM candidate_decisions d WHERE d.article_id=articles.id
+    AND d.profile_id=0 AND d.state IN ('ignored','archived')
+)"""
+
+
+def _insert_article(conn, sql, params):
+    # Keep the existing unique-URL constraint. Different DOIs can share an issue URL.
+    if params["doi"] and params["url"]:
+        conflict = conn.execute("SELECT doi FROM articles WHERE url=? AND url!=''", (params["url"],)).fetchone()
+        if conflict and conflict[0] and doi_key(conflict[0]) != params["doi"]:
+            params = dict(params, url="https://doi.org/" + params["doi"])
+    return conn.execute(sql, params)
+
+
+def article_index(conn, papers):
+    """Fetch candidates via indexed identifiers, staying below SQLite's variable limit."""
+    keys = {"doi COLLATE NOCASE": set(), "title_hash": set(), "url": set()}
+    for p in papers:
+        doi = doi_key(p.get("doi"))
+        if doi:
+            keys["doi COLLATE NOCASE"].add(doi)
+        if p.get("title"):
+            keys["title_hash"].add(_compute_title_hash(p["title"]))
+        if p.get("url"):
+            keys["url"].add(p["url"].strip())
+    rows = {}
+    for field, values in keys.items():
+        values = list(values)
+        for i in range(0, len(values), 500):
+            chunk = values[i:i+500]
+            condition = " AND url!=''" if field == "url" else ""
+            cur = conn.execute(
+                "SELECT id,zotero_key,title_zh,in_library,library_removed_at,title,doi,url "
+                f"FROM articles WHERE {field} IN ({','.join('?' for _ in chunk)}){condition}", chunk)
+            names = [d[0] for d in cur.description]
+            for row in cur:
+                rows[row[0]] = dict(zip(names, row))
+    return ArticleIndex(rows.values())
+
+
 class Database:
-    def __init__(self, db_path: str = "chem_daily.db", config: Optional[dict[str, Any]] = None):
+    def __init__(self, db_path: str = "chem_daily.db", config: Optional[dict[str, Any]] = None,
+                 *, readonly: bool = False):
+        self.readonly = readonly
         self.db_path = db_path
         self._config: dict[str, Any] = {**_DEFAULT_CONFIG, **(config or {})}
 
@@ -41,6 +94,11 @@ class Database:
 
         # 文件模式：线程本地连接
         self._local: threading.local = threading.local()
+
+        if readonly:
+            if db_path == ":memory:" or not Path(db_path).is_file():
+                raise ValueError("只读模式需要已有数据库，请先以可写模式初始化")
+            return
 
         if db_path == ":memory:":
             self._memory_conn = sqlite3.connect(
@@ -66,8 +124,8 @@ class Database:
 
         conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
         if conn is None:
-            conn = sqlite3.connect(
-                self.db_path,
+            conn = open_database(
+                self.db_path, readonly=self.readonly,
                 check_same_thread=False,
             )
             conn.execute("PRAGMA busy_timeout=5000")
@@ -486,6 +544,7 @@ class Database:
 
         # 创建索引
         index_statements = [
+            ("CREATE INDEX IF NOT EXISTS explore_article_doi_nocase ON articles(doi COLLATE NOCASE)", "DOI 索引"),
             (
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_url "
                 "ON articles (url) WHERE url IS NOT NULL AND url != ''",
@@ -678,11 +737,9 @@ class Database:
         from processing import build_score_plan, needs_abstract_rescore, scoring_candidates, validate_budget
         budget = validate_budget(config or {}, trial=trial)
         conn = self._conn()
-        cur = conn.execute("""
-            SELECT * FROM articles WHERE library_removed_at IS NULL AND NOT EXISTS (
-                SELECT 1 FROM candidate_decisions d WHERE d.article_id=articles.id
-                AND d.profile_id=0 AND d.state IN ('ignored','archived')
-            ) AND COALESCE(NULLIF(processing_status,''),'unreviewed')
+        cur = conn.execute(f"""
+            SELECT * FROM articles WHERE {DEFAULT_QUEUE_ACTIVE}
+            AND COALESCE(NULLIF(processing_status,''),'unreviewed')
                 IN ('unreviewed','eligible') AND (
                 ((score_status IS NULL OR score_status NOT IN ('ok','success')) AND processed=0)
                 OR (score_status IN ('ok','success') AND score_basis='title'
@@ -810,22 +867,13 @@ class Database:
             return False
 
     def _is_processed_impl(self, conn: sqlite3.Connection, doi: str, url: str, title: str) -> bool:
-        if doi:
-            if conn.execute("SELECT id FROM articles WHERE doi = ?", (doi,)).fetchone():
-                return True
-        if url:
-            if conn.execute("SELECT id FROM articles WHERE url = ?", (url,)).fetchone():
-                return True
-        if title:
-            h = _compute_title_hash(title)
-            if h and conn.execute("SELECT id FROM articles WHERE title_hash = ?", (h,)).fetchone():
-                return True
-        return False
+        p = dict(doi=doi, url=url, title=title)
+        return article_index(conn, [p]).match(p)[0] is not None
 
     def complete_discovered_metadata(self, article: dict[str, Any]) -> dict[str, Any]:
         """补充再次发现的文章元数据；只允许 DOI 或 URL 精确匹配。"""
         from processing import discovered_metadata_updates
-        doi = str(article.get("doi") or "").strip().lower()
+        doi = doi_key(article.get("doi"))
         url = str(article.get("url") or "").strip()
 
         def complete(conn):
@@ -860,24 +908,18 @@ class Database:
 
     def record_article_sources(self, article):
         conn = self._conn()
-        row = None
-        if article.get("doi"):
-            row = conn.execute("SELECT id FROM articles WHERE lower(doi)=lower(?)", (article["doi"],)).fetchone()
-        if row is None and article.get("url"):
-            row = conn.execute("SELECT id FROM articles WHERE url=?", (article["url"],)).fetchone()
-        if row is None and article.get("title"):
-            row = conn.execute("SELECT id FROM articles WHERE title_hash=?", (_compute_title_hash(article["title"]),)).fetchone()
+        row, _ = article_index(conn, [article]).match(article)
         if row is None:
             return None
         sources = article.get("_sources") or [article.get("discovered_via") or "rss"]
         with conn:
             conn.executemany("INSERT OR IGNORE INTO article_sources(article_id,source_key) VALUES(?,?)",
-                             [(row[0], str(key)) for key in sources])
-        return row[0]
+                             [(row["id"], str(key)) for key in sources])
+        return row["id"]
 
     def check_duplicate(self, article: dict[str, Any]) -> tuple[bool, str]:
         try:
-            doi = (article.get("doi") or "").strip()
+            doi = doi_key(article.get("doi"))
             url = (article.get("url") or "").strip()
             title = (article.get("title") or "").strip()
 
@@ -903,30 +945,25 @@ class Database:
                     return True, "屏蔽名单命中 (DOI)"
             if url:
                 row = conn.execute(
-                    "SELECT 1 FROM blocked_articles WHERE url IS NOT NULL AND url = ?",
-                    (url,)).fetchone()
+                    "SELECT 1 FROM blocked_articles WHERE url = ? AND (?='' OR coalesce(doi,'')='')",
+                    (url, doi)).fetchone()
                 if row:
                     return True, "屏蔽名单命中 (URL)"
             if title:
                 h = _compute_title_hash(title)
                 if h and conn.execute(
-                    "SELECT 1 FROM blocked_articles WHERE title_hash IS NOT NULL AND title_hash = ?",
-                    (h,)).fetchone():
+                    "SELECT 1 FROM blocked_articles WHERE title_hash = ? AND (?='' OR coalesce(doi,'')='')",
+                    (h, doi)).fetchone():
                     return True, "屏蔽名单命中 (标题)"
         except sqlite3.Error as e:
             logger.warning("屏蔽名单查询失败（忽略屏蔽继续）: %s", e)
-        if doi:
-            if conn.execute("SELECT id FROM articles WHERE doi = ?", (doi,)).fetchone():
-                return True, "DOI重复: %s" % doi
-        if url:
-            if conn.execute("SELECT id FROM articles WHERE url = ?", (url,)).fetchone():
-                return True, "URL重复: %s" % url
-        if title:
-            h = _compute_title_hash(title)
-            if h and conn.execute("SELECT id FROM articles WHERE title_hash = ?", (h,)).fetchone():
-                return True, "标题精确重复: %s" % title[:60]
+        p = dict(doi=doi, url=url, title=title)
+        row, reason = article_index(conn, [p]).match(p)
+        if row:
+            return True, f"{reason}重复: " + (doi if reason == "DOI" else url if reason == "URL" else title[:60])
+        if title and not doi:
             similar = self._find_similar_impl(conn, title)
-            if similar:
+            if similar and len({doi_key(a["doi"]) for a in similar if a.get("doi")}) <= 1:
                 return True, "标题相似重复: %s" % title[:60]
         return False, ""
 
@@ -1014,7 +1051,7 @@ class Database:
 
         try:
             params = {
-                "doi": article.get("doi") or None,
+                "doi": doi_key(article.get("doi")) or None,
                 "title": title,
                 "journal": article.get("journal", ""),
                 "authors": ", ".join(article.get("authors", [])) if isinstance(article.get("authors"), list) else (article.get("authors") or ""),
@@ -1036,19 +1073,21 @@ class Database:
             """
             if self._memory_conn is not None:
                 with self._memory_lock:
-                    self._memory_conn.execute(sql, params)
+                    _insert_article(self._memory_conn, sql, params)
                     self._memory_conn.commit()
             else:
                 conn = self._conn()
-                conn.execute(sql, params)
+                _insert_article(conn, sql, params)
                 conn.commit()
             return True
         except sqlite3.Error as e:
             logger.error("保存文章失败: %s", e)
             return False
 
-    def save_manual_article(self, article: dict[str, Any]) -> Optional[int]:
-        """手动添加单篇：默认高分+收藏，避免被低分清理误删；返回新 id。"""
+    def save_manual_article(self, article: dict[str, Any], *, score_origin="manual") -> Optional[int]:
+        """Keep user-managed items out of automatic scoring and retain score provenance."""
+        reasons = {"manual": "手动添加评分（非模型评分）", "explore_search": "文献探索检索分",
+                   "explore_ai": "文献探索 AI 评估分"}
         title = (article.get("title") or "").strip()
         if not title and not (article.get("doi") or "").strip():
             return None
@@ -1057,9 +1096,7 @@ class Database:
             authors_str = ", ".join(a for a in authors if a)
         else:
             authors_str = (authors or "").strip()
-        doi = (article.get("doi") or "").strip() or None
-        if doi:
-            doi = doi.lower().removeprefix("https://doi.org/").removeprefix("http://dx.doi.org/")
+        doi = doi_key(article.get("doi")) or None
         url = (article.get("url") or "").strip()
         if not url and doi:
             url = f"https://doi.org/{doi}"
@@ -1076,6 +1113,9 @@ class Database:
             "topic": article.get("topic"),
             "tags": (article.get("tags") or "").strip(),
             "note": (article.get("note") or "").strip(),
+            "score_basis": score_origin,
+            "score_model": (article.get("model") or "explore_ai") if score_origin == "explore_ai" else score_origin,
+            "reason": reasons[score_origin],
         }
         sql = """
             INSERT INTO articles
@@ -1086,16 +1126,16 @@ class Database:
             VALUES
                 (:doi, :title, :journal, :authors, :pub_date, :url, :abstract,
                  :relevance, 1, :title_hash, :topic, :tags, :note,
-                 1, 'manual', 'ok', 'manual', 'manual',
-                 '手动添加评分（非模型评分）', datetime('now'), datetime('now'))
+                 1, 'manual', 'ok', :score_model, :score_basis,
+                 :reason, datetime('now'), datetime('now'))
         """
         try:
             if self._memory_conn is not None:
                 with self._memory_lock, self._memory_conn:
-                    return self._memory_conn.execute(sql, params).lastrowid
+                    return _insert_article(self._memory_conn, sql, params).lastrowid
             conn = self._conn()
             with conn:
-                return conn.execute(sql, params).lastrowid
+                return _insert_article(conn, sql, params).lastrowid
         except sqlite3.IntegrityError as e:
             logger.info("手动添加重复文章: %s", e)
             return None
@@ -1117,7 +1157,7 @@ class Database:
             authors = article.get("authors", [])
             authors_str = ", ".join(authors) if isinstance(authors, list) else (authors or "")
             params_list.append({
-                "doi": article.get("doi") or None,
+                "doi": doi_key(article.get("doi")) or None,
                 "title": title,
                 "journal": article.get("journal", ""),
                 "authors": authors_str,
@@ -1151,7 +1191,7 @@ class Database:
         def _run(conn: sqlite3.Connection) -> list[Optional[int]]:
             ids: list[Optional[int]] = []
             for params in params_list:
-                cur = conn.execute(sql, params)
+                cur = _insert_article(conn, sql, params)
                 ids.append(cur.lastrowid if cur.rowcount > 0 else None)
             return ids
 
@@ -2110,11 +2150,13 @@ class Database:
         except sqlite3.Error as e:
             logger.error("task_finish 失败: %s", e)
 
-    def mark_interrupted_tasks(self) -> int:
+    def mark_interrupted_tasks(self, *, cli_only: Optional[bool] = None) -> int:
         """启动时把上次遗留的 running 状态任务标记为 interrupted，返回条数。"""
         try:
             sql = ("UPDATE task_runs SET status = 'interrupted', ended_at = ? "
                    "WHERE status = 'running'")
+            if cli_only is not None:
+                sql += " AND trigger='cli'" if cli_only else " AND coalesce(trigger,'')<>'cli'"
             params = (datetime.now().isoformat(timespec="seconds"),)
             if self._memory_conn is not None:
                 with self._memory_lock:

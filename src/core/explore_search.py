@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 
 import requests
 
-from core import explore_identity, explore_scope
+from core import explore_identity, explore_scope, explore_authors
 from core.rate_limiter import get_domain_limiter
 from integrations import openalex, crossref
 
@@ -92,7 +92,8 @@ def _paper(src, w):
         a.update(authors=', '.join(a['authors']), year=w.get('publication_year'),
                  citations=w.get('cited_by_count'), oa=(w.get('open_access') or {}).get('is_oa'),
                  type=w.get('type'), _id=w.get('id'), _refs=w.get('referenced_works') or [],
-                 _related=w.get('related_works') or [])
+                 _related=w.get('related_works') or [],
+                 author_items=explore_authors.from_openalex_authorships(w.get('authorships')))
     elif src == 'crossref':
         component = explore_identity.is_component_item(w)
         if component:
@@ -105,7 +106,8 @@ def _paper(src, w):
         a = crossref._normalize_item(w)
         date = (w.get('issued') or w.get('published') or {}).get('date-parts') or [[]]
         a.update(year=(date[0] or [0])[0], citations=w.get('is-referenced-by-count'),
-                 type='article' if w.get('type') == 'journal-article' else w.get('type'))
+                 type='article' if w.get('type') == 'journal-article' else w.get('type'),
+                 author_items=explore_authors.from_crossref_authors(w.get('author')))
     else:
         types = w.get('publicationTypes') or []
         external = w.get('externalIds') or {}
@@ -114,7 +116,8 @@ def _paper(src, w):
                  authors=', '.join(x.get('name') or '' for x in w.get('authors') or []),
                  journal=w.get('venue') or '', citations=w.get('citationCount'), url=w.get('url'),
                  abstract=w.get('abstract'), oa=w.get('isOpenAccess'),
-                 type='review' if 'Review' in types else 'article' if 'JournalArticle' in types else '')
+                 type='review' if 'Review' in types else 'article' if 'JournalArticle' in types else '',
+                 author_items=explore_authors.from_s2_authors(w.get('authors')))
     a.update(doi=(a.get('doi') or '').lower(), title=(a.get('title') or '').strip(),
              year=int(a.get('year') or 0), abstract=a.get('abstract') or '', type=a.get('type') or '',
              citations=int(a.get('citations') or 0), oa=bool(a.get('oa')), sources=[src],
@@ -173,6 +176,9 @@ def _extra_paper(src, item):
              shared_refs=raw.get('shared_refs', 0), cites_seed=raw.get('cites_seed', False),
              in_seed_refs=raw.get('in_seed_refs', False), reason=raw.get('reason', ''),
              score=raw.get('score', 0))
+    if not isinstance(a.get('author_items'), list) or not a['author_items']:
+        a['author_items'] = explore_authors.from_names(
+            authors if isinstance(authors, str) else str(authors or ''))
     if abstract and not a.get('abstract_source'):
         a.update(abstract_source={'pubmed': 'PubMed', 'europepmc': 'Europe PMC',
                                   'arxiv': 'arXiv', 'scopus': 'Elsevier Scopus API'}.get(src, src),
@@ -348,6 +354,22 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
     query = str(params.get('query') or '').strip()
     focus = str(params.get('focus') or '').strip()
     keywords = str(params.get('keywords') or query).strip()
+    # ---- Author / institution entity mode (Wave 1) ----
+    author_ids = [str(x) for x in (params.get('author_ids') or [])
+                  if isinstance(x, str) and re.fullmatch(r'A\d+', str(x))]
+    author_names = [str(x).strip() for x in (params.get('author_names') or [])
+                    if isinstance(x, str) and str(x).strip()]
+    author_match = 'all' if params.get('author_match') == 'all' else 'any'
+    author_role = params.get('author_role') or ''
+    institution_ids = [str(x) for x in (params.get('institution_ids') or [])
+                       if isinstance(x, str) and re.fullmatch(r'I\d+', str(x))]
+    scopus_author_id = re.sub(r'\D', '', str(params.get('scopus_author_id') or ''))
+    internal_seeds = params.get('internal_seeds')
+    if mode == 'author' and not author_names:
+        author_names = [query] if query else []
+    author_query_text = author_names[0] if author_names else ''
+    if mode == 'author':
+        keywords = focus
     sources = params.get('sources', ['openalex', 'crossref'])
     kind = params.get('type') or ''
     start, end = (int(params.get(k) or 0) for k in ('year_from', 'year_to'))
@@ -374,8 +396,9 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
     pause_seconds = max(0, int(default_secs if raw_secs in (None, '') else raw_secs))
     if not isinstance(sources, list) or not sources or any(not isinstance(x, str) or x not in _ALL_SOURCES for x in sources):
         raise ValueError('请选择有效数据库')
-    if (mode not in ('keyword', 'similar', 'research') or kind not in ('', 'article', 'review')
-            or not query or max(map(len, (query, focus, keywords))) > 3000
+    has_entity = bool(author_ids or institution_ids or author_query_text or scopus_author_id or internal_seeds)
+    if (mode not in ('keyword', 'similar', 'research', 'author') or kind not in ('', 'article', 'review')
+            or (not query and not has_entity) or max(map(len, (query, focus, keywords))) > 3000
             or any(y and not 1000 <= y <= 9999 for y in (start, end)) or start and end and start > end):
         raise ValueError('请检查模式、检索词和年份范围')
     if mode == 'similar' and not any(s in explore_scope.LEGACY_SOURCES for s in sources):
@@ -403,6 +426,10 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
         if 'arxiv' in sources:
             warnings.append('arXiv 不支持期刊范围匹配，已跳过')
     requests_left = int(params['max_requests']) if params.get('max_requests') else None
+    prescreen = bool(params.get('_prescreen') and params.get('agent'))
+    if prescreen:
+        requests_left = min(requests_left or _MAX_DEEP_REQUESTS, _MAX_DEEP_REQUESTS)
+    paths = []
     budget_warned = False
     started_at = time.monotonic()
 
@@ -424,7 +451,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
     def log_query(src, label, path, args):
         shown = {}
         for k, v in args.items():
-            if k in ('select', 'fields'):
+            if k in ('select', 'fields', 'cursor', 'api_key', 'apiKey', 'token'):
                 continue
             if k == 'filter' and isinstance(v, str) and 'issn:' in v:
                 v = re.sub(r'issn:[^,]+', 'issn:<期刊范围>', v)
@@ -452,8 +479,19 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                 data = raw
             items = [data] if single else data[dict(openalex='results', crossref='items', s2='data')[src]]
             out = []
-            for item in items:
+            if prescreen:
+                meta['raw_count'] = len(items)
+                meta['source_total'] = (data.get('total-results') if src == 'crossref'
+                                        else (data.get('meta') or {}).get('count') if src == 'openalex'
+                                        else data.get('total')) if not single else None
+            for position, item in enumerate(items, 1):
                 a = _paper(src, item)
+                if prescreen:
+                    a['_source_pos'] = position
+                    field = {'openalex': 'cited_by_count', 'crossref': 'is-referenced-by-count',
+                             's2': 'citationCount'}[src]
+                    if item.get(field) is not None:
+                        a['citation_source'] = src
                 if a.get('_is_component') or a.get('_parent_doi'):
                     components.append(a)
                     continue
@@ -496,14 +534,23 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             if src == 'scopus':
                 extra_kw['api_key'] = params.get('elsevier_api_key') or ''
                 extra_kw['inst_token'] = params.get('elsevier_inst_token') or ''
+            if author_query_text:
+                extra_kw['author_query'] = author_query_text
+            if scopus_author_id:
+                extra_kw['author_id'] = scopus_author_id
             items, has_more = _extra_module().search_page(
                 src, text, start=eff_start, end=end, kind=kind,
                 offset=offset, limit=eff_size,
                 issns=issns if len(issns) <= explore_scope.MAX_PUSH_ISSNS else [],
                 **extra_kw)
             out = []
-            for item in items or []:
+            for position, item in enumerate(items or [], 1):
                 a = _extra_paper(src, item)
+                if prescreen:
+                    a['_source_pos'] = position
+                    if isinstance(item, dict) and any(item.get(k) is not None for k in
+                                                     ('citations', 'citationCount', 'cited_by_count')):
+                        a['citation_source'] = src
                 if a['title']:
                     out.append(a)
             successful += 1
@@ -523,6 +570,13 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             cr_filters.append(f'{side}-pub-date:{year}{md}')
     if kind:
         oa_filters.append('type:'+kind)
+    if author_ids:
+        if author_match == 'all' and len(author_ids) > 1:
+            oa_filters.extend(f'author.id:{aid}' for aid in author_ids)
+        else:
+            oa_filters.append('author.id:' + '|'.join(author_ids))
+    if institution_ids:
+        oa_filters.append('authorships.institutions.id:' + '|'.join(institution_ids))
     if resolved and can_oa_push:
         oa_filters.append('primary_location.source.issn:' + '|'.join(issns))
     if resolved and can_cr_push:
@@ -561,19 +615,36 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
         )
         return ','.join(base)
 
+    entity_mode = bool(author_ids or institution_ids)
+
+    def oa_text_kw(text):
+        """OpenAlex search kwargs honoring entity filters and empty topic text."""
+        kw = {}
+        if text:
+            kw['search'] = text
+        elif entity_mode:
+            kw['sort'] = 'publication_year:desc' if prefer_recent else 'cited_by_count:desc'
+        return kw
+
     def lookup(src, text, resolve=False, start_override=None):
         label = '题名确认' if resolve else ('近5年优先' if start_override is not None else '主题检索')
         if src == 'openalex':
             if resolve:
                 return fetch(src, label, search=text, select=_OA+',related_works', per_page=5)
-            return oa(label, search=text, start_override=start_override)
+            return oa(label, start_override=start_override, **oa_text_kw(text))
         if src == 'crossref':
             cr_f = cr_filter_str(start_override)
             extra = {'filter': cr_f} if cr_f and not resolve else {}
-            return fetch(src, label, rows=5 if resolve else n, **{'query.title': text}, **extra)
+            q = {}
+            if text:
+                q['query.title'] = text
+            if mode == 'author' and author_query_text:
+                q['query.author'] = author_query_text
+            return fetch(src, label, rows=5 if resolve else n, **q, **extra)
         eff_start = start_override if start_override is not None else start
         extra = {'year': f'{eff_start or ""}-{end or ""}'} if (eff_start or end) and not resolve else {}
-        return fetch(src, label, '/search', query=text, fields=_S2, limit=5 if resolve else n, **extra)
+        s2_query = (author_query_text + ' ' + text).strip() if mode == 'author' else text
+        return fetch(src, label, '/search', query=s2_query, fields=_S2, limit=5 if resolve else n, **extra)
 
     def expand(directions=('cites', 'refs', 'related')):
         if not seed.get('_id'):
@@ -603,10 +674,25 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             return False
         if kind and a.get('type') != kind:
             return False
+        if not _author_passes(a):
+            return False
+        return True
+
+    def _author_passes(a):
+        if author_role in ('first', 'last_or_corr') and (author_ids or author_names):
+            if not explore_authors.paper_matches_author(
+                    a, query=';'.join(author_names), author_id=','.join(author_ids),
+                    role=author_role, mode=author_match):
+                return False
+        if mode == 'author' and not author_ids and author_names:
+            if not explore_authors.paper_matches_author(
+                    a, query=';'.join(author_names), role=author_role or 'any', mode=author_match):
+                return False
         return True
 
     def _paper_key(a):
-        return a.get('doi') or _norm(a.get('title') or '')
+        from core.explore_prescreen import candidate_key
+        return candidate_key(a) if a.get("title") else a.get("doi") or ""
 
     pagination_out = {}
     has_more_out = False
@@ -733,7 +819,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                                 st['done'] = True
                     elif src == 'openalex':
                         if st.get('use_cursor'):
-                            items, meta = oa_raw(req_label, search=text, start_override=start_ov, cursor=st['cursor'])
+                            items, meta = oa_raw(req_label, start_override=start_ov, cursor=st['cursor'], **oa_text_kw(text))
                             if len(warnings) > before_warn or not items:
                                 st['done'] = True
                             else:
@@ -743,7 +829,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                                 else:
                                     st['done'] = True
                         else:
-                            items, meta = oa_raw(req_label, search=text, start_override=start_ov, page=st['page'])
+                            items, meta = oa_raw(req_label, start_override=start_ov, page=st['page'], **oa_text_kw(text))
                             if len(warnings) > before_warn or not items:
                                 st['done'] = True
                             else:
@@ -756,8 +842,13 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                     elif src == 'crossref':
                         cr_f = cr_filter_str(start_ov)
                         extra = {'filter': cr_f} if cr_f else {}
+                        q = {}
+                        if text:
+                            q['query.title'] = text
+                        if mode == 'author' and author_query_text:
+                            q['query.author'] = author_query_text
                         if st.get('use_cursor'):
-                            items, meta = fetch_raw(src, req_label, rows=page_size, cursor=st['cursor'], **{'query.title': text}, **extra)
+                            items, meta = fetch_raw(src, req_label, rows=page_size, cursor=st['cursor'], **q, **extra)
                             if len(warnings) > before_warn or not items:
                                 st['done'] = True
                             else:
@@ -771,7 +862,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                                 else:
                                     st['done'] = True
                         else:
-                            items, _ = fetch_raw(src, req_label, rows=page_size, offset=st['offset'], **{'query.title': text}, **extra)
+                            items, _ = fetch_raw(src, req_label, rows=page_size, offset=st['offset'], **q, **extra)
                             if len(warnings) > before_warn or not items:
                                 st['done'] = True
                             else:
@@ -781,7 +872,8 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                     else:
                         eff_s = start_ov if start_ov is not None else start
                         extra = {'year': f'{eff_s or ""}-{end or ""}'} if (eff_s or end) else {}
-                        items, _ = fetch_raw(src, req_label, '/search', query=text, fields=_S2, limit=page_size, offset=st['offset'], **extra)
+                        s2_query = (author_query_text + ' ' + text).strip() if mode == 'author' else text
+                        items, _ = fetch_raw(src, req_label, '/search', query=s2_query, fields=_S2, limit=page_size, offset=st['offset'], **extra)
                         if len(warnings) > before_warn or not items:
                             st['done'] = True
                         else:
@@ -853,15 +945,107 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             raise ValueError('无效的种子参数')
         if 'openalex' not in sources:
             raise ValueError('引用扩展需要选择 OpenAlex 来源')
-        matches = fetch('openalex', '种子', '/doi:' + quote(doi, safe='/'), True,
-                        select=_OA + ',related_works')
-        match = next((a for a in matches if a['doi'] == doi), None)
-        if not match:
-            raise ValueError('无法确认种子论文。' + ' '.join(warnings))
-        seed = match
-        keywords = seed['title'] or keywords
         internal_only = True
-        expand(('cites',) if direction == 'cites' else ('refs',))
+        if not prescreen:
+            matches = fetch('openalex', '种子', '/doi:' + quote(doi, safe='/'), True,
+                            select=_OA + ',related_works')
+            match = next((a for a in matches if a['doi'] == doi), None)
+            if not match:
+                raise ValueError('无法确认种子论文。' + ' '.join(warnings))
+            seed = match
+            keywords = seed['title'] or keywords
+            expand(('cites',) if direction == 'cites' else ('refs',))
+
+    if internal_seeds is not None and not internal_only:
+        if not isinstance(internal_seeds, dict) or set(internal_seeds) - {'dois', 'direction', 'min_shared'}:
+            raise ValueError('无效的多种子参数')
+        direction = internal_seeds.get('direction')
+        dois_raw = internal_seeds.get('dois') or []
+        if isinstance(dois_raw, (str, dict)):
+            dois_raw = [dois_raw]
+        dois = []
+        for d in (dois_raw or []):
+            d = str(d or '').strip().lower()
+            if re.fullmatch(r'10\.\d{4,9}/[^\s<>"?#]+', d) and len(d) <= 250 and not any(c.isspace() for c in d):
+                if d not in dois:
+                    dois.append(d)
+        if not 1 <= len(dois) <= 10:
+            raise ValueError('请提供 1 至 10 篇种子论文的 DOI')
+        if direction not in ('common_references', 'common_cites', 'references', 'cites'):
+            raise ValueError('无效的扩展方向')
+        if 'openalex' not in sources:
+            raise ValueError('引用扩展需要选择 OpenAlex 来源')
+        min_shared = internal_seeds.get('min_shared')
+        if min_shared in (None, ''):
+            min_shared = 0
+        try:
+            min_shared = max(0, int(min_shared))
+        except (TypeError, ValueError):
+            min_shared = 0
+        internal_only = True
+        resolved_seeds = []
+        for d in dois:
+            matches = fetch('openalex', '种子', '/doi:' + quote(d, safe='/'), True,
+                            select=_OA + ',related_works')
+            m = next((a for a in matches if a['doi'] == d), None)
+            if not m:
+                warnings.append(f'未找到种子论文 {d}，已跳过')
+                continue
+            resolved_seeds.append(m)
+        if not resolved_seeds:
+            raise ValueError('无法确认任何种子论文。' + ' '.join(warnings))
+        default_min = min(2, len(resolved_seeds))
+        n_seeds = len(resolved_seeds)
+        if direction in ('common_references', 'references'):
+            ref_count = {}
+            for m in resolved_seeds:
+                for wid in (m.get('_refs') or []):
+                    ref_count[wid] = ref_count.get(wid, 0) + 1
+            if direction == 'common_references':
+                threshold = min_shared if min_shared > 0 else default_min
+                candidates = {wid: c for wid, c in ref_count.items() if c >= threshold}
+                if not candidates and threshold > 1:
+                    candidates = {wid: c for wid, c in ref_count.items() if c >= 1}
+                    warnings.append('未找到共同参考文献，已回退展示合并参考文献')
+            else:
+                candidates = ref_count
+            top = sorted(candidates.items(), key=lambda x: -x[1])[:160]
+            ids = [wid.split('/')[-1] for wid, _ in top]
+            count_by_id = {wid.split('/')[-1]: c for wid, c in top}
+            for i in range(0, len(ids), 40):
+                batch = ids[i:i + 40]
+                for a in oa('共同参考文献', 'openalex:' + '|'.join(batch)):
+                    wid = (a.get('_id') or '').split('/')[-1]
+                    count = count_by_id.get(wid, 0)
+                    a['shared_refs'] = count
+                    a['in_seed_refs'] = True
+                    a['reason'] = f'被 {count}/{n_seeds} 篇种子论文共同引用'
+                    pool.append(a)
+        else:
+            cite_count = {}
+            for m in resolved_seeds:
+                wid = (m.get('_id') or '').split('/')[-1]
+                if not wid:
+                    continue
+                for a in oa('引用种子的论文', 'cites:' + wid):
+                    key = a.get('doi') or a.get('_id') or _norm(a.get('title') or '')
+                    entry = cite_count.setdefault(key, dict(paper=a, count=0, wids=set()))
+                    entry['count'] += 1
+                    entry['wids'].add(wid)
+            if direction == 'common_cites':
+                threshold = min_shared if min_shared > 0 else default_min
+                kept = {k: v for k, v in cite_count.items() if v['count'] >= threshold}
+                if not kept and threshold > 1:
+                    kept = {k: v for k, v in cite_count.items() if v['count'] >= 1}
+                    warnings.append('未找到共同引用文献，已回退展示合并引用文献')
+            else:
+                kept = cite_count
+            for v in kept.values():
+                a = v['paper']
+                a['shared_refs'] = v['count']
+                a['cites_seed'] = True
+                a['reason'] = f'引用了 {v["count"]}/{n_seeds} 篇种子论文'
+                pool.append(a)
 
     if mode == 'similar' and not internal_only and resume_state is None:
         found = _dois(query)
@@ -886,7 +1070,16 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             raise ValueError('无法确认种子，请核对 DOI 或完整题名。' + ' '.join(warnings))
         keywords = focus or seed['title']
         expand()
-    if not internal_only:
+    if prescreen:
+        from core import explore_recall
+        paths, pagination_out = explore_recall.collect(
+            dict(params, keywords=keywords), [s for s in sources if not (resolved and s == 'arxiv')],
+            recent_start if use_recent_pass else None, resume=resume_state, fetch=fetch_raw,
+            extra=extra_fetch, oa=oa_raw, cr_filter=cr_filter_str, oa_fields=_OA, s2_fields=_S2,
+            warnings=warnings, pool=pool, cancelled=is_cancelled, progress=progress_cb,
+            remaining=lambda: requests_left, passes=_paper_passes)
+        has_more_out = any(p['has_more'] for p in paths)
+    elif not internal_only:
         texts = [keywords, *params.get('extra_queries', [])]
         use_paginated = deep or unlimited or limit > page_size or resume_state is not None
         if use_paginated:
@@ -990,27 +1183,16 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             expand()
             if resolved:
                 pool = [a for a in pool if explore_scope.matches_paper(a, resolved)]
-    rows, by_doi, by_title = [], {}, {}
+    from core.paper_identity import combine
+    valid = []
     for a in pool:
         title, doi = _norm(a['title']), a['doi']
         if (not title or doi in excluded or explore_identity.excluded(a)
                 or (mode == 'similar' and
                     (title == _norm(seed['title']) or doi and doi == seed['doi']))):
             continue
-        old = by_doi.get(doi) if doi else by_title.get(title)
-        if old:
-            for key, value in a.items():
-                if not old.get(key):
-                    old[key] = value
-            old['sources'] = sorted(set(old['sources']+a['sources']))
-            if old['doi']:
-                by_doi[old['doi']] = old
-            by_title[title] = old
-        else:
-            rows.append(a)
-            by_title[title] = a
-            if doi:
-                by_doi[doi] = a
+        valid.append(a)
+    rows = list(combine(valid))
     rows = [a for a in rows if (not start or a['year'] >= start) and (not end or 0 < a['year'] <= end)
             and (not kind or a['type'] == kind)]
     if kind == 'review' and 'crossref' in sources:
@@ -1033,6 +1215,9 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
     result = dict(seed=seed, papers=out_papers,
                   total=len(rows), queries=queries, warnings=warnings,
                   pagination=pagination_out, has_more=has_more_out, paused_reason=paused_reason)
+    if prescreen:
+        result['paths'] = paths
+        result['requests_used'] = min(int(params.get('max_requests') or _MAX_DEEP_REQUESTS), _MAX_DEEP_REQUESTS) - requests_left
     if params.get('agent') is True:
         result['pool'] = rows
     return result

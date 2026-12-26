@@ -1,4 +1,5 @@
 """Report HTTP contracts using only temporary files, SQLite, and mocked services."""
+from contextlib import closing
 import copy
 import http.client
 import json
@@ -27,7 +28,7 @@ class ReportHTTPTests(unittest.TestCase):
         self.html = self.md.with_suffix(".html")
         self.html.write_text("<h1>fixed version two</h1>", encoding="utf-8")
         self.db_path = root / "test.sqlite"
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("CREATE TABLE daily_reports (report_date TEXT, file_path TEXT, total_found INT, total_pushed INT, push_results TEXT, kind TEXT, created_at TEXT)")
             conn.execute("INSERT INTO daily_reports VALUES (?, ?, 4, 2, '{}', 'daily', 'now')", ("2026-09-11", str(self.md)))
         self.state = {"running": False, "last_stats": {"digest_version_id": 7, "digest_version": 2}}
@@ -152,6 +153,8 @@ class ReportHTTPTests(unittest.TestCase):
         from digest.service import DigestService
         db = Database(str(Path(self.temp.name) / "recovery.sqlite"))
         self.addCleanup(db.close)
+        # Handler.finish closes the request thread's connection on the context DB.
+        self.server.context.db = db
         version_id = db.save_digest_version(digest_date="2026-09-11", items=[])["version_id"]
         db.init_digest_sends(version_id, ["email"])
         db.claim_digest_send(version_id, "email", "original-claim")
@@ -192,7 +195,16 @@ class ReportHTTPTests(unittest.TestCase):
         self.assertIsNone(self.get_json("/api/digests/7")["artifacts"][1]["url"])
         for path in ("/reports/%2e%2e/secret.html", "/reports/%2fetc/passwd", "/reports/%5csecret.html"):
             self.assertEqual(self.request(path)[0], 400)
-        (self.output / "escape.html").symlink_to(outside)
+
+    def test_report_symlink_outside_output_is_rejected(self):
+        outside = Path(self.temp.name) / "secret.html"
+        outside.write_text("secret", encoding="utf-8")
+        try:
+            (self.output / "escape.html").symlink_to(outside)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Windows 用户没有创建符号链接的权限")
         self.assertEqual(self.request("/reports/escape.html")[0], 400)
 
     def test_encoded_artifact_names_can_be_downloaded(self):

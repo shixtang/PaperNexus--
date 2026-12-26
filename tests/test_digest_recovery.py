@@ -1,4 +1,5 @@
 """Recovery regressions: temporary file databases, real threads, mock transport only."""
+from contextlib import closing
 import hashlib
 import sqlite3
 import tempfile
@@ -286,34 +287,33 @@ class DigestMigrationBackupTests(unittest.TestCase):
     def test_wal_backup_precedes_new_version_tables_and_preserves_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "old.db"
-            conn = sqlite3.connect(path)
-            self.addCleanup(conn.close)
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA wal_autocheckpoint=0")
-            conn.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, doi TEXT, title TEXT, journal TEXT, authors TEXT, pub_date TEXT, url TEXT, abstract TEXT, relevance REAL, processed INTEGER DEFAULT 0)")
-            conn.execute("INSERT INTO articles(id, title) VALUES(41, 'committed WAL article')")
-            conn.commit()
-            db = Database(str(path))
-            db.close()
-            backups = list(Path(tmp).glob("old.backup-*.db"))
-            self.assertEqual(len(backups), 1)
-            with sqlite3.connect(backups[0]) as backup:
-                self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0], "ok")
-                self.assertEqual(backup.execute("SELECT id,title FROM articles").fetchone(), (41, "committed WAL article"))
-                self.assertIsNone(backup.execute("SELECT name FROM sqlite_master WHERE name='digest_versions'").fetchone())
-            db = Database(str(path))
-            db.close()
-            self.assertEqual(len(list(Path(tmp).glob("old.backup-*.db"))), 1)
+            with closing(sqlite3.connect(path)) as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA wal_autocheckpoint=0")
+                conn.execute("CREATE TABLE articles (id INTEGER PRIMARY KEY, doi TEXT, title TEXT, journal TEXT, authors TEXT, pub_date TEXT, url TEXT, abstract TEXT, relevance REAL, processed INTEGER DEFAULT 0)")
+                conn.execute("INSERT INTO articles(id, title) VALUES(41, 'committed WAL article')")
+                conn.commit()
+                db = Database(str(path))
+                db.close()
+                backups = list(Path(tmp).glob("old.backup-*.db"))
+                self.assertEqual(len(backups), 1)
+                with closing(sqlite3.connect(backups[0])) as backup, backup:
+                    self.assertEqual(backup.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+                    self.assertEqual(backup.execute("SELECT id,title FROM articles").fetchone(), (41, "committed WAL article"))
+                    self.assertIsNone(backup.execute("SELECT name FROM sqlite_master WHERE name='digest_versions'").fetchone())
+                db = Database(str(path))
+                db.close()
+                self.assertEqual(len(list(Path(tmp).glob("old.backup-*.db"))), 1)
 
     def test_backup_failure_stops_migration_before_ddl(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "old.db"
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.execute("CREATE TABLE sentinel (id INTEGER)")
             with patch.object(Database, "_backup_before_migration", side_effect=OSError("no space")):
                 with self.assertRaises(OSError):
                     Database(str(path))
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(), [("sentinel",)])
 
 

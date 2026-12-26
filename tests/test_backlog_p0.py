@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import sqlite3
 import tempfile
@@ -10,7 +11,7 @@ class BacklogTests(unittest.TestCase):
     def test_old_database_preview_apply_restore_preserves_relations(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'legacy.db'
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 conn.executescript('''
                     CREATE TABLE articles(id INTEGER PRIMARY KEY, pub_date TEXT, score_status TEXT,
                         processed INTEGER DEFAULT 0, starred INTEGER DEFAULT 0, note TEXT);
@@ -35,13 +36,13 @@ class BacklogTests(unittest.TestCase):
             applied = backlog.apply(path, '2026-09-13')
             self.assertEqual(applied['changed'], 3)
             self.assertTrue(Path(applied['backup_path']).exists())
-            with sqlite3.connect(applied['backup_path']) as conn:
+            with closing(sqlite3.connect(applied['backup_path'])) as conn, conn:
                 self.assertNotIn('processing_status', {r[1] for r in conn.execute('PRAGMA table_info(articles)')})
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(conn.execute('SELECT processing_status FROM articles WHERE id=1').fetchone()[0], 'outside_window')
                 conn.execute("UPDATE articles SET score_status='ok' WHERE id=3")
             self.assertEqual(backlog.restore(path, applied['batch_id']), 2)
-            with sqlite3.connect(path) as conn:
+            with closing(sqlite3.connect(path)) as conn, conn:
                 self.assertEqual(conn.execute('SELECT processing_status FROM articles WHERE id=3').fetchone()[0], 'eligible')
                 self.assertEqual(conn.execute('SELECT note FROM articles WHERE id=1').fetchone()[0], 'PRIVATE NOTE')
                 for table in ('chat_messages', 'topic_papers', 'digest_items'):
