@@ -19,10 +19,38 @@ def _dump(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def display_stats(db, eid, version, info, hits, year):
+    """Summarize the immutable version, not the current page or active UI filters."""
+    screen = info["prescreen"]
+    rows = db.execute("""
+        SELECT json_extract(paper,'$.year'), selected, json_extract(paper,'$.outcome'),
+               json_extract(paper,'$.selected_round')
+        FROM explore_candidates WHERE eid=? AND version=?""", (eid, version)).fetchall()
+    if len(rows) != screen.get("eligible"):
+        return
+    def stats(values):
+        years = [int(str(v)) if str(v).isdigit() else 0 for v in values]
+        return dict(total=len(years), recent=sum(year - 4 <= y <= year for y in years),
+                    unknown=sum(not y for y in years), future=sum(y > year for y in years))
+    screen["year_stats"] = dict(
+        year=year, eligible=stats(r[0] for r in rows), selected=stats(r[0] for r in rows if r[1]),
+        recommended=stats(r[0] for r in rows if r[2] in ("高相关", "部分相关")),
+        retained=stats(p.get("year") for p in hits), top=stats(p.get("year") for p in hits[:10]))
+    trace = info.get("agent") or {}
+    if not trace.get("state_schema"):
+        for r in trace.get("rounds", []):
+            outcomes = [x[2] for x in rows if x[1] and x[3] == r["round"]]
+            if outcomes and len(outcomes) == r.get("candidates") and all(outcomes):
+                r.update(uncertain=outcomes.count("待核实"), conflicts=outcomes.count("判据冲突"),
+                         failed=outcomes.count("判读失败"), unjudged=outcomes.count("队列内未判读"))
+            elif r.get("candidates"):
+                r["legacy_counts"] = True
+
+
 def summary(snapshot):
     return {k: snapshot[k] for k in (
         "fetched_unique", "eligible", "selected", "outside_queue", "paths", "rounds",
-        "requests", "has_more", "added_candidates", "warnings") if k in snapshot}
+        "requests", "has_more", "added_candidates", "warnings", "citation_recovered", "year_stats", "policy") if k in snapshot}
 
 
 def save(db, eid, version, snapshot):

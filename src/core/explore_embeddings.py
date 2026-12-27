@@ -32,7 +32,7 @@ def _paths(model=MODEL):
 
 def status(model=MODEL):
     folder, _ = _paths(model)
-    from core import explore_downloads
+    from core import explore_downloads, explore_runtime
     files_present, verified = explore_downloads.inspect_files(model, folder)
     # Older installations can use a different ONNX export or local snapshot.
     # Only label files checked against our pinned manifest as verified.
@@ -42,7 +42,8 @@ def status(model=MODEL):
         all((folder / f).is_file() for f in ("config.json", "tokenizer_config.json", "tokenizer.json"))
         and any(folder.glob("*.safetensors")))
     files_ready = verified or local
-    dependencies_ready = explore_downloads.dependencies_ready(model)
+    runtime = explore_runtime.active(folder) if files_ready else None
+    dependencies_ready = bool(runtime) or explore_downloads.dependencies_ready(model)
     download = explore_downloads.download_status(model, ready=verified)
     if not files_ready:
         if files_present:
@@ -58,7 +59,10 @@ def status(model=MODEL):
         available=not error,
         reason=error,
         model=model,
-        device="CPU" if model == MINI else "运行时检测",
+        device=runtime["device"] if runtime else ("CPU" if model == MINI else "运行时检测"),
+        runtime_verified=bool(runtime),
+        preference=runtime["preference"] if runtime else "auto",
+        gpu_name=explore_runtime.gpu_name(),
         files_ready=files_ready,
         files_verified=verified,
         dependencies_ready=dependencies_ready,
@@ -70,14 +74,13 @@ def status(model=MODEL):
     )
 
 
-def start_download(model=MODEL):
+def start_download(model=MODEL, *, device="auto"):
     if model not in MODELS:
         raise ValueError("未知本地模型")
-    from core import explore_downloads
+    from core import explore_downloads, explore_runtime
+    explore_runtime.target(device)
     current = status(model)
-    if current["files_ready"]:
-        return current
-    explore_downloads.start(model)
+    explore_downloads.start(model, device=device, reuse_files=current["files_ready"])
     return status(model)
 
 
@@ -115,10 +118,17 @@ def clear_cache():
 
 
 def similarities(query, papers, cancel=None, *, model=MODEL):
+    from core import explore_runtime
     if not status(model)["available"]:
         raise FileNotFoundError()
     folder, cache = _paths(model)
     texts = [query if model == MINI else PROMPT + query] + [p["title"] + "\n" + (p.get("abstract") or "") for p in papers]
+    runtime = explore_runtime.active(folder) or {}
+    return run_encoder(runtime.get("python", sys.executable), folder, cache, texts, cancel,
+                       device=runtime.get("device", "auto"))
+
+
+def run_encoder(python, folder, cache, texts, cancel=None, *, device="auto"):
     end = time.monotonic() + TIMEOUT
 
     def check():
@@ -134,7 +144,7 @@ def similarities(query, papers, cancel=None, *, model=MODEL):
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                    HF_HUB_DISABLE_TELEMETRY="1", TOKENIZERS_PARALLELISM="false")
         with subprocess.Popen(
-            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), str(folder), str(cache)],
+            [str(python), "-I", "-B", str(Path(__file__).resolve()), str(folder), str(cache), device],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
         ) as proc:
@@ -157,7 +167,7 @@ def similarities(query, papers, cancel=None, *, model=MODEL):
             if proc.returncode:
                 raise RuntimeError("encoder failed")
         result = json.loads(output)
-        return result["scores"], dict(model=model, device=result["device"], cache_hits=result["hits"])
+        return result["scores"], dict(model=folder.name, device=result["device"], cache_hits=result["hits"])
     finally:
         _lock.release()
 
@@ -241,7 +251,7 @@ def encode_minilm(session, tokenizer, texts, np, *, dimensions=384):
 
 class _MiniEncoder:
     """Match both bundled pooled and upstream BERT token-level ONNX contracts."""
-    def __init__(self, folder):
+    def __init__(self, folder, device="cpu"):
         import onnxruntime as ort
         from tokenizers import Tokenizer
         self.tokenizer = Tokenizer.from_file(str(folder / "tokenizer.json"))
@@ -249,8 +259,12 @@ class _MiniEncoder:
         self.tokenizer.enable_padding()
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 3
-        self.session = ort.InferenceSession(str(folder / "model.onnx"), opts,
-                                            providers=["CPUExecutionProvider"])
+        provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
+        if device == "cuda":
+            ort.preload_dlls(directory="")
+        self.session = ort.InferenceSession(str(folder / "model.onnx"), opts, providers=[provider])
+        if provider not in self.session.get_providers():
+            raise RuntimeError("requested ONNX provider unavailable")
 
     def encode(self, texts, **_):
         import numpy as np
@@ -261,15 +275,18 @@ if __name__ == "__main__":
     texts = json.loads(sys.stdin.buffer.read())
     import numpy as np
     folder, cache = map(Path, sys.argv[1:3])
+    requested = sys.argv[3] if len(sys.argv) > 3 else "auto"
     if folder.name == MINI:
-        device = "cpu"
+        device = "cuda" if requested == "cuda" else "cpu"
 
         def load_model():
-            return _MiniEncoder(folder)
+            return _MiniEncoder(folder, device)
     else:
         import torch
         from sentence_transformers import SentenceTransformer
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = ("cuda" if torch.cuda.is_available() else "cpu") if requested == "auto" else requested
+        if device == "cuda" and not torch.cuda.is_available():
+            raise RuntimeError("CUDA unavailable")
 
         def load_model():
             return SentenceTransformer(str(folder), device=device, local_files_only=True,

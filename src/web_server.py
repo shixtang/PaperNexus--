@@ -37,7 +37,8 @@ from digest.service import DigestError, DigestService
 from main import (DEFAULT_SCHEDULER_TIMEZONE, get_scheduler_timezone, load_config,
                   load_config_from_obj, run_once, setup_logging, validate_config,
                   validate_scheduler_time, RunBusyError, RunLock)
-from utils.explore_ranks import annotate_articles
+from utils.explore_ranks import annotate_articles, resolver as journal_resolver, serials
+from utils.journal_data import Manager as JournalDataManager
 from utils.paths import resolve_against_root, resolve_config_file
 
 logger = logging.getLogger("web")
@@ -360,6 +361,7 @@ class WebContext:
 
         db_path = self.config.get("database", {}).get("path", "data/db/chem_daily.db")
         self.db_path = Path(db_path).resolve()
+        self.journal_data = JournalDataManager(self.db_path)
 
         web_cfg = self.config.get("web", {})
         self.api_token = os.environ.get("WEB_API_TOKEN") or web_cfg.get("api_token")
@@ -446,10 +448,8 @@ def _list_articles(ctx: WebContext, query: dict[str, list[str]]) -> dict[str, An
             "SELECT id, doi, title, journal, authors, pub_date, url, relevance, analysis, "
             "abstract, starred, tags, created_at, topic, relevance_reason, score_status, score_error, "
             "evidence_level, analysis_status, read_status, relevance_feedback, "
-            "zotero_key, discovered_via, cited_count, sim_prior, title_zh, "
-            "jm.if_value AS impact_factor, jm.cas_zone AS cas_zone "
+            "zotero_key, discovered_via, cited_count, sim_prior, title_zh "
             "FROM articles a "
-            "LEFT JOIN journal_metrics jm ON a.journal = jm.name "
             f"WHERE {where_clause} "
             f"ORDER BY {order} "
             "LIMIT ? OFFSET ?"
@@ -659,11 +659,14 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
         relevance = 8.0
 
     fetched_from = ""
+    journal_ids = serials({"journal_issns": data.get("journal_issns")})
     if (doi or arxiv_id) and (not title or not journal or not abstract):
         work, fetched_from = (_lookup_arxiv_metadata(arxiv_id) if arxiv_id
                               else _lookup_doi_metadata(ctx, doi))
         if work:
             title = title or work.get("title") or ""
+            if not journal or journal == work.get("journal"):
+                journal_ids = serials(work) or journal_ids
             journal = journal or work.get("journal") or ""
             abstract = abstract or work.get("abstract") or ""
             pub_date = pub_date or work.get("pub_date") or ""
@@ -687,6 +690,7 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
                 "doi": doi,
                 "title": title,
                 "journal": journal,
+                "journal_issns": list(journal_ids),
                 "authors": authors,
                 "pub_date": pub_date,
                 "url": url,
@@ -698,6 +702,7 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
         "doi": doi,
         "title": title,
         "journal": journal,
+        "journal_issns": list(journal_ids),
         "authors": authors,
         "pub_date": pub_date,
         "url": url or (f"https://doi.org/{doi}" if doi else ""),
@@ -740,7 +745,7 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
 
     # 文章此时已写入：后续附加信息（期刊指标等）失败不得改写成"添加失败"
     try:
-        metric = ctx.db.get_journal_metric(journal) if journal else None
+        metric = journal_resolver(ctx.db.db_path).resolve(article)
     except Exception as e:  # noqa: BLE001
         logger.warning("期刊指标查询失败（不影响已入库的文章）: %s", e)
         metric = None
@@ -749,7 +754,7 @@ def _manual_add_article(ctx: WebContext, data: dict[str, Any]) -> tuple[dict[str
         "id": new_id,
         "fetched_from": fetched_from,
         "fetched_from_openalex": fetched_from.startswith("openalex"),
-        "impact_factor": (metric or {}).get("if_value"),
+        "impact_factor": (metric or {}).get("impact_factor"),
         "cas_zone": (metric or {}).get("cas_zone"),
         "message": "已加入文献库（默认收藏，避免被低分清理）",
     }, 200
@@ -1081,13 +1086,9 @@ def _get_article_detail(ctx: WebContext, article_id: int) -> Optional[dict[str, 
         item["has_analysis"] = bool(item.get("analysis"))
         item["chat_count"] = ctx.db.get_article_chat_count(article_id)
         item["watched"] = ctx.db.is_seed_watched(article_id)
-        metric = ctx.db.get_journal_metric(item.get("journal") or "")
-        if metric:
-            item["impact_factor"] = metric.get("if_value")
-            item["cas_zone"] = metric.get("cas_zone")
-        else:
-            item["impact_factor"] = None
-            item["cas_zone"] = None
+        annotate_articles([item], ctx.db.db_path, conn)
+        item.setdefault("impact_factor", None)
+        item.setdefault("cas_zone", None)
         return item
     finally:
         conn.close()
@@ -2915,6 +2916,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json_response({"ok": True, "time": datetime.now().isoformat(timespec="seconds")})
                 return
 
+            if path == "/api/journal-metrics/data":
+                self._json_response(dict(ok=True, readonly=self.ctx.readonly, **self.ctx.journal_data.status()))
+                return
             if path == "/api/journal-metrics":
                 self._json_response(_journal_metrics_list(self.ctx))
                 return
@@ -3763,6 +3767,27 @@ class Handler(BaseHTTPRequestHandler):
                     self._json_response(json.loads(body), code=code)
                 return
 
+            if path == "/api/journal-metrics/data":
+                if not self._require_token():
+                    return
+                try:
+                    data = _read_json_body(self, 16 * 1024 * 1024)
+                    kind, action = data.get("kind"), data.get("action")
+                    if action not in ("check", "download", "import"):
+                        raise ValueError("未知指标操作")
+                    content = None
+                    if action != "check" and kind not in ("cas", "scu"):
+                        raise ValueError("请选择指标来源")
+                    if action == "import":
+                        if not isinstance(data.get("content"), str) or not data["content"].strip():
+                            raise ValueError("请选择要导入的文件")
+                        content = data["content"].encode("utf8")
+                    self.ctx.journal_data.start("check" if action == "check" else kind, content)
+                    self._json_response(dict(ok=True, started=True))
+                except ValueError as exc:
+                    self._json_response(dict(ok=False, error=str(exc)), code=400)
+                return
+
             if path == "/api/journal-metrics":
                 if not self._require_token():
                     return
@@ -4033,6 +4058,9 @@ def _serve(ctx, host, port):
     server.context = ctx  # type: ignore[attr-defined]
     if not ctx.readonly:
         threading.Thread(target=ctx.explorer.schedule, daemon=True).start()
+        if ((ctx.config.get("web") or {}).get("auto_journal_grades", True)
+                and not ctx.db_path.with_name("scu-ranks.json").exists()):
+            ctx.journal_data.start("scu", automatic=True)
 
     web_cfg = ctx.config.get("web", {})
     scheduled = not ctx.readonly and (ctx.enable_scheduler or web_cfg.get("enable_weekly_scheduler"))

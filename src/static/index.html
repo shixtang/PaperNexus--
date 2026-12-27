@@ -845,9 +845,18 @@
       <div class="settings-grid" id="settingsContent"></div>
       <div class="card">
         <h3>期刊指标</h3>
-        <p class="small muted" style="margin-top:0;">
-          影响因子与中科院分区保存在本地 journal_metrics 表。可用内置种子重置（会覆盖手工修改）。
-        </p>
+        <div id="journalDataStatus" aria-live="polite">正在读取指标版本…</div>
+        <div class="row" id="journalDataActions">
+          <button class="secondary" data-journal-operation="check">检查更新</button>
+          <button class="secondary" data-journal-operation="cas">重新下载分区表</button>
+          <button class="secondary" data-journal-operation="scu">获取或更新川大分级</button>
+          <button class="secondary" data-journal-operation="import">导入数据</button>
+          <input type="file" id="journalDataFile" accept=".csv,.json" hidden>
+        </div>
+        <p class="small muted">支持导入 CAS 2025 CSV 或川大分级 JSON。导入只在本机处理。检查更新和下载会访问
+          <a href="https://github.com/yeahzelin/journal-rank-data" target="_blank" rel="noopener noreferrer">分区表来源</a> 或
+          <a href="https://chromewebstore.google.com/detail/aikhhfekpgfmdcoloneojoijaaoomnen" target="_blank" rel="noopener noreferrer">川大分级来源</a>，不发送论文。</p>
+        <p class="small muted">下方重置只覆盖参考期刊的手工指标，已安装的分区表保留。</p>
         <div class="row">
           <button class="secondary" onclick="Settings.reseedMetrics()" title="用代码内置种子覆盖">重置内置种子</button>
           <span id="jcrMsg" class="small"></span>

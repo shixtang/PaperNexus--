@@ -20,7 +20,7 @@ const Explorer = (() => {
       directory:"data/models/Qwen3-Embedding-0.6B"
     },
     "all-MiniLM-L6-v2": {
-      label:"MiniLM", note:"英文计划 · CPU", bytes:90871461,
+      label:"MiniLM", note:"英文计划", bytes:90871461,
       repo:"sentence-transformers/all-MiniLM-L6-v2",
       sourceUrl:"https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2",
       directory:"data/models/all-MiniLM-L6-v2"
@@ -249,9 +249,11 @@ const Explorer = (() => {
     const journal=String(p?.journal||"").toLowerCase();
     return /(conference|congress|symposium|workshop|proceedings of (?:the )?\d)/.test(journal);
   }
-  let data={}, id=0, version=0, mode="keyword", tab="overview", active=0, filter="", busy=false, timer;
+  let data={}, id=0, version=0, mode="sentence", tab="overview", active=0, filter="", busy=false, timer;
+  let forceHomeRender=false;
   const selected=new Set();
-  const listFields=["term","journal","rank","scu","flags","sort","sortDir","min","abstractFilter","minIF","yearFrom","yearTo","excludeConf","authorFilter"];
+  const archivedSelection=new Set();
+  const listFields=["term","journal","rank","scu","flags","sort","sortDir","min","abstractFilter","minIF","yearFrom","yearTo","excludeConf","authorFilter","identityFilter"];
   const paperViews=new Map();
   let detailClosed=false, route=null, historyItems=[], historyRequest=0, refreshSeq=0, lastOpened=null;
   let listPage=1, listPageSize=50;
@@ -320,6 +322,7 @@ const Explorer = (() => {
           <select id="xp-filter" aria-label="筛选历史"><option value="">全部活动记录</option><option value="starred">已置顶</option><option value="interval">持续追踪</option>
             ${Object.entries(modes).map(([k,v])=>`<option value="${k}">${v}</option>`).join("")}
             <option value="archived">已归档</option></select>
+          <div id="xp-archivedTools" class="xp-archive-tools" aria-label="已归档批量操作" hidden></div>
           <div id="xp-history"></div>
         </aside>
         <div id="xp-content"></div>
@@ -330,8 +333,8 @@ const Explorer = (() => {
     $("toggle").onclick=()=>setSide($("rail").hidden,true);
     $("railClose").onclick=()=>setSide(false);
     $("railBackdrop").onclick=()=>setSide(false);
-    $("filter").onchange=e=>{filter=e.target.value;historyList();};
-    $("find").oninput=historyList;
+    $("filter").onchange=e=>{filter=e.target.value;archivedSelection.clear();historyList();};
+    $("find").oninput=()=>{archivedSelection.clear();historyList();};
     defaultSide();
     compactMedia.addEventListener("change",defaultSide);
   }
@@ -376,7 +379,15 @@ const Explorer = (() => {
   }
   let question="",draft=null,scopeCtrl=null;
   let adaptive=emptyAdaptive();
-  let adaptivePlanSeq=0,authorSeq=0;
+  let adaptivePlanSeq=0,authorSeq=0,intentSeq=0,authorIntentPending=false;
+  let manualAuthorOpen=false;
+  let authorFlow=emptyAuthorFlow();
+  const discoverSeq={primary:0,secondary:0};
+  const profileSeq={primary:0};
+  const authorDecisionBusy=new Set();
+  const authorReviewBusy=new Set();
+  const authorReviewAdvice=new Map();
+  let scholars=[], scholarsLoaded=false, scholarsLoading=false, scholarsError="", scholarSeq=0;
   let syncState=null, syncTimer=null, syncSeq=0;
   const SYNC_POLL_MS=1500, SYNC_TIMEOUT_MS=15000;
   let embeddingSeq=0, embeddingTimer=null, embeddingStatus=null;
@@ -392,7 +403,7 @@ const Explorer = (() => {
     const model=$("embeddingModel").value, info=EMBEDDING_MODELS[model];
     if(!info)return;
     $("embeddingMeta").innerHTML=`<div class="xp-embedding-facts">
-        <span>下载大小 <b>${esc(formatBytes(info.bytes))}</b></span>
+        <span>模型下载大小 <b>${esc(formatBytes(info.bytes))}</b></span>
         <span>服务端保存位置 <code>${esc(info.directory)}</code></span></div>
       <div class="xp-meta">来源 <a href="${esc(info.sourceUrl)}" target="_blank" rel="noopener noreferrer">Hugging Face · ${esc(info.repo)} ↗</a></div>`;
   }
@@ -403,30 +414,51 @@ const Explorer = (() => {
     const state=embeddingStatus?.model===model?embeddingStatus:null;
     const d=state?.download, legacy=state&&!d;
     const status=d?.status||"idle", active=embeddingActive();
+    const managed=typeof state?.runtime_verified==="boolean";
+    const device=$("embeddingDevice");
+    device.disabled=active||Boolean(state&&!managed);
+    const verified=Boolean(state?.runtime_verified);
+    const installing=active&&Boolean(d?.stage);
+    const choice=device.value, auto=state?.gpu_name?"cuda":"cpu";
+    const target=choice==="auto"?auto:choice;
+    const changed=verified&&(state.preference!==choice||state.device!==target);
+    $("embeddingHardware").textContent=managed?
+      (state.gpu_name?"检测到 "+state.gpu_name:"未检测到 NVIDIA 显卡")+
+      " · 自动选择 "+(auto==="cuda"?"GPU":"CPU"):"";
+    $("embeddingVerification").textContent=verified?
+      "推理已验证 · "+(state.device==="cuda"?"GPU / CUDA":"CPU"):"推理尚未验证";
+    $("embeddingVerification").dataset.ready=String(verified);
     const ready=Boolean(state?.files_ready), personal=ready&&state.files_verified===false;
     const deps=Boolean(state?.dependencies_ready);
     Object.assign(panel.dataset,{model,status,filesReady:String(ready),dependenciesReady:String(deps),
       hasContract:state?String(!legacy):""});
     const files=$("embeddingFilesState"), libraries=$("embeddingDepsState");
     const fileStates={running:"下载中",cancelling:"正在取消",failed:"下载失败",cancelled:"已取消"};
-    files.textContent="模型文件 · "+(!d?"未检查":fileStates[status]||
-      (personal?"已找到本地版本":ready?"已校验就绪":"尚未就绪"));
-    libraries.textContent="运行依赖 · "+(!d?"未检查":deps?"已安装":"未安装");
+    files.textContent="模型文件 · "+(!d?"未检查":ready?(personal?"已找到本地版本":"已校验就绪"):
+      fileStates[status]||"尚未就绪");
+    libraries.textContent="运行依赖 · "+(!d?"未检查":installing?"准备中":verified?"独立环境已安装":deps?"已安装":"未安装");
     files.dataset.ready=String(ready);
     libraries.dataset.ready=String(deps);
-    $("embeddingInstallBox").hidden=!d||deps||!state.install_command;
+    $("embeddingInstallBox").hidden=!d||managed||deps||!state.install_command;
     $("embeddingInstall").textContent=state?.install_command||"";
     const download=$("embeddingDownload"), cancel=$("embeddingCancel");
     const conflict=status==="failed"&&d?.retryable===false;
-    download.disabled=Boolean(legacy||active||ready||conflict);
-    download.textContent=conflict?"请先处理文件冲突":legacy?"当前服务不支持模型下载":ready?"已有模型文件":
+    download.disabled=Boolean(legacy||active||(!managed&&ready)||conflict);
+    download.textContent=conflict?"请先处理文件冲突":legacy?"当前服务不支持模型下载":
+      managed?(active?(status==="cancelling"?"正在取消…":installing?"正在配置…":"正在下载…"):
+        status==="failed"||status==="cancelled"?"重试安装":!ready?"下载模型并安装环境":
+        changed?"切换设备并验证":verified?"重新验证推理":"安装运行环境并验证"):
+      !state?"下载模型并安装环境":ready?"已有模型文件":
       ({running:"正在下载…",cancelling:"正在取消…",failed:"重试下载",cancelled:"重新下载"}[status]||"下载模型文件");
     cancel.hidden=!active;
     cancel.disabled=status==="cancelling";
     const progress=$("embeddingProgress"), text=$("embeddingProgressText");
-    progress.hidden=!(active||status==="completed");
+    progress.hidden=!(active||status==="completed"&&(!managed||verified));
     text.textContent="";
-    if(!progress.hidden){
+    if(installing){
+      progress.removeAttribute("value");
+      text.textContent=d.stage;
+    }else if(!progress.hidden){
       const total=Number(state.total_bytes)||EMBEDDING_MODELS[model].bytes;
       const done=status==="completed"?total:Math.min(total,Math.max(0,Number(d.downloaded_bytes)||0));
       progress.max=total;
@@ -437,15 +469,18 @@ const Explorer = (() => {
     const error=$("embeddingDownloadError");
     error.hidden=status!=="failed";
     error.textContent=d?.error||"";
-    let note="选择模型后可直接下载，已有模型可点「检查本地模型」。下载不会安装依赖或开启探索语义排序。";
+    let note="点击安装后会自动配置独立环境并验证推理。已有模型文件会保留。";
     if(legacy)note="当前服务版本较旧，请重启服务后再下载。";
-    else if(active)note=status==="cancelling"?"正在取消下载…":"模型下载到运行 PaperNexus 的电脑，可稍后点「检查本地模型」查看进度。";
+    else if(active)note=status==="cancelling"?"正在取消…":"任务在服务端运行，可稍后点「检查本地模型」查看进度。";
     else if(conflict)note="本地文件已保留。处理后点「检查本地模型」，也可继续使用基础排序。";
-    else if(status==="failed")note="下载未完成，可重试或继续使用基础排序。";
-    else if(status==="cancelled")note="已取消下载，可重新下载。";
+    else if(status==="failed")note=verified?"安装未完成，原有环境仍可用。":"安装未完成，可重试或继续使用基础排序。";
+    else if(status==="cancelled")note="已取消，可重新安装。";
+    else if(changed)note="点击「切换设备并验证」后生效。目前仍使用已验证的设备。";
+    else if(verified)note="本地推理已通过，勾选「本地 Embedding 排序」即可使用。";
+    else if(managed&&ready)note="已找到模型文件，可直接安装独立运行环境，无需重复下载模型。";
     else if(state?.available)note=personal?"已找到手动配置的模型，将保留现有文件。":"模型和运行依赖已就绪。";
     else if(state)note=(state.reason||"模型尚未就绪")+"，可使用基础排序。";
-    if(model==="all-MiniLM-L6-v2")note+=" MiniLM 就绪后，新刊速览会自动用于本地预选。";
+    if(model==="all-MiniLM-L6-v2")note+=" 新刊预选仍使用主环境中的 CPU 依赖。";
     $("embeddingStatus").textContent=note;
   }
   function scheduleEmbeddingPoll(seq){
@@ -469,10 +504,14 @@ const Explorer = (() => {
       $("embeddingStatus").textContent=write?"正在提交请求…":"正在检查本地模型…";
     }
     try{
-      const result=write?await post(action,{model}):
+      const result=write?await post(action,{model,device:$("embeddingDevice").value}):
         await API.get(endpoint+"?embedding_status=1&model="+encodeURIComponent(model));
       if(!valid())return;
       if(result.model!==model)throw Error("模型状态不匹配，请刷新后重试");
+      if(result.download?.status==="running"&&result.download.device)
+        $("embeddingDevice").value=result.download.device;
+      else if(!embeddingStatus&&result.preference&&!$("embeddingDevice").dataset.edited)
+        $("embeddingDevice").value=result.preference;
       embeddingStatus=result;
       renderEmbeddingState();
       if(embeddingActive())scheduleEmbeddingPoll(seq);
@@ -481,7 +520,7 @@ const Explorer = (() => {
       renderEmbeddingState();
       const msg=e.message||"无法获取模型状态";
       $("embeddingStatus").textContent=msg+"。点击「检查本地模型」重新获取进度。";
-      if(action==="downloadEmbedding"&&!embeddingActive())$("embeddingDownload").textContent="重试下载";
+      if(action==="downloadEmbedding"&&!embeddingActive())$("embeddingDownload").textContent="重试安装";
       if(action!=="poll")notice(msg,true);
     }
   }
@@ -629,7 +668,7 @@ const Explorer = (() => {
       "abstract_source","abstract_url","abstract_date","abstract_errors","saved","zotero","zotero_key","article_id",
       "ai_score","ai_reason","summary_zh","difference","model","basis","evaluated_at","agent_tier","agent_basis",
       "agent_reason","agent_evidence","agent_error","agent_verified","score","reason","type","journal","year","citations",
-      "impact_factor","cas_zone","cas_top","jcr","scu_grade","identity_warning"];
+      "impact_factor","cas_zone","cas_top","jcr","scu_grade","journal_match","journal_metadata_source","identity_warning"];
     for(let i=0;i<newPapers.length;i++){
       const old=oldPapers[i], fresh=newPapers[i];
       for(const field of fields){
@@ -998,7 +1037,7 @@ const Explorer = (() => {
       refreshHistory();
     }else{
       refreshHistory(data.items);
-      if(!poll||!$("search"))home();
+      if(forceHomeRender||!$("search")){forceHomeRender=false;home();}
     }
     if(gen===translationGeneration&&Array.isArray(next.translation_jobs)){
       mergeJobsFromResponse(next.translation_jobs,{history:!reqId,gen});
@@ -1012,15 +1051,16 @@ const Explorer = (() => {
     const requested=route;
     route=null;
     task(async()=>{
-      if(!requested)return refresh();
+      if(!requested){if(draft)forceHomeRender=true;return refresh();}
       const {page,target,hit,returning,targetVersion,seedQuery}=requested;
       if(seedQuery){
-        mode="similar";
+        adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;resetAuthorFlowState();
+        mode="similar";forceHomeRender=true;
         await open(0);
         if($("query")){$("query").value=seedQuery;$("query").focus();}
         return;
       }
-      if(page==="home")return open(0);
+      if(page==="home"){resetHomeDefaults();forceHomeRender=true;return open(0);}
       if(hit){
         await open(hit.id,hit.version,"papers");
         reveal(hit.rank-1);
@@ -1051,8 +1091,16 @@ const Explorer = (() => {
     });
   }
   function navigate(page,target,hit,extra={}){
+    intentSeq++;
     route={page,target:Number(target)||0,hit,returning:root.hidden,...extra};
     showView("explorer");
+  }
+  function resetHomeDefaults(){
+    mode="sentence";
+    adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;intentSeq++;
+    manualAuthorOpen=false;
+    resetAuthorFlowState();
+    draft=null;
   }
   function openRoute(raw){
     const m=/^explorer\/(\d+)(?:\/v(\d+))?(?:\/(overview|papers|reading|ai))?$/.exec(String(raw||""));
@@ -1085,6 +1133,10 @@ const Explorer = (() => {
       <p class="lede">从研究问题或一篇论文出发。每次探索单独保存，选中的文献才加入文献库。</p></div></header>
       <form class="xp-box" id="xp-search">
         <div id="xp-modes"></div>
+        <div id="xp-authorEntry" class="xp-author-entry">
+          <button type="button" class="xp-author-entry-btn" data-action="authorMode">作者检索</button>
+          <span class="xp-meta">按姓名、ORCID 或 OpenAlex ID 查作者，免模型；无需先填主输入框，核对候选身份后确认。</span>
+        </div>
         <div class="xp-query-wrap">
           <textarea aria-label="检索内容" aria-describedby="xp-exampleHelp" id="xp-query" rows="3" maxlength="3000" placeholder=" " required></textarea>
           <button type="button" id="xp-example" class="xp-example" tabindex="-1" title="点击填入示例"></button>
@@ -1106,9 +1158,11 @@ const Explorer = (() => {
             <button type="button" class="secondary small-btn" data-year-preset="5">近5年</button>
             <button type="button" class="secondary small-btn" data-year-preset="">不限</button>
           </span>
-          <label title="不限年份时优先拉取近 5 年高相关文献并在排序中提高近期权重，同时保留经典文献">排序偏好
+          <label title="排序偏好不限制年份。只看近五年请用左侧年份快捷键。">排序偏好
             <select id="xp-preferRecent" aria-label="检索排序偏好">
-              <option value="recent" selected>优先新文献（兼顾经典）</option>
+              <option value="latest">最新研究优先</option>
+              <option value="recent" selected>近年优先（兼顾经典）</option>
+              <option value="classic">经典与高影响力优先</option>
               <option value="relevance">综合相关</option>
             </select>
           </label>
@@ -1138,7 +1192,7 @@ const Explorer = (() => {
         <p class="xp-meta" id="xp-agentHint" hidden>智能体在共享调用预算内自动进行多轮检索、摘要补查、小批判读与引文扩展；预算用尽或达到上限即停止并保留已判读结果，未判读文献单独统计。会向当前模型发送研究需求、候选论文题名和可用摘要，可能产生额外费用；不读取全文，不自动保存到文献库，也不支持自动追踪更新。</p>
         <p id="xp-screenUpgrade" class="xp-warning" hidden>当前服务仍在使用旧版初筛。重启网页服务并刷新页面后，才能使用完整候选列表和本地向量排序。</p>
         <div id="xp-screenOptions" class="xp-screen-options" hidden>
-          <strong>初筛增强</strong> <span class="xp-meta">两项均可关闭，基础排序始终可用。</span>
+          <strong>初筛增强</strong> <span class="xp-meta">可按需开启，关闭时使用基础排序。</span>
           <div class="xp-group"><label><input type="checkbox" id="xp-localEmbedding"> 本地 Embedding 排序</label>
           <select id="xp-embeddingModel" aria-label="本地向量模型">
             ${Object.entries(EMBEDDING_MODELS).map(([value,info])=>`<option value="${esc(value)}">${esc(info.label)} · ${esc(info.note)} · 约 ${esc(formatBytes(info.bytes))}</option>`).join("")}
@@ -1148,25 +1202,34 @@ const Explorer = (() => {
           <div id="xp-embeddingStatus" role="status" class="xp-meta"></div>
           <div id="xp-embeddingPanel" class="xp-embedding-panel" data-model="">
             <div id="xp-embeddingMeta" class="xp-embedding-meta"></div>
+            <div class="xp-group"><label>安装设备
+              <select id="xp-embeddingDevice" aria-label="安装设备">
+                <option value="auto">自动选择（优先 GPU）</option>
+                <option value="cuda">NVIDIA GPU / CUDA</option>
+                <option value="cpu">仅 CPU</option>
+              </select></label><span class="xp-meta" id="xp-embeddingHardware"></span></div>
+            <div class="xp-meta">首次安装会从 PyPI 或 PyTorch 下载运行依赖，GPU 版可能额外下载数 GB。设备设置对本机该模型生效。</div>
             <div class="xp-embedding-states">
               <span id="xp-embeddingFilesState" class="xp-embedding-state">模型文件：未检查</span>
               <span id="xp-embeddingDepsState" class="xp-embedding-state">运行依赖：未检查</span>
+              <span id="xp-embeddingVerification" class="xp-embedding-state">推理尚未验证</span>
             </div>
             <div id="xp-embeddingInstallBox" class="xp-embedding-install" hidden>
               <div class="xp-meta">请在运行 PaperNexus 的 Python 环境中安装依赖，完成后重新检查。</div>
               <div class="xp-group"><code id="xp-embeddingInstall" class="xp-embedding-command"></code><button type="button" class="secondary small-btn" id="xp-embeddingCopyInstall">复制命令</button></div>
             </div>
             <div class="xp-group xp-embedding-actions">
-              <button type="button" class="secondary small-btn" id="xp-embeddingDownload">下载模型文件</button>
-              <button type="button" class="secondary small-btn" id="xp-embeddingCancel" hidden>取消下载</button>
+              <button type="button" class="secondary small-btn" id="xp-embeddingDownload">下载模型并安装环境</button>
+              <button type="button" class="secondary small-btn" id="xp-embeddingCancel" hidden>取消任务</button>
               <span id="xp-embeddingProgressText" class="xp-meta" role="status"></span>
             </div>
             <progress id="xp-embeddingProgress" aria-label="模型下载进度" class="xp-embedding-progress" value="0" max="1" hidden></progress>
             <div id="xp-embeddingDownloadError" class="xp-warning" role="alert" hidden></div>
           </div>
-          <div class="xp-group"><label><input type="checkbox" id="xp-semantic"> OpenAlex 语义检索</label>
+          <div class="xp-group" id="xp-semanticWrap"><label><input type="checkbox" id="xp-semantic"> OpenAlex 语义检索</label>
           <span id="xp-semanticHint" class="xp-meta"></span></div>
         </div>
+        <div id="xp-authorFlow"></div>
         <div id="xp-adaptivePanels" class="xp-adaptive-panels"></div>
         <details><summary>数据来源与命名</summary><div class="xp-group">
         <label><input name="source" type="checkbox" value="openalex" checked> OpenAlex</label>
@@ -1179,7 +1242,11 @@ const Explorer = (() => {
         <input class="xp-fill" id="xp-name" maxlength="180" placeholder="探索名称（可选）"></div></details>
         <p class="xp-meta" id="xp-similarHint" hidden></p>
       </form>
-      <section id="xp-resume" aria-label="继续探索"></section>`;
+      <section id="xp-resume" aria-label="继续探索"></section>
+      <section class="xp-box xp-adaptive xp-scholars" aria-label="我的学者">
+        <div class="xp-adaptive-head"><b>我的学者</b><span class="xp-meta">显式保存的作者档案，可快速复用；收藏与追踪独立</span></div>
+        <div id="xp-scholars"></div>
+      </section>`;
     scopeCtrl=ExploreScope.mount($("scope"));
     $("limitMode").onchange=syncDeep;
     $("pauseEvery").onchange=syncDeep;
@@ -1203,10 +1270,16 @@ const Explorer = (() => {
       embeddingSeq++;
       stopEmbeddingPoll();
       embeddingStatus=null;
+      $("embeddingDevice").value="auto";
+      delete $("embeddingDevice").dataset.edited;
       renderEmbeddingMeta();
       renderEmbeddingState();
       $("embeddingCopyInstall").textContent="复制命令";
       if($("localEmbedding").checked)updateEmbedding();
+    };
+    $("embeddingDevice").onchange=()=>{
+      $("embeddingDevice").dataset.edited="1";
+      renderEmbeddingState();
     };
     $("embeddingCheck").onclick=()=>updateEmbedding();
     $("embeddingDownload").onclick=()=>updateEmbedding("downloadEmbedding");
@@ -1222,13 +1295,14 @@ const Explorer = (() => {
       }
     });
     if(draft){
-      $("localEmbedding").checked=Boolean(draft.local_embedding);
-      if(draft.embedding_model)$("embeddingModel").value=draft.embedding_model;
-      $("semantic").checked=Boolean(draft.openalex_semantic);
       for(const [name,value] of Object.entries(draft.fields)) $(name).value=value;
       root.querySelectorAll("input[name=source]").forEach(el=>{el.checked=draft.sources.includes(el.value);});
       if(draft.deep!==undefined)$("deep").checked=Boolean(draft.deep);
       if(draft.agent!==undefined)$("agent").checked=Boolean(draft.agent);
+      const ctx=screenContext();
+      $("localEmbedding").checked=Boolean(ctx.topic&&data.prescreen_available&&draft.local_embedding);
+      if(draft.embedding_model&&EMBEDDING_MODELS[draft.embedding_model])$("embeddingModel").value=draft.embedding_model;
+      $("semantic").checked=Boolean(ctx.agent&&draft.openalex_semantic);
       scopeCtrl.restore(draft.scope);
       draft=null;
     }
@@ -1239,7 +1313,12 @@ const Explorer = (() => {
     switchMode(mode);
 
     const query=$("query");
-    query.oninput=()=>{if(mode==="sentence")resetAdaptiveForQueryChange();};
+    query.oninput=()=>{
+      intentSeq++;
+      if(mode!=="sentence")return;
+      resetAdaptiveForQueryChange();
+      if(authorFlow.active){resetAuthorFlowState();renderAdaptive();}
+    };
     function fillExample(){
       if(query.value)return;
       query.value=examples[mode];
@@ -1273,6 +1352,111 @@ const Explorer = (() => {
       e.preventDefault();
       task(async()=>{
         const val=k=>$(k).value.trim();
+        const home=mode==="sentence"&&!authorFlow.active&&!$("agent")?.checked&&!adaptive.author&&homepageRequest(val("query"));
+        if(home){
+          const original=val("query");
+          let intent={authors:[]};
+          if(home.rest){
+            const res=await post("author_intent",{query:home.rest});
+            if(mode!=="sentence"||val("query")!==original||authorFlow.active)return "";
+            intent=normalizeAuthorIntent(res.intent);
+          }
+          applyAuthorIntent(intent,original);
+          if(!intent.authors?.length||/^(?:这个|该|这位|此人|这名|这位老师)$/.test(authorFlow.primary.query))authorFlow.primary.query="";
+          authorFlow.primary.homepage=home.url;
+          authorFlow.primarySiteOpen=true;
+          renderAdaptive();
+        }
+        if(mode==="sentence"&&authorFlow.active){
+          syncAuthorInputsFromDom();
+          if(e.submitter?.hasAttribute("data-author-quick")&&!authorFlow.primary.homepage.trim())throw Error("请填写教师官网链接。");
+          if(!authorFlow.primarySelected&&authorFlow.primary.homepage.trim()&&!profileValid()&&
+              (!authorFlow.searchedPrimary||e.submitter?.hasAttribute("data-author-quick"))){
+            if(!await resolveAndSelect())return "";
+          }
+          syncAuthorInputsFromDom();
+          if(!authorFlow.primarySelected){
+            if(!String(authorFlow.primary.query||"").trim())throw Error("请输入作者姓名、ORCID 或 OpenAlex ID。");
+            const ok=await runAuthorDiscover("primary");
+            if(!ok)return "";
+            if(authorFlow.errorPrimary)throw Error("作者查询失败："+authorFlow.errorPrimary);
+            if(!authorFlow.primaryCandidates.length)throw Error("未找到匹配作者，请调整姓名、机构或补充资料后重试。");
+            return "已查找候选作者，请核对身份并选择候选作者后再确认。";
+          }
+          if(authorFlow.secondaryEnabled&&!authorFlow.secondarySelected){
+            if(!String(authorFlow.secondary.query||"").trim())throw Error("请填写第二位作者的姓名、ORCID 或 OpenAlex ID，或移除第二位作者。");
+            const ok=await runAuthorDiscover("secondary");
+            if(!ok)return "";
+            if(authorFlow.errorSecondary)throw Error("第二位作者查询失败："+authorFlow.errorSecondary);
+            if(!authorFlow.secondaryCandidates.length)throw Error("未找到第二位作者候选，请调整条件或移除第二位作者。");
+            return "已查找第二位作者候选，请分别核对并选择后再确认。";
+          }
+          const modeVal=val("limitMode");
+          let limit=0;
+          if(modeVal==="custom"){
+            limit=Number(val("limit"));
+            if(!Number.isInteger(limit)||limit<1)throw Error("自定义篇数需为大于 0 的整数。");
+          }else{
+            limit=Number(modeVal)||0;
+          }
+          const pause_every=Number(val("pauseEvery")||0);
+          const pause_seconds=pause_every===0?0:(pause_every>=1000?180:120);
+          const deep=limit===0||limit>200;
+          const journal_scope=scopeCtrl.value();
+          const sort_preference=val("preferRecent")||"relevance";
+          const prefer_recent=["latest","recent"].includes(sort_preference);
+          const primary=authorFlow.primarySelected;
+          const primaryIds=authorIdsOf(primary);
+          const primaryId=String(primary.id||primaryIds[0]||"").trim();
+          if(!primaryId)throw Error("已选作者缺少 OpenAlex ID，请重新查找并选择。");
+          const authorName=String(primary.name||primary.alias||authorFlow.primary.query||"").trim();
+          const body={mode:"sentence",sources:["openalex"],name:val("name"),query:authorName||primaryId,focus:"",
+            year_from:Number(val("start")),year_to:Number(val("end")),type:val("type"),limit,pause_every,pause_seconds,deep,
+            prefer_recent,sort_preference,use_ai:false,agent:false,
+            author_id:primaryId,author_name:authorName,
+            author_role:["any","first","corresponding"].includes(authorFlow.role)?authorFlow.role:"any"};
+          if(primaryIds.length>1)body.author_ids=primaryIds;
+          if(primary.picks||(profileValid()&&authorFlow.primaryCandidates.length>1))body.author_selection_only=true;
+          body.author_evidence=true;
+          body.identity_institution=String(authorFlow.primary.institution||primary.institution||"").trim();
+          body.identity_department=String(authorFlow.primary.department||primary.department||"").trim();
+          body.identity_coauthor=String(authorFlow.primary.coauthor||"").trim();
+          if(profileValid())body.profile_token=authorFlow.primaryProfile.token;
+          const reuse=authorFlow.primaryReuse||{};
+          if(reuse.profile_eid)body.profile_eid=String(reuse.profile_eid);
+          if(reuse.profile_scholar_id)body.profile_scholar_id=String(reuse.profile_scholar_id);
+          if(authorFlow.useScopus)body.use_scopus=true;
+          const authorOrcid=String(authorFlow.primary.orcid||primary.orcid||"").trim();
+          if(authorOrcid)body.author_orcid=authorOrcid;
+          if(journal_scope)body.journal_scope=journal_scope;
+          const restrict=String(authorFlow.authorInstitution||"").trim();
+          if(restrict)body.author_institution=restrict;
+          if(authorFlow.secondaryEnabled&&authorFlow.secondarySelected){
+            const second=authorFlow.secondarySelected;
+            const coIds=authorIdsOf(second);
+            if(!coIds.length)throw Error("已选第二位作者缺少 OpenAlex ID，请重新查找并选择。");
+            body.coauthor_ids=coIds;
+            body.coauthor_name=String(second.name||second.alias||authorFlow.secondary.query||"").trim();
+          }
+          const topic=String(authorFlow.topic||"").trim();
+          if(topic){
+            body.author_topic=topic;
+            body.local_embedding=Boolean(authorFlow.localEmbedding);
+            if(body.local_embedding)body.embedding_model=authorFlow.embeddingModel||$("embeddingModel").value;
+          }
+          if(Array.isArray(authorFlow.cas)&&authorFlow.cas.length)body.author_cas=[...authorFlow.cas];
+          if(Array.isArray(authorFlow.jcr)&&authorFlow.jcr.length)body.author_jcr=[...authorFlow.jcr];
+          let result;
+          try{
+            result=await post("create",body);
+          }catch(e){
+            if(isProfileTokenError(e?.message)){invalidatePrimaryProfile("edit");renderAdaptive();}
+            throw e;
+          }
+          resetAuthorFlowState();adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+          await open(result.id,0,"papers");
+          return "";
+        }
         const sources=[...root.querySelectorAll("input[name=source]:checked")].map(x=>x.value);
         const authorSelected=mode==="sentence"&&Boolean(adaptive.author);
         if((!sources.length&&!authorSelected) || (!val("query")&&!authorSelected)) throw Error("请输入检索内容并至少选择一个来源。");
@@ -1291,10 +1475,11 @@ const Explorer = (() => {
         const deep=limit===0||limit>200;
         const journal_scope=scopeCtrl.value();
         if(!authorSelected && journal_scope && sources.every(x=>x==="arxiv")) throw Error("仅检索 arXiv 时请清除期刊范围，或选择其他来源。");
-        const prefer_recent=val("preferRecent")==="recent";
+        const sort_preference=val("preferRecent")||"relevance";
+        const prefer_recent=["latest","recent"].includes(sort_preference);
         const queryText=val("query");
         const base={mode,sources,name:val("name"),query:queryText,focus:mode==="similar"?val("focus"):"",
-          year_from:Number(val("start")),year_to:Number(val("end")),type:val("type"),limit,pause_every,pause_seconds,deep,prefer_recent,
+          year_from:Number(val("start")),year_to:Number(val("end")),type:val("type"),limit,pause_every,pause_seconds,deep,prefer_recent,sort_preference,
           use_ai:mode==="research"&&$("auto").checked,...(journal_scope?{journal_scope}:{})};
         if(mode==="sentence"&&adaptive.author){
           const author=adaptive.author;
@@ -1302,7 +1487,8 @@ const Explorer = (() => {
           if(adaptive.plan){collectPlanFromDom();plan=normalizePlan(adaptive.plan);}
           const rawRole=plan?.role||adaptive.authorRole||"any";
           const role=["any","first","corresponding"].includes(rawRole)?rawRole:"any";
-          const body={...base,sources:["openalex"],agent:false,author_id:String(author.id||""),author_name:author.name||adaptive.authorQuery.trim(),author_role:role};
+          const authorName=String(author.name||adaptive.authorQuery.trim()||queryText).trim();
+          const body={...base,query:authorName||queryText,sources:["openalex"],agent:false,author_id:String(author.id||""),author_name:author.name||adaptive.authorQuery.trim(),author_role:role};
           if(Array.isArray(author.author_ids)&&author.author_ids.length>1)body.author_ids=author.author_ids;
           if(plan){
             body.year_from=plan.year_from;
@@ -1331,7 +1517,53 @@ const Explorer = (() => {
           if(!isPureAuthorPlan(plan)&&!hasMeaningfulCriteria(plan))throw Error("主题探索至少需要一条有效的研究判据（如研究设计、主要结果或主要贡献）；仅按作者检索时可留空判据。请添加判据或重新生成计划。");
           if(plan.year_from&&plan.year_to&&plan.year_from>plan.year_to)throw Error("起始年份不能晚于截止年份。");
           if(plan.author_name&&!adaptive.author)throw Error("计划中提到作者，请先在上方选择候选作者，或清空计划中的作者姓名后按主题检索。");
+          if((base.year_from&&plan.year_from&&base.year_from!==plan.year_from)||
+             (base.year_to&&plan.year_to&&base.year_to!==plan.year_to))
+            throw Error("年份设置与预览计划不一致，请统一两处年份或清空外层年份。");
           const result=await post("create",{...base,agent:true,adaptive_plan:plan,local_embedding:Boolean(data.prescreen_available&&$("localEmbedding").checked),embedding_model:$("embeddingModel").value,openalex_semantic:Boolean(data.prescreen_available&&$("semantic").checked&&sources.includes("openalex"))});
+          adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+          await open(result.id,0,"papers");
+          return;
+        }
+        if(mode==="sentence"){
+          let intent=null;
+          const expectedQuery=queryText;
+          const intentAtStart=++intentSeq;
+          const stillCurrent=()=>intentAtStart===intentSeq&&mode==="sentence"&&
+            ($("query")?.value.trim()||"")===expectedQuery&&!$("agent")?.checked&&!authorFlow.active;
+          let res;
+          try{
+            authorIntentPending=true;
+            res=await post("author_intent",{query:queryText});
+          }catch(e){
+            if(!stillCurrent())return "";
+            throw Error("作者意图检测失败："+(e?.message||"请求失败"));
+          }finally{
+            authorIntentPending=false;
+          }
+          if(!stillCurrent())return "";
+          intent=normalizeAuthorIntent(res?.intent);
+          if(intent&&intent.is_author){
+            if(!stillCurrent())return "";
+            applyAuthorIntent(intent,expectedQuery);
+            if(String(authorFlow.primary.query||"").trim()){
+              const ok=await runAuthorDiscover("primary");
+              if(!ok)return "";
+              if(authorFlow.errorPrimary)throw Error("作者查询失败："+authorFlow.errorPrimary);
+            }
+            if(authorFlow.secondaryEnabled&&String(authorFlow.secondary.query||"").trim()){
+              const ok2=await runAuthorDiscover("secondary");
+              if(!ok2)return "";
+            }
+            return "识别为作者检索，请核对作者身份与候选作者后再确认。";
+          }
+          if(!stillCurrent())return "";
+          const body={...base,agent:false};
+          if(data.prescreen_available){
+            body.local_embedding=Boolean($("localEmbedding").checked);
+            body.embedding_model=$("embeddingModel").value;
+          }
+          const result=await post("create",body);
           adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
           await open(result.id,0,"papers");
           return;
@@ -1356,6 +1588,8 @@ const Explorer = (() => {
       },"正在提取 DOI…");
     };
     historyList();
+    if(!scholarsLoaded&&!scholarsLoading)loadScholars();
+    else renderScholars();
     announce("home");
   }
   function syncDeep(){
@@ -1376,6 +1610,13 @@ const Explorer = (() => {
   function updateSubmitLabel(){
     if(!$("submit"))return;
     if(mode==="sentence"){
+      if(authorFlow.active){
+        if(!authorFlow.primarySelected&&!authorFlow.searchedPrimary&&authorFlow.primary.homepage.trim()&&!profileValid())$("submit").textContent="识别官网并检索 →";
+        else if(!authorFlow.primarySelected)$("submit").textContent="查找候选作者";
+        else if(authorFlow.secondaryEnabled&&!authorFlow.secondarySelected)$("submit").textContent="查找第二位候选作者";
+        else $("submit").textContent="确认并开始作者检索 →";
+        return;
+      }
       if(adaptive.author){$("submit").textContent="确认并开始作者检索 →";return;}
       if($("agent")?.checked){
         const queryText=$("query")?.value.trim()||"";
@@ -1389,10 +1630,13 @@ const Explorer = (() => {
     $("submit").textContent="开始探索 →";
   }
   function syncAgent(){
-    const enabled=mode==="sentence" && $("agent").checked;
+    const authorMode=mode==="sentence"&&(authorFlow.active||(Boolean(adaptive.author)&&!adaptive.plan));
+    if(authorMode&&$("agent")?.checked)$("agent").checked=false;
+    const enabled=mode==="sentence" && !authorMode && Boolean($("agent")?.checked);
     $("agentHint").hidden=!enabled;
+    if($("agentWrap"))$("agentWrap").hidden=mode!=="sentence"||authorMode;
     syncScreenOptions();
-    $("sentence").hidden=mode!=="sentence" || enabled;
+    $("sentence").hidden=mode!=="sentence" || enabled || authorMode;
     $("deepHint").hidden=enabled;
     updateSubmitLabel();
   }
@@ -1410,15 +1654,21 @@ const Explorer = (() => {
       :"种子论文由 OpenAlex、Crossref 或 Semantic Scholar 识别。其他来源可补充检索。";
   }
   function switchMode(value) {
+    intentSeq++;
     mode=value;
-    if(mode!=="sentence"){adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;}
+    if(mode!=="sentence"){
+      adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+      resetAuthorFlowState();
+    }
     $("modes").innerHTML=tabbar("mode",modes,mode);
     $("example").textContent="例如："+examples[mode];
     $("exampleHelp").textContent=(mode==="similar"?"可输入 DOI、链接或完整论文标题。":"")+"输入框为空时，按 Tab 或点击示例填入";
+    if(mode==="sentence")$("exampleHelp").textContent+="。也可以输入教师 HTTPS 主页，提交后将读取该网页并核验代表作。";
     $("exampleStatus").textContent="";
     $("sentence").hidden=mode!=="sentence";
     $("seed").hidden=mode!=="similar";
     $("use").hidden=mode!=="research";
+    if($("authorEntry"))$("authorEntry").hidden=mode!=="sentence";
     if(mode!=="sentence" && $("agent"))$("agent").checked=false;
     if($("agentWrap"))$("agentWrap").hidden=mode!=="sentence";
     syncAgent();
@@ -1437,7 +1687,7 @@ const Explorer = (() => {
     if(!Array.isArray(list))return [];
     return list.map(c=>{
       const kind=["must","prefer","exclude"].includes(c?.kind)?c.kind:"must";
-      return {label:String(c?.label??"").trim(),kind,terms:splitTerms(c?.terms)};
+      return {label:String(c?.label??"").trim(),kind,any_of:String(c?.any_of||"").trim(),terms:splitTerms(c?.terms)};
     }).filter(c=>c.label||c.terms.length);
   }
   function hasMeaningfulCriteria(plan){
@@ -1517,6 +1767,7 @@ const Explorer = (() => {
       plan.criteria=critRows.map(row=>({
         label:row.querySelector("[data-crit-label]")?.value.trim()||"",
         kind:row.querySelector("[data-crit-kind]")?.value||"must",
+        any_of:row.querySelector("[data-crit-group]")?.value.trim()||"",
         terms:splitTerms(row.querySelector("[data-crit-terms]")?.value||"")
       })).filter(c=>c.label||c.terms.length);
     }
@@ -1627,6 +1878,8 @@ const Explorer = (() => {
     if(mode!=="sentence"||($("query")?.value.trim()||"")!==expected)return null;
     const plan=normalizePlan(res?.plan);
     if(!plan.queries.length&&!plan.author_name)throw Error("规划结果缺少检索式，请调整需求后重试。");
+    if(Number($("start")?.value))plan.year_from=Number($("start").value);
+    if(Number($("end")?.value))plan.year_to=Number($("end").value);
     if(!isPureAuthorPlan(plan)&&!hasMeaningfulCriteria(plan))throw Error("规划结果缺少有效的研究判据（需覆盖研究设计、关键结果或主要贡献等）。请调整需求后点击「重新生成计划」手动重试，系统不会自动重复调用模型。");
     authorSeq++;
     adaptive.plan=plan;adaptive.planForQuery=expected;adaptive.staleNote=false;
@@ -1673,13 +1926,16 @@ const Explorer = (() => {
       <p class="xp-meta xp-plan-hint">硬排除词只按字面匹配题名与摘要，仅由你在本界面明确填写；模型生成的排除条件只在判据区按语境核验，不会成为关键词黑名单。</p>
       <div class="xp-plan-block">
         <div class="xp-plan-head"><b>检索式</b><span class="xp-meta">按这些英文检索式召回</span><span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="planAddQuery">＋ 添加检索式</button></div>
+        <p class="xp-meta">首条为主检索式，首轮最多使用 4 条。排序偏好不限制年份，起止年份会严格筛选。确认后会调用模型判读，每次任务最多 24 次模型调用。</p>
         <div class="xp-plan-rows">${plan.queries.map((q,i)=>`<div class="xp-plan-row" data-query-row><span class="xp-plan-idx">${i+1}</span><input class="xp-fill" data-query-input value="${esc(q)}" aria-label="检索式 ${i+1}" maxlength="500"><button type="button" class="secondary small-btn" data-action="planRemoveQuery" data-value="${i}" ${plan.queries.length<=1?"disabled":""} aria-label="删除检索式 ${i+1}">删除</button></div>`).join("")||'<div class="xp-meta" data-query-empty>暂无检索式，可添加；仅按作者检索时可留空。</div>'}</div>
       </div>
       <div class="xp-plan-block">
         <div class="xp-plan-head"><b>研究条件（判据）</b><span class="xp-meta">由模型逐条核验证据；必须未满足或命中排除判据才排除，资料不足单列待核验，不按关键词硬过滤</span><span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="planAddCriterion">＋ 添加判据</button></div>
+        <p class="xp-meta">必选条件须由同一篇论文满足。若几项任选其一，在这些必选项上填相同组名。偏好和排除项不分组。</p>
         <div class="xp-plan-rows">${plan.criteria.map((c,i)=>`<div class="xp-crit-row" data-crit-row>
           <input data-crit-label value="${esc(c.label)}" placeholder="判据名称，如 主要贡献为计算筛选" aria-label="判据 ${i+1} 名称" maxlength="80">
           <select data-crit-kind aria-label="判据 ${i+1} 类型">${kinds.map(([k,l])=>`<option value="${k}" ${c.kind===k?"selected":""}>${l}</option>`).join("")}</select>
+          <input data-crit-group value="${esc(c.any_of||"")}" aria-label="判据 ${i+1} 任选组" maxlength="32" placeholder="任选组（可空）" title="同名组的必选条件满足一项即可。留空须同时满足。">
           <input data-crit-terms value="${esc(c.terms.join(", "))}" placeholder="英文匹配词组（仅作核验提示），逗号分隔" aria-label="判据 ${i+1} 词组" maxlength="500">
           <button type="button" class="secondary small-btn" data-action="planRemoveCriterion" data-value="${i}" aria-label="删除判据 ${i+1}">删除</button>
         </div>`).join("")||'<div class="xp-meta" data-crit-empty>暂无判据；主题探索至少需要一条判据，仅按作者检索时可留空。</div>'}</div>
@@ -1718,8 +1974,8 @@ const Explorer = (() => {
         const idShown=ids.slice(0,8);
         const orcid=a.orcid?`ORCID ${esc(a.orcid)} · <a href="https://orcid.org/${encodeURIComponent(a.orcid)}" target="_blank" rel="noopener noreferrer">查看 ORCID ↗</a>`:"ORCID 未提供";
         return `<div class="xp-author-card ${isSelected?"selected":""}" role="listitem">
-          <div class="xp-author-main"><b>${esc(a.name||"未命名作者")}</b><span class="xp-meta">OpenAlex ${esc(a.id)} · ${Number(a.works_count)||0} 篇作品</span>${match?'<span class="xp-mark xp-affil-match">匹配计划机构</span>':""}</div>
-          ${ids.length>1?`<div class="xp-meta xp-author-ids">合并作者 ID：${idShown.map(id=>`<span class="xp-author-id">${esc(id)}</span>`).join("、")}${ids.length>idShown.length?` 等 ${ids.length} 个`:""}</div>`:""}
+          <div class="xp-author-main"><b>${esc(a.name||"未命名作者")}</b><span class="xp-meta">记录 ${esc(a.id)} · ${Number(a.works_count)||0} 篇作品</span>${match?'<span class="xp-mark xp-affil-match">匹配计划机构</span>':""}</div>
+          ${ids.length>1?`<div class="xp-meta xp-author-ids">同名记录编号：${idShown.map(id=>`<span class="xp-author-id">${esc(id)}</span>`).join("、")}${ids.length>idShown.length?` 等 ${ids.length} 个`:""}</div>`:""}
           <div class="xp-meta xp-author-affils" title="${esc(a.affiliation)}">历史机构：${affShown.length?affShown.map(aff=>`<span class="${institutionMatches([aff],planInstitution)?"xp-affil-match":""}">${esc(aff)}</span>`).join("；"):"未提供"}${affs.length>affShown.length?` 等 ${affs.length} 个`:""}</div>
           <div class="xp-meta">${orcid}</div>
           <div class="xp-group"><button type="button" class="${isSelected?"":"secondary "}small-btn" data-action="authorSelect" data-value="${i}">${isSelected?"已选择":"选择此作者"}</button></div>
@@ -1732,8 +1988,8 @@ const Explorer = (() => {
     const selectedIds=Array.isArray(selected?.author_ids)&&selected.author_ids.length?selected.author_ids:(selected?.id?[selected.id]:[]);
     const selectedIdShown=selectedIds.slice(0,8);
     const selectedHtml=selected?`<div class="xp-author-selected">
-      <div class="xp-adaptive-head"><b>已选作者：${esc(selected.name)}</b><span class="xp-meta">OpenAlex ${esc(selected.id)}${selected.orcid?" · ORCID "+esc(selected.orcid):""}</span><span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="authorClear">取消选择</button></div>
-      ${selectedIds.length>1?`<p class="xp-meta xp-author-ids">合并作者 ID：${selectedIdShown.map(id=>`<span class="xp-author-id">${esc(id)}</span>`).join("、")}${selectedIds.length>selectedIdShown.length?` 等 ${selectedIds.length} 个`:""}</p>`:""}
+      <div class="xp-adaptive-head"><b>已选作者：${esc(selected.name)}</b><span class="xp-meta">记录 ${esc(selected.id)}${selected.orcid?" · ORCID "+esc(selected.orcid):""}</span><span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="authorClear">取消选择</button></div>
+      ${selectedIds.length>1?`<p class="xp-meta xp-author-ids">同名记录编号：${selectedIdShown.map(id=>`<span class="xp-author-id">${esc(id)}</span>`).join("、")}${selectedIds.length>selectedIdShown.length?` 等 ${selectedIds.length} 个`:""}</p>`:""}
       <p class="xp-meta xp-author-affils" title="${esc(selected.affiliation)}">机构：${selectedAffShown.length?selectedAffShown.map(aff=>`<span class="${institutionMatches([aff],planInstitution)?"xp-affil-match":""}">${esc(aff)}</span>`).join("；"):"未提供"}${selectedAffs.length>selectedAffShown.length?` 等 ${selectedAffs.length} 个`:""}</p>
       <div class="xp-plan-grid">
         <label>作者角色<select id="xp-authorRole" aria-label="作者角色">${[["any","不限角色"],["first","第一作者"],["corresponding","通讯作者"]].map(([k,l])=>`<option value="${k}" ${adaptive.authorRole===k?"selected":""}>${l}</option>`).join("")}</select></label>
@@ -1741,8 +1997,8 @@ const Explorer = (() => {
       </div>
       <p class="xp-meta">已选择作者：直接作者检索仅使用作者、作者角色、逐篇署名机构以及年份/文献类型/篇数限制，不应用检索式、主题判据、排除词或期刊分区，也不调用模型。角色只认目标作者本人记录，缺失留待核验；机构限制只作用于逐篇署名，不用于同名消歧。</p>
     </div>`:"";
-    return `<section class="xp-box xp-adaptive xp-author" aria-label="直接查作者">
-      <div class="xp-adaptive-head"><b>直接查作者 · 免模型</b><span class="xp-meta">按姓名查找 OpenAlex 作者，可按计划机构辅助排序；展示合并 ID、历史机构、ORCID 与作品数供消歧</span></div>
+    return `<section class="xp-box xp-adaptive xp-author" aria-label="按姓名或编号快速查找">
+      <div class="xp-adaptive-head"><b>按姓名或编号查找作者 · 免模型</b><span class="xp-meta">按姓名查找作者，可按机构辅助排序；展示机构、历史机构、ORCID 与作品数供核对</span></div>
       <div class="xp-group"><input class="xp-fill" id="xp-authorSearch" type="search" maxlength="120" value="${esc(q)}" placeholder="输入作者英文姓名，如 Dingguo Xu" aria-label="作者姓名"><button type="button" data-action="authorLookup">查找作者</button></div>
       ${resultsHtml}
       ${selectedHtml}
@@ -1751,6 +2007,11 @@ const Explorer = (() => {
   function bindAdaptive(){
     const host=$("adaptivePanels");
     if(!host)return;
+    const manual=host.querySelector("#xp-manualAuthor");
+    if(manual){
+      manual.open=manualAuthorOpen;
+      manual.addEventListener("toggle",()=>{manualAuthorOpen=manual.open;});
+    }
     const authorSearch=host.querySelector("#xp-authorSearch");
     if(authorSearch){
       authorSearch.oninput=e=>{
@@ -1773,6 +2034,7 @@ const Explorer = (() => {
           adaptive.author=null;adaptive.authorLoading=false;
           host.querySelector(".xp-author-selected")?.remove();
           updateSubmitLabel();
+          syncScreenOptions();
         }
       };
       authorSearch.onkeydown=e=>{
@@ -1804,38 +2066,1108 @@ const Explorer = (() => {
       };
       if(el.tagName!=="TEXTAREA")el.addEventListener("keydown",e=>{if(e.key==="Enter")e.preventDefault();});
     });
-    host.querySelectorAll("[data-query-input],[data-crit-label],[data-crit-terms]").forEach(el=>{
+    host.querySelectorAll("[data-query-input],[data-crit-label],[data-crit-terms],[data-crit-group]").forEach(el=>{
       el.oninput=()=>{collectPlanFromDom();};
       el.addEventListener("keydown",e=>{if(e.key==="Enter")e.preventDefault();});
     });
     host.querySelectorAll("[data-crit-kind]").forEach(el=>{el.onchange=()=>{collectPlanFromDom();};});
   }
+  function authorManualHtml(){
+    return `<details class="xp-manual-author" id="xp-manualAuthor"><summary>按姓名或编号快速查找</summary>${authorPanelHtml()}</details>`;
+  }
   function renderAdaptive(){
-    const host=$("adaptivePanels");
-    if(!host)return;
+    const host=$("adaptivePanels"), flowHost=$("authorFlow");
+    if(flowHost){
+      flowHost.innerHTML=(mode==="sentence"&&authorFlow.active)?authorFlowHtml():"";
+      const site=flowHost.querySelector("#xp-authorSite");
+      if(site)site.addEventListener("toggle",()=>{authorFlow.primarySiteOpen=site.open;});
+    }
+    if($("search"))$("search").noValidate=Boolean(mode==="sentence"&&authorFlow.active);
     if(mode!=="sentence"){
-      host.hidden=true;host.innerHTML="";updateSubmitLabel();return;
+      host.hidden=true;host.innerHTML="";syncAgent();return;
+    }
+    if(authorFlow.active){
+      host.hidden=true;host.innerHTML="";syncAgent();return;
     }
     host.hidden=false;
-    host.innerHTML=authorPanelHtml()+planPanelHtml();
+    const showPlan=Boolean($("agent")?.checked)||Boolean(adaptive.plan);
+    host.innerHTML=authorManualHtml()+(showPlan?planPanelHtml():"");
     bindAdaptive();
+    syncAgent();
+  }
+  function emptyAuthorSlot(){
+    return {query:"",institution:"",department:"",doi:"",coauthor:"",profile_text:"",homepage:"",orcid:"",profileAi:false,refresh:false};
+  }
+  function emptyAuthorProfileState(){
+    return {token:"",data:null,loading:false,error:"",rateLimited:false,stale:false,refEdit:"",reused:false};
+  }
+  function emptyAuthorFlow(){
+    return {active:false,origin:"",query:"",primary:emptyAuthorSlot(),secondary:emptyAuthorSlot(),
+      secondaryEnabled:false,primaryCandidates:[],secondaryCandidates:[],primarySelected:null,secondarySelected:null,
+      loadingPrimary:false,loadingSecondary:false,errorPrimary:"",errorSecondary:"",
+      searchedPrimary:false,searchedSecondary:false,primaryWarnings:[],secondaryWarnings:[],
+      primaryExpanded:false,secondaryExpanded:false,primarySiteOpen:false,primaryProfile:emptyAuthorProfileState(),
+      primaryReuse:null,useScopus:false,
+      role:"any",year_from:0,year_to:0,type:"",topic:"",cas:[],jcr:[],
+      authorInstitution:"",localEmbedding:false,embeddingModel:""};
+  }
+  function resetAuthorFlowState(){
+    cancelResolution();
+    discoverSeq.primary++;discoverSeq.secondary++;profileSeq.primary++;intentSeq++;
+    authorFlow=emptyAuthorFlow();
+    const host=$("authorFlow");
+    if(host)host.innerHTML="";
     updateSubmitLabel();
+  }
+  function authorSlotHasInput(slot){
+    const st=authorSlot(slot);
+    return ["query","institution","department","doi","coauthor","profile_text","homepage"].some(key=>String(st?.[key]||"").trim());
+  }
+  function scrollAuthorFlowIntoView(){
+    const panel=$("authorFlowPanel");
+    if(panel)panel.scrollIntoView({block:"start"});
+  }
+  function authorIdsOf(candidate){
+    const raw=Array.isArray(candidate?.author_ids)?candidate.author_ids:[];
+    const out=[];
+    for(const value of [...(candidate?.id?[candidate.id]:[]),...raw]){
+      const id=String(value??"").trim();
+      if(id&&!out.includes(id))out.push(id);
+    }
+    return out;
+  }
+  function normalizeAuthorIntent(raw){
+    const src=raw&&typeof raw==="object"?raw:{};
+    const authors=(Array.isArray(src.authors)?src.authors:[]).map(a=>({
+      name:String(a?.name??"").trim(),
+      institution:String(a?.institution??"").trim(),
+      department:String(a?.department??"").trim()
+    })).filter(a=>a.name).slice(0,2);
+    const cas=(Array.isArray(src.cas)?src.cas:[]).map(x=>Number(x)).filter(x=>[1,2,3,4].includes(x));
+    const jcr=(Array.isArray(src.jcr)?src.jcr:[]).map(x=>String(x??"").trim().toUpperCase()).filter(x=>["Q1","Q2","Q3","Q4"].includes(x));
+    return {
+      is_author:Boolean(src.is_author),
+      authors,
+      role:["any","first","corresponding"].includes(src.role)?src.role:"any",
+      year_from:Number(src.year_from)||0,
+      year_to:Number(src.year_to)||0,
+      topic:String(src.topic??"").trim(),
+      cas:[...new Set(cas)],
+      jcr:[...new Set(jcr)],
+      type:["article","review"].includes(src.type)?src.type:""
+    };
+  }
+  function normalizeAuthorCandidate(a){
+    const raw=a&&typeof a==="object"?a:{};
+    const id=String(raw.id??"").trim();
+    const rawIds=Array.isArray(raw.author_ids)?raw.author_ids.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const affiliation=String(raw.affiliation??"").trim();
+    const affiliations=Array.isArray(raw.affiliations)?raw.affiliations.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const author_ids=[...new Set([...(id?[id]:[]),...rawIds])];
+    const confidence=["high","medium","low","conflict"].includes(raw.confidence)?raw.confidence:"";
+    const evidence=[...new Set((Array.isArray(raw.evidence)?raw.evidence:[]).map(x=>String(x??"").trim()).filter(Boolean))];
+    const conflicts=[...new Set((Array.isArray(raw.conflicts)?raw.conflicts:[]).map(x=>String(x??"").trim()).filter(Boolean))];
+    const seenPapers=new Set();
+    const papers=(Array.isArray(raw.papers)?raw.papers:[]).map(p=>({
+      title:String(p?.title??"").trim(),doi:String(p?.doi??"").trim(),year:Number(p?.year)||0
+    })).filter(p=>p.title||p.doi).filter(p=>{
+      const key=(p.doi||p.title).toLowerCase();
+      if(!key||seenPapers.has(key))return false;
+      seenPapers.add(key);return true;
+    });
+    const coauthors=[...new Set((Array.isArray(raw.coauthors)?raw.coauthors:[]).map(x=>String(x??"").trim()).filter(Boolean))];
+    const saved=Boolean(raw.saved||raw.from_saved)||evidence.some(x=>x.includes("来自保存"));
+    return {...raw,id,name:String(raw.name??"").trim(),orcid:String(raw.orcid??"").trim(),
+      affiliation:affiliation||affiliations[0]||"",affiliations:[...new Set([...(affiliation?[affiliation]:[]),...affiliations])],
+      author_ids,works_count:Number(raw.works_count)||0,confidence,evidence,conflicts,papers,coauthors,
+      alias:String(raw.alias??"").trim(),institution:String(raw.institution??"").trim(),
+      department:String(raw.department??"").trim(),homepage:String(raw.homepage??"").trim(),saved};
+  }
+  function dedupeAuthorCandidates(list){
+    const out=[],seen=new Set();
+    for(const candidate of list){
+      const ids=authorIdsOf(candidate);
+      const orcid=String(candidate.orcid||"").trim().toLowerCase();
+      const key=ids.length?`id:${ids[0].toLowerCase()}`:orcid?`orcid:${orcid}`:
+        `name:${String(candidate.name||"").trim().toLowerCase()}|${String(candidate.institution||candidate.affiliation||candidate.affiliations?.[0]||"").trim().toLowerCase()}`;
+      if(seen.has(key))continue;
+      seen.add(key);out.push(candidate);
+    }
+    return out;
+  }
+  function authorSlot(slot){
+    return slot==="secondary"?authorFlow.secondary:authorFlow.primary;
+  }
+  function authorSelected(slot){
+    return slot==="secondary"?authorFlow.secondarySelected:authorFlow.primarySelected;
+  }
+  function setAuthorSelected(slot,candidate){
+    if(slot==="secondary")authorFlow.secondarySelected=candidate;
+    else authorFlow.primarySelected=candidate;
+  }
+  function authorCandidates(slot){
+    return slot==="secondary"?authorFlow.secondaryCandidates:authorFlow.primaryCandidates;
+  }
+  // Each slot is one person. Its records are alternatives, not coauthors.
+  function authorPicks(slot){
+    const selected=authorSelected(slot);
+    return selected?selected.picks||[selected]:[];
+  }
+  function combineAuthorPicks(slot,picks){
+    if(!picks.length)return null;
+    const ids=[...new Set(picks.flatMap(authorIdsOf))];
+    if(ids.length>20)throw Error("每位作者最多选择 20 个不同的 OpenAlex 编号，请减少勾选。");
+    if(picks.length===1)return picks[0];
+    const first=picks.find(c=>c.saved)||picks[0];
+    const orcids=[...new Set(picks.map(c=>c.orcid).filter(Boolean))];
+    const merge=key=>[...new Set(picks.flatMap(c=>c[key]||[]))];
+    const profileName=slot==="primary"&&profileValid()?authorFlow.primaryProfile.data.name:"";
+    const name=picks.find(c=>c.name===profileName)?.name||first.name;
+    const merged=normalizeAuthorCandidate({...first,author_ids:ids,name,
+      alias:picks.find(c=>c.name!==name)?.name||first.alias||"",
+      orcid:orcids.length===1?orcids[0]:"",works_count:0,papers:merge("papers"),
+      affiliations:merge("affiliations"),coauthors:merge("coauthors"),
+      evidence:merge("evidence"),conflicts:merge("conflicts")});
+    return {...merged,picks,saved:false};
+  }
+  function verifiedAuthorPicks(slot){
+    if(slot!=="primary"||!profileValid())return [];
+    const ids=new Set(authorFlow.primaryProfile.data.references.filter(r=>r.status==="verified").flatMap(r=>r.author_ids));
+    return authorCandidates(slot).filter(c=>c.id&&!c.conflicts.length&&c.confidence!=="conflict"&&
+      authorIdsOf(c).every(id=>ids.has(id)));
+  }
+  function changeAuthorPicks(slot,operation,index){
+    const candidates=authorCandidates(slot);
+    const picks=new Set(authorPicks(slot));
+    if(operation==="clear")picks.clear();
+    else if(operation==="verified")verifiedAuthorPicks(slot).forEach(c=>picks.add(c));
+    else{
+      const c=candidates[index];
+      if(!c?.id)throw Error("该候选缺少 OpenAlex 编号，请重新查找。");
+      if(picks.has(c))picks.delete(c);else picks.add(c);
+    }
+    const selected=combineAuthorPicks(slot,[...picks]);
+    const otherIds=new Set(authorIdsOf(authorSelected(slot==="primary"?"secondary":"primary")));
+    if(authorIdsOf(selected).some(id=>otherIds.has(id)))throw Error("同一档案不能同时作为主作者和第二位共同作者。");
+    setAuthorSelected(slot,selected);
+    if(slot==="primary"&&!candidates.length&&!selected)invalidatePrimaryProfile("clear");
+    // Keep the cards and their open details in place while checking several records.
+    const host=$("authorFlow").querySelector('[data-author-slot="'+slot+'"]');
+    const results=host.querySelector("[data-author-results]");
+    const top=results.getBoundingClientRect().top;
+    host.querySelector("[data-author-selected]").innerHTML=authorSelectedHtml(slot);
+    if(operation==="verified"){
+      const grid=results.querySelector(".xp-author-results");
+      candidates.forEach((c,i)=>{
+        if(picks.has(c)&&!grid.querySelector('[data-candidate-index="'+i+'"]')){
+          grid.insertAdjacentHTML("beforeend",authorCandidateCardHtml(c,slot,i,true));
+        }
+      });
+    }
+    const bar=results.querySelector(".xp-author-picks");
+    if(bar)bar.innerHTML=authorPickBarHtml(slot);
+    for(const card of results.querySelectorAll("[data-candidate-index]")){
+      const on=picks.has(candidates[Number(card.dataset.candidateIndex)]);
+      card.classList.toggle("selected",on);
+      card.querySelector("[data-author-pick]").checked=on;
+      card.querySelector('[data-action="scholarSave"]').hidden=on&&picks.size>1;
+      const btn=card.querySelector('[data-action="authorCandidateSelect"]');
+      btn.classList.toggle("secondary",!on);
+      btn.setAttribute("aria-pressed",String(on));
+      btn.textContent=on?"取消勾选":"选择此档案";
+    }
+    if(top<window.innerHeight&&results.childElementCount)window.scrollBy(0,results.getBoundingClientRect().top-top);
+    updateSubmitLabel();
+  }
+  function applyAuthorIntent(intent,queryText){
+    resetAuthorFlowState();
+    adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+    authorFlow.active=true;authorFlow.origin="intent";authorFlow.query=String(queryText??"").trim();
+    authorFlow.role=intent.role||"any";
+    const authors=Array.isArray(intent.authors)?intent.authors:[];
+    const first=authors[0]||{};
+    const rawQuery=authorFlow.query;
+    const pureId=/^(?:\d{4}-\d{4}-\d{4}-\d{3}[\dX]|A\d+)$/i.test(rawQuery);
+    const orcidMatch=rawQuery.match(/\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b/i);
+    const primaryName=String(first.name||"").trim();
+    authorFlow.primary.query=pureId?rawQuery:(orcidMatch?orcidMatch[0]:(primaryName||rawQuery));
+    authorFlow.primary.institution=String(first.institution||"").trim();
+    authorFlow.primary.department=String(first.department||"").trim();
+    if(authors[1]){
+      authorFlow.secondaryEnabled=true;
+      authorFlow.secondary.query=String(authors[1].name||"").trim();
+      authorFlow.secondary.institution=String(authors[1].institution||"").trim();
+      authorFlow.secondary.department=String(authors[1].department||"").trim();
+    }
+    if(intent.topic)authorFlow.topic=intent.topic;
+    authorFlow.cas=[...(intent.cas||[])];
+    authorFlow.jcr=[...(intent.jcr||[])];
+    authorFlow.year_from=Number(intent.year_from)||0;
+    authorFlow.year_to=Number(intent.year_to)||0;
+    authorFlow.type=intent.type||"";
+    if($("start")&&authorFlow.year_from)$("start").value=String(authorFlow.year_from);
+    if($("end")&&authorFlow.year_to)$("end").value=String(authorFlow.year_to);
+    if($("type")&&authorFlow.type)$("type").value=authorFlow.type;
+    if($("agent"))$("agent").checked=false;
+    authorFlow.localEmbedding=false;
+    authorFlow.embeddingModel=$("embeddingModel")?.value||"Qwen3-Embedding-0.6B";
+    syncDeep();syncAgent();renderAdaptive();scrollAuthorFlowIntoView();
+  }
+  function clearAuthorSlotIdentity(slot){
+    discoverSeq[slot]++;
+    if(slot==="secondary"){
+      authorFlow.secondarySelected=null;authorFlow.secondaryCandidates=[];authorFlow.loadingSecondary=false;
+      authorFlow.errorSecondary="";authorFlow.searchedSecondary=false;authorFlow.secondaryWarnings=[];
+      authorFlow.secondaryExpanded=false;
+    }else{
+      authorFlow.primarySelected=null;authorFlow.primaryCandidates=[];authorFlow.loadingPrimary=false;
+      authorFlow.errorPrimary="";authorFlow.searchedPrimary=false;authorFlow.primaryWarnings=[];
+      authorFlow.primaryExpanded=false;
+    }
+    const host=$("authorFlow");
+    if(host){
+      const results=host.querySelector(`[data-author-results="${slot}"]`);if(results)results.innerHTML="";
+      const selected=host.querySelector(`[data-author-selected="${slot}"]`);if(selected)selected.innerHTML="";
+    }
+  }
+  function invalidatePrimaryProfile(reason="edit"){
+    cancelResolution();
+    const p=authorFlow.primaryProfile;
+    if(!p)return;
+    const had=Boolean(p.token||p.data||p.error||p.loading||p.reused);
+    if(!had&&reason==="edit")return;
+    profileSeq.primary++;
+    p.token="";p.data=null;p.loading=false;p.error="";p.rateLimited=false;p.refEdit="";p.reused=false;
+    authorFlow.primaryReuse=null;
+    if(reason==="clear"){p.stale=false;}
+    else p.stale=true;
+    const host=$("authorFlow");
+    const status=host?.querySelector("[data-author-profile-status]");
+    if(status)status.innerHTML=profileStatusInnerHtml();
+    const result=host?.querySelector("[data-author-profile-result]");
+    if(result)result.innerHTML=profileResultHtml();
+  }
+  function profileIsEnhanced(){
+    const p=authorFlow.primaryProfile;
+    if(!p)return false;
+    if(p.token&&p.data&&!p.stale)return true;
+    return Boolean(p.reused||authorFlow.primaryReuse);
+  }
+  function isProfileTokenError(message){
+    const text=String(message||"");
+    return /作者档案.*令牌|档案令牌|profile_token|作者档案与所选作者身份不一致|作者档案与当前作者不匹配/i.test(text);
+  }
+  function profileValid(){
+    const p=authorFlow.primaryProfile;
+    return Boolean(p&&p.token&&p.data&&!p.stale);
+  }
+  function profileStringList(list,limit=40){
+    return (Array.isArray(list)?list:[]).map(x=>String(x??"").trim()).filter(Boolean).slice(0,limit);
+  }
+  function normalizeAuthorReference(raw){
+    const src=raw&&typeof raw==="object"?raw:{};
+    const status=["verified","unresolved","ambiguous","conflict"].includes(src.status)?src.status:"unresolved";
+    const year=Number(src.year);
+    const ids=(Array.isArray(src.author_ids)?src.author_ids:[]).map(x=>String(x??"").trim()).filter(x=>/^A\d+$/i.test(x)).slice(0,40);
+    return {
+      title:String(src.title??"").trim().slice(0,500),
+      doi:String(src.doi??"").trim().slice(0,200),
+      year:Number.isFinite(year)&&year>0?Math.trunc(year):0,
+      journal:String(src.journal??"").trim().slice(0,300),
+      journal_issns:profileStringList(src.journal_issns,16).filter(x=>/^\d{4}-?\d{3}[\dX]$/i.test(x)),
+      author_ids:ids,
+      status,
+      reason:String(src.reason??"").trim().slice(0,500),
+      source:String(src.source??"").trim().slice(0,200),
+      authors:profileStringList(src.authors,60).map(x=>x.slice(0,200))
+    };
+  }
+  function normalizeAuthorProfile(raw){
+    const src=raw&&typeof raw==="object"?raw:{};
+    return {
+      name:String(src.name??"").trim().slice(0,300),
+      institution:String(src.institution??"").trim().slice(0,300),
+      department:String(src.department??"").trim().slice(0,300),
+      homepage:String(src.homepage??"").trim().slice(0,500),
+      emails:profileStringList(src.emails,20).map(x=>x.slice(0,200)),
+      orcids:profileStringList(src.orcids,20).map(x=>x.slice(0,60)),
+      aliases:profileStringList(src.aliases,30).map(x=>x.slice(0,200)),
+      coauthors:profileStringList(src.coauthors,60).map(x=>x.slice(0,200)),
+      topics:profileStringList(src.topics,40).map(x=>x.slice(0,200)),
+      history:profileStringList(src.history,40).map(x=>x.slice(0,300)),
+      grants:profileStringList(src.grants,40).map(x=>x.slice(0,300)),
+      references:(Array.isArray(src.references)?src.references:[]).slice(0,200).map(normalizeAuthorReference),
+      warnings:profileStringList(src.warnings,30).map(x=>x.slice(0,500)),
+      checked_at:String(src.checked_at??"").trim().slice(0,80)
+    };
+  }
+  function authorProfileCounts(profile){
+    const refs=Array.isArray(profile?.references)?profile.references:[];
+    const counts={verified:0,pending:0,unresolved:0,ambiguous:0,conflict:0};
+    for(const r of refs){
+      if(r?.status==="verified")counts.verified++;
+      else{counts.pending++;if(r?.status in counts)counts[r.status]++;}
+    }
+    return counts;
+  }
+  function unresolvedRefText(profile){
+    const refs=(Array.isArray(profile?.references)?profile.references:[]).filter(r=>r?.status!=="verified");
+    return refs.map(r=>[r.title,r.journal,r.year,r.doi].filter(Boolean).join(". "))
+      .filter(Boolean).map((line,i)=>String(i+1)+". "+line).join("\n");
+  }
+  function authorQueryWithOrcid(st){
+    let query=String(st?.query||"").trim();
+    const orcid=String(st?.orcid||"").trim();
+    if(orcid&&!query.toLowerCase().includes(orcid.toLowerCase()))query=(query?query+" ":"")+orcid;
+    return query;
+  }
+  function homepageRequest(text){
+    const links=text.match(/https:\/\/[^\s<>"'，。；、）】]+/gi)||[];
+    if(links.length!==1)return null;
+    const url=links[0], rest=text.replace(url,"").trim();
+    if(/https:\/\/(?:(?:www|dx)\.)?(?:doi\.org|orcid\.org|openalex\.org|arxiv\.org|pubmed\.ncbi\.nlm\.nih\.gov)\/|\.pdf(?:$|[?#])/i.test(url))return null;
+    if(rest&&!/(?:老师|学者|教授|导师|作者|教师|研究员|个人主页|teacher|faculty|professor|researcher|author)/i.test(rest))return null;
+    return {url,rest};
+  }
+  let activeResolution=null;
+  function cancelResolution(){
+    const state=activeResolution;
+    if(!state)return;
+    activeResolution=null;
+    if(state.job)post("author_resolve_cancel",{job_id:state.job}).catch(()=>{});
+    if(state.profile===authorFlow.primaryProfile){
+      state.profile.loading=false;
+      const result=$("authorFlow")?.querySelector("[data-author-profile-result]");
+      if(result)result.innerHTML=profileResultHtml();
+      const panel=$("authorFlow")?.querySelector("[data-resolution]");
+      if(panel)panel.textContent="已停止官网检索，未新建探索。";
+    }
+  }
+  function renderResolution(result){
+    const panel=$("authorFlow")?.querySelector("[data-resolution]");
+    if(!panel)return;
+    const stage=({fetch:"正在读取官网",extract:"正在提取教师资料",ai:"正在核对 AI 提取的资料",compare:"正在比较同名作者的代表作",verify:"正在核验代表作",complete:"官网核验完成"})[result.stage]||"正在准备";
+    const total=Number(result.total)||0, done=Number(result.done)||0;
+    const preview=(result.preview||[]).slice(0,8).map(r=>{
+      const title=esc(r.title||r.doi||"");
+      return '<li>'+(r.doi?'<a target="_blank" rel="noopener noreferrer" href="https://doi.org/'+esc(encodeURI(r.doi))+'">'+title+'</a>':title)+'</li>';
+    }).join("");
+    panel.innerHTML='<div class="xp-group"><b>'+esc([result.name,result.institution,stage].filter(Boolean).join(" · "))+'</b>'+
+      (total?' <span>'+done+' / '+total+' 篇，已核实 '+(Number(result.verified)||0)+' 篇</span>':'')+
+      '<button type="button" class="secondary small-btn" data-action="cancelResolution">取消</button></div>'+
+      (total?'<progress aria-label="代表作核验进度" max="'+total+'" value="'+done+'"></progress>':'')+
+      (preview?'<div class="xp-meta">已核实的官网代表作预览，尚未应用本次筛选条件</div><ol>'+preview+'</ol>':'');
+  }
+  async function resolveAndSelect(){
+    const payload=authorProfilePayload(true);
+    if(!payload.homepage)throw Error("请先填写 HTTPS 教师主页。");
+    if(!/^https:\/\//i.test(payload.homepage))throw Error("请输入公开的 HTTPS 教师主页。");
+    const limitMode=$("limitMode").value;
+    const limit=Number(limitMode==="custom"?$("limit").value:limitMode)||0;
+    if(limitMode==="custom"&&(!Number.isInteger(limit)||limit<=0))throw Error("请先填写有效的检索篇数。");
+    const p=authorFlow.primaryProfile, st=authorFlow.primary;
+    const state={job:"",profile:p,hash:location.hash};
+    activeResolution=state;
+    const valid=()=>activeResolution===state&&authorFlow.primaryProfile===p&&mode==="sentence"&&authorFlow.active&&state.hash===location.hash;
+    ++profileSeq.primary;++discoverSeq.primary;
+    p.loading=true;p.error="";p.stale=false;p.token="";p.data=null;p.reused=false;
+    authorFlow.primaryReuse=null;
+    clearAuthorSlotIdentity("primary");
+    authorFlow.primarySiteOpen=true;
+    renderAdaptive();renderResolution({stage:"fetch"});scrollAuthorFlowIntoView();
+    try{
+      const res=await post("author_resolve_start",{...payload,refresh:Boolean(st.refresh),
+        year_from:Number($("start").value),year_to:Number($("end").value),limit});
+      state.job=res.job_id;
+      if(!state.job)throw Error("官网任务创建失败，请重试。");
+      if(!valid()){await post("author_resolve_cancel",{job_id:state.job}).catch(()=>{});return false;}
+      let result;
+      while(valid()){
+        result=await post("author_resolve_poll",{job_id:state.job});
+        if(!valid())return false;
+        if(result.status==="ready")break;
+        if(result.status!=="running")throw Error(result.error||"官网检索已停止。");
+        renderResolution(result);
+        await new Promise(resolve=>setTimeout(resolve,550));
+      }
+      if(!valid()||!result?.profile_token)return false;
+      const choice=result.resolution||{};
+      p.token=result.profile_token;p.data=normalizeAuthorProfile(result.profile);
+      p.refEdit=unresolvedRefText(p.data);p.loading=false;st.refresh=false;
+      for(const [key,value] of [["query",p.data.name],["institution",p.data.institution],["department",p.data.department]]){
+        if(!st[key].trim()&&value)st[key]=value;
+      }
+      activeResolution=null;
+      const auto=Boolean(choice.automatic&&choice.candidate?.id);
+      if(auto){
+        const candidate=normalizeAuthorCandidate(choice.candidate);
+        authorFlow.primaryCandidates=[candidate];authorFlow.primarySelected=candidate;
+        authorFlow.searchedPrimary=true;
+        renderAdaptive();
+        notice("已识别 "+candidate.name+"，正在检索论文。");
+        return true;
+      }
+      renderAdaptive();
+      notice(choice.reason||"需要核对身份，正在查找候选作者。");
+      const ok=await runAuthorDiscover("primary");
+      if(ok&&authorFlow.primaryProfile===p){
+        if(choice.advice)authorFlow.primaryWarnings.unshift("AI 提示（请核实） · "+choice.advice);
+        authorFlow.primaryWarnings.unshift(choice.reason||"请核对作者身份。");
+        renderAdaptive();
+        $("authorFlow")?.querySelector(".xp-author-warnings")?.scrollIntoView({block:"center"});
+        if(authorFlow.errorPrimary)throw Error(authorFlow.errorPrimary);
+      }
+      return false;
+    }catch(error){
+      if(!valid()&&activeResolution!==state&&!p.token)return false;
+      if(activeResolution===state)cancelResolution();
+      if(!p.token){p.loading=false;p.error=String(error.message||"官网解析失败");renderAdaptive();}
+      throw error;
+    }finally{
+      if(activeResolution===state)cancelResolution();
+    }
+  }
+  function authorProfilePayload(fetchHomepage,overrides={}){
+    syncAuthorInputsFromDom();
+    const st=authorFlow.primary;
+    const query=authorQueryWithOrcid(st);
+    const pick=key=>Object.prototype.hasOwnProperty.call(overrides,key)?String(overrides[key]??"").trim():String(st[key]||"").trim();
+    return {
+      query,
+      institution:pick("institution"),
+      department:pick("department"),
+      coauthor:pick("coauthor"),
+      doi:pick("doi"),
+      profile_text:pick("profile_text"),
+      homepage:pick("homepage"),
+      ...(overrides.previous_profile_token?{previous_profile_token:overrides.previous_profile_token}:{}),
+      fetch_homepage:Boolean(fetchHomepage),
+      refresh:Boolean(st.refresh),profile_ai:Boolean(st.profileAi)
+    };
+  }
+  function syncAuthorFieldFromEl(el){
+    if(!authorFlow.active)return;
+    const slot=el.dataset.slot==="secondary"?"secondary":"primary";
+    const field=el.dataset.authorField;
+    const st=authorSlot(slot);
+    if(!field||!st||!Object.prototype.hasOwnProperty.call(st,field))return;
+    if(st[field]===el.value)return;
+    st[field]=el.value;
+    if(slot==="primary")invalidatePrimaryProfile("edit");
+    clearAuthorSlotIdentity(slot);
+    updateSubmitLabel();
+  }
+  function syncAuthorSiteFromEl(el){
+    if(!authorFlow.active)return;
+    const field=el.dataset.authorSite;
+    if(!field)return;
+    const st=authorFlow.primary;
+    if(field==="profileAi"||field==="refresh"){
+      if(st[field]!==el.checked){
+        st[field]=el.checked;invalidatePrimaryProfile("edit");clearAuthorSlotIdentity("primary");updateSubmitLabel();
+      }
+      return;
+    }
+    if(!Object.prototype.hasOwnProperty.call(st,field))return;
+    const value=el.value;
+    if(st[field]===value)return;
+    st[field]=value;
+    invalidatePrimaryProfile("edit");
+    clearAuthorSlotIdentity("primary");
+    updateSubmitLabel();
+  }
+  function updateAuthorTopicControls(){
+    const host=$("authorFlow");
+    if(!host)return;
+    const hasTopic=Boolean(String(authorFlow.topic||"").trim());
+    const local=host.querySelector('[data-author-constraint="local_embedding"]');
+    const model=host.querySelector('[data-author-constraint="embedding_model"]');
+    if(local){local.disabled=!hasTopic;if(!hasTopic)local.checked=false;}
+    if(model)model.disabled=!hasTopic;
+    if(!hasTopic)authorFlow.localEmbedding=false;
+  }
+  function syncAuthorConstraintFromEl(el){
+    if(!authorFlow.active)return;
+    const key=el.dataset.authorConstraint;
+    if(key==="role")authorFlow.role=["any","first","corresponding"].includes(el.value)?el.value:"any";
+    else if(key==="author_institution")authorFlow.authorInstitution=el.value;
+    else if(key==="topic"){
+      authorFlow.topic=el.value;
+      updateAuthorTopicControls();
+    }else if(key==="local_embedding"){
+      const hasTopic=Boolean(String(authorFlow.topic||"").trim());
+      authorFlow.localEmbedding=Boolean(el.checked)&&hasTopic;
+      if(!hasTopic)el.checked=false;
+    }else if(key==="embedding_model"){
+      authorFlow.embeddingModel=el.value;
+    }else if(key==="use_scopus"){
+      authorFlow.useScopus=Boolean(el.checked);
+    }
+  }
+  function syncAuthorMetricsFromEl(el){
+    if(!authorFlow.active)return;
+    const host=$("authorFlow");
+    if(!host)return;
+    if(el.matches("[data-author-cas]")){
+      authorFlow.cas=[...host.querySelectorAll("[data-author-cas]:checked")].map(x=>Number(x.value)).filter(n=>[1,2,3,4].includes(n)).sort((a,b)=>a-b);
+    }
+    if(el.matches("[data-author-jcr]")){
+      authorFlow.jcr=[...host.querySelectorAll("[data-author-jcr]:checked")].map(x=>String(x.value).toUpperCase()).filter(q=>["Q1","Q2","Q3","Q4"].includes(q));
+    }
+  }
+  function syncAuthorInputsFromDom(){
+    const host=$("authorFlow");
+    if(!host)return;
+    host.querySelectorAll("[data-author-site]").forEach(el=>{
+      const field=el.dataset.authorSite;
+      const st=authorFlow.primary;
+      if(field==="profileAi"||field==="refresh"){st[field]=Boolean(el.checked);return;}
+      if(field&&Object.prototype.hasOwnProperty.call(st,field))st[field]=el.value;
+    });
+    host.querySelectorAll("[data-author-field]").forEach(el=>{
+      const slot=el.dataset.slot==="secondary"?"secondary":"primary";
+      const field=el.dataset.authorField;
+      if(field&&Object.prototype.hasOwnProperty.call(authorSlot(slot),field))authorSlot(slot)[field]=el.value;
+    });
+    host.querySelectorAll("[data-author-constraint]").forEach(el=>{
+      const key=el.dataset.authorConstraint;
+      if(key==="role")authorFlow.role=["any","first","corresponding"].includes(el.value)?el.value:"any";
+      else if(key==="author_institution")authorFlow.authorInstitution=el.value;
+      else if(key==="topic")authorFlow.topic=el.value;
+      else if(key==="local_embedding")authorFlow.localEmbedding=Boolean(el.checked)&&Boolean(String(authorFlow.topic||"").trim());
+      else if(key==="embedding_model")authorFlow.embeddingModel=el.value;
+      else if(key==="use_scopus")authorFlow.useScopus=Boolean(el.checked);
+    });
+    authorFlow.cas=[...host.querySelectorAll("[data-author-cas]:checked")].map(x=>Number(x.value)).filter(n=>[1,2,3,4].includes(n)).sort((a,b)=>a-b);
+    authorFlow.jcr=[...host.querySelectorAll("[data-author-jcr]:checked")].map(x=>String(x.value).toUpperCase()).filter(q=>["Q1","Q2","Q3","Q4"].includes(q));
+  }
+  function authorDiscoverPayload(slot){
+    const st=authorSlot(slot);
+    const query=slot==="primary"?authorQueryWithOrcid(st):String(st.query||"").trim();
+    const payload={query:query.slice(0,300)};
+    const limits={institution:180,department:180,coauthor:180,homepage:500,doi:200};
+    for(const key of ["institution","department","doi","coauthor","homepage"]){
+      let value=String(st[key]||"").trim();
+      if(key==="doi")value=value.split(/\r?\n/).map(x=>x.trim()).find(Boolean)||"";
+      if(value)payload[key]=value.slice(0,limits[key]);
+    }
+    const profileText=String(st.profile_text||"").trim();
+    if(slot==="primary"&&profileValid()){
+      payload.profile_token=authorFlow.primaryProfile.token;
+      delete payload.doi;
+    }else if(profileText){
+      payload.profile_text=profileText.length>4000?profileText.slice(0,4000):profileText;
+    }
+    return payload;
+  }
+  async function runAuthorDiscover(slot){
+    if(mode!=="sentence"||!authorFlow.active)return false;
+    syncAuthorInputsFromDom();
+    const st=authorSlot(slot);
+    const query=String(st.query||"").trim();
+    if(!query){
+      if(slot==="secondary"&&!authorFlow.secondaryEnabled)return false;
+      throw Error(slot==="primary"?"请输入作者姓名、ORCID 或 OpenAlex ID。":"请输入第二位作者姓名、ORCID 或 OpenAlex ID。");
+    }
+    const seq=++discoverSeq[slot];
+    const payload=authorDiscoverPayload(slot);
+    const snapshot=JSON.stringify(payload);
+    if(slot==="secondary"){
+      authorFlow.loadingSecondary=true;authorFlow.errorSecondary="";authorFlow.searchedSecondary=false;
+      authorFlow.secondaryCandidates=[];authorFlow.secondarySelected=null;authorFlow.secondaryWarnings=[];
+      authorFlow.secondaryExpanded=false;
+    }else{
+      authorFlow.loadingPrimary=true;authorFlow.errorPrimary="";authorFlow.searchedPrimary=false;
+      authorFlow.primaryCandidates=[];authorFlow.primarySelected=null;authorFlow.primaryWarnings=[];
+      authorFlow.primaryExpanded=false;
+    }
+    renderAdaptive();
+    scrollAuthorFlowIntoView();
+    try{
+      const res=await post("author_discover",payload);
+      if(seq!==discoverSeq[slot]||mode!=="sentence"||!authorFlow.active)return false;
+      if(JSON.stringify(authorDiscoverPayload(slot))!==snapshot)return false;
+      const candidates=dedupeAuthorCandidates((Array.isArray(res?.authors)?res.authors:[]).map(normalizeAuthorCandidate).filter(c=>c.id||c.name));
+      const warnings=Array.isArray(res?.warnings)?res.warnings.map(x=>String(x??"").trim()).filter(Boolean):[];
+      if(slot==="secondary"){
+        authorFlow.secondaryCandidates=candidates;authorFlow.secondaryWarnings=warnings;
+        authorFlow.loadingSecondary=false;authorFlow.searchedSecondary=true;
+      }else{
+        authorFlow.primaryCandidates=candidates;authorFlow.primaryWarnings=warnings;
+        authorFlow.loadingPrimary=false;authorFlow.searchedPrimary=true;
+      }
+    }catch(e){
+      if(seq!==discoverSeq[slot]||mode!=="sentence"||!authorFlow.active)return false;
+      const message=e?.message?String(e.message):"请求失败";
+      if(slot==="primary"&&isProfileTokenError(message))invalidatePrimaryProfile("edit");
+      if(slot==="secondary"){
+        authorFlow.loadingSecondary=false;authorFlow.searchedSecondary=true;authorFlow.errorSecondary=message;
+      }else{
+        authorFlow.loadingPrimary=false;authorFlow.searchedPrimary=true;authorFlow.errorPrimary=message;
+      }
+    }
+    if(mode!=="sentence"||!authorFlow.active)return false;
+    renderAdaptive();
+    return true;
+  }
+  async function runAuthorProfile(fetchHomepage,overrides={}){
+    if(mode!=="sentence"||!authorFlow.active)return false;
+    syncAuthorInputsFromDom();
+    const payload=authorProfilePayload(fetchHomepage,overrides);
+    if(fetchHomepage){
+      let url=null;
+      try{url=new URL(String(payload.homepage||"").trim());}catch{}
+      if(!url||url.protocol!=="https:")throw Error("解析官网仅支持 HTTPS 主页链接，请检查主页链接后重试。");
+    }else if(![payload.query,payload.institution,payload.department,payload.coauthor,payload.doi,payload.profile_text].some(x=>String(x||"").trim())){
+      throw Error("请先填写作者姓名、简介、履历或代表作 DOI 后再解析粘贴内容。");
+    }
+    const seq=++profileSeq.primary;
+    discoverSeq.primary++;
+    const p=authorFlow.primaryProfile;
+    p.loading=true;p.error="";p.rateLimited=false;p.stale=false;
+    renderAdaptive();
+    scrollAuthorFlowIntoView();
+    try{
+      const res=await post("author_profile",payload);
+      if(seq!==profileSeq.primary||mode!=="sentence"||!authorFlow.active)return false;
+      const raw=res?.profile&&typeof res.profile==="object"?res.profile:null;
+      if(!raw)throw Error("解析结果缺少作者档案");
+      p.data=normalizeAuthorProfile(raw);
+      p.token=String(res?.profile_token||"").trim();
+      p.loading=false;p.error="";p.stale=false;p.reused=false;
+      p.refEdit=unresolvedRefText(p.data);
+      authorFlow.primaryReuse=null;
+      if(!String(authorFlow.primary.query||"").trim()&&p.data.name)authorFlow.primary.query=p.data.name;
+      authorFlow.primarySiteOpen=true;
+      renderAdaptive();
+      if(String(authorFlow.primary.query||"").trim()){
+        runAuthorDiscover("primary").catch(()=>{});
+      }
+      return true;
+    }catch(e){
+      if(seq!==profileSeq.primary||mode!=="sentence"||!authorFlow.active)return false;
+      const message=e?.message?String(e.message):"请求失败";
+      p.loading=false;p.error=message;
+      p.rateLimited=/429|限流|too many|rate.?limit|频繁/i.test(message);
+      renderAdaptive();
+      return false;
+    }
+  }
+  function safeHttpUrl(raw){
+    const value=String(raw??"").trim();
+    if(!value)return "";
+    try{
+      const url=new URL(value,location.origin);
+      if(url.protocol==="http:"||url.protocol==="https:")return url.href;
+    }catch{}
+    return "";
+  }
+  function confidenceLabel(value){
+    return {high:"高置信",medium:"中置信",low:"低置信",conflict:"身份冲突"}[value]||"";
+  }
+  function candidateSavedMark(candidate){
+    return candidate?.saved?'<span class="xp-mark xp-saved-mark">来自已保存学者</span>':"";
+  }
+  function authorCandidateCardHtml(candidate,slot,index,selected){
+    const name=candidate.name||"未命名作者";
+    const affs=Array.isArray(candidate.affiliations)&&candidate.affiliations.length?candidate.affiliations:(candidate.affiliation?[candidate.affiliation]:[]);
+    const ids=authorIdsOf(candidate);
+    const conf=candidate.confidence||"";
+    const orcid=candidate.orcid?`ORCID ${esc(candidate.orcid)} · <a href="https://orcid.org/${encodeURIComponent(candidate.orcid)}" target="_blank" rel="noopener noreferrer">查看 ORCID ↗</a>`:"ORCID 未提供";
+    const homepage=safeHttpUrl(candidate.homepage);
+    const inst=[candidate.institution||candidate.affiliation||affs[0]||"",candidate.department||""].filter(Boolean).join(" · ");
+    const evidence=candidate.evidence||[];
+    const conflicts=candidate.conflicts||[];
+    const papers=candidate.papers||[];
+    const representative=papers[0]||null;
+    const otherPapers=papers.slice(1);
+    const coauthors=candidate.coauthors||[];
+    const coauthorShown=coauthors.slice(0,12);
+    const affShown=affs.slice(0,12);
+    const repHtml=representative?`<div class="xp-author-rep"><span class="xp-meta">代表作</span> ${esc(representative.title||"未命名代表作")}${representative.year?` · ${esc(String(representative.year))}`:""}${representative.doi?` · DOI ${esc(representative.doi)}`:""}</div>`:"";
+    const otherPaperHtml=otherPapers.length?`<div class="xp-meta">其他代表作：<ul>${otherPapers.map(p=>{
+      const doi=p.doi?` · DOI ${esc(p.doi)}`:"";
+      const year=p.year?` · ${esc(String(p.year))}`:"";
+      return `<li>${esc(p.title||"未命名代表作")}${doi}${year}</li>`;
+    }).join("")}</ul></div>`:"";
+    const evidenceRest=evidence.slice(1).map(x=>`<li>${esc(x)}</li>`).join("");
+    const evidenceHtml=evidenceRest?`<div class="xp-meta">其他身份线索：<ul>${evidenceRest}</ul></div>`:"";
+    const conflictsHtml=conflicts.length?`<div class="xp-warning xp-author-conflicts"><b>需核对：</b>${esc(conflicts[0])}${conflicts.length>1?` 等 ${conflicts.length} 项`:""}</div>`:"";
+    const allConflictsHtml=conflicts.length>1?`<div class="xp-warning"><b>全部冲突提示</b><ul>${(candidate.conflicts||[]).map(x=>`<li>${esc(x)}</li>`).join("")}</ul></div>`:"";
+    const affHtml=affShown.length?affShown.map(x=>`<li>${esc(x)}</li>`).join(""):"<li>未提供</li>";
+    const coauthorHtml=coauthorShown.length?`<div class="xp-meta">常见合作者：${esc(coauthorShown.join("、"))}${coauthors.length>coauthorShown.length?` 等 ${coauthors.length} 位`:""}</div>`:"";
+    const idHtml=ids.length?ids.map(x=>`<span class="xp-author-id">${esc(x)}</span>`).join("、"):"未提供";
+    return `<div class="xp-author-card xp-author-candidate ${selected?"selected":""}" role="listitem" data-candidate-slot="${esc(slot)}" data-candidate-index="${Number(index)}">
+      <div class="xp-author-main"><label class="xp-author-pick"><input type="checkbox" data-author-pick="${esc(slot)}:${Number(index)}" aria-label="选择档案 ${esc(name)} ${esc(ids.join('、'))}" ${selected?"checked":""} ${candidate.id?"":"disabled"}><b>${esc(name)}</b></label>
+        ${candidate.alias&&candidate.alias!==candidate.name?`<span class="xp-meta">检索名：${esc(candidate.alias)}</span>`:""}
+        ${conf?`<span class="xp-mark xp-conf-${esc(conf)}">${esc(confidenceLabel(conf))}</span>`:""}
+        ${candidateSavedMark(candidate)}</div>
+      <div class="xp-author-summary">
+        ${inst?`<div class="xp-author-affil"><span class="xp-meta">机构与院系</span> <b>${esc(inst)}</b></div>`:'<div class="xp-author-affil xp-meta">机构与院系：未提供</div>'}
+        ${evidence[0]?`<div class="xp-meta xp-author-evidence"><span>身份线索</span> ${esc(evidence[0])}</div>`:""}
+        ${repHtml}
+      </div>
+      ${conflictsHtml}
+      <details class="xp-author-more"><summary>查看完整资料、历史机构与全部代表作</summary>
+        <div class="xp-meta">${orcid}${homepage?` · <a href="${esc(homepage)}" target="_blank" rel="noopener noreferrer">公开主页 ↗</a>`:""}</div>
+        <p class="xp-meta">公开主页仅作身份核对参考，系统不会自动抓取主页内容。</p>
+        ${evidenceHtml}
+        ${allConflictsHtml}
+        <div class="xp-meta">历史机构（共 ${affs.length} 条）：<ul>${affHtml}</ul>${affs.length>affShown.length?`<div class="xp-meta">等 ${affs.length} 条</div>`:""}</div>
+        ${otherPaperHtml}
+        ${coauthorHtml}
+        <div class="xp-meta">记录编号：${idHtml} · ${Number(candidate.works_count)||0} 篇作品</div>
+      </details>
+      <div class="xp-group">
+        <button type="button" class="${selected?"":"secondary "}small-btn" data-action="authorCandidateSelect" data-value="${esc(slot)}:${Number(index)}" data-slot="${esc(slot)}" aria-pressed="${Boolean(selected)}" ${candidate.id?"":"disabled"}>${selected?"取消勾选":"选择此档案"}</button>
+        <button type="button" class="secondary small-btn" data-action="scholarSave" data-value="${esc(slot)}:${Number(index)}" ${selected&&authorPicks(slot).length>1?"hidden":""} ${candidate.saved||!candidate.id?"disabled":""}>${candidate.saved?"已保存":"单独保存"}</button>
+      </div>
+    </div>`;
+  }
+  function profileStatusInnerHtml(){
+    const p=authorFlow.primaryProfile;
+    if(p.loading)return '<span class="xp-mark xp-profile-loading">解析中…</span>';
+    if(p.stale)return '<span class="xp-mark xp-profile-stale-mark">档案已失效</span> <span class="xp-meta">已修改输入，旧档案与令牌已失效，请重新解析。</span>';
+    if(p.error)return '<span class="xp-mark xp-profile-error-mark">解析失败</span>';
+    if(p.data&&(p.token||p.reused)){
+      const c=authorProfileCounts(p.data);
+      return `<span class="xp-mark xp-profile-enhanced">增强档案</span> <span class="xp-meta">已核验 ${c.verified} 篇 · 待核验 ${c.pending} 篇${p.reused?" · 复用":""}</span>`;
+    }
+    if(p.reused||authorFlow.primaryReuse)return '<span class="xp-mark xp-profile-enhanced">增强档案</span> <span class="xp-meta">复用已保存档案</span>';
+    return '<span class="xp-mark xp-profile-base">基础身份</span> <span class="xp-meta">未解析官网/代表作档案，同名保护较弱</span>';
+  }
+  function profileResultHtml(){
+    const p=authorFlow.primaryProfile;
+    if(p.loading)return '<p class="xp-meta xp-adaptive-loading">正在解析作者档案…</p>';
+    const error=p.error?`<div class="xp-warning xp-profile-error" role="alert"><b>${p.rateLimited?"请求受限 / 触发限流":"解析失败"}</b> ${esc(p.error)}<br><span class="xp-meta">${p.rateLimited?"请稍后重试。":"如官网无法读取，可复制公开简介和代表作，点击「解析粘贴内容」。"}</span></div>`:"";
+    if(error&&!profileValid())return error;
+    if(p.stale)return '<p class="xp-warning xp-profile-stale" role="status">已修改输入，旧档案与令牌已失效，请重新解析后再查找候选或提交。</p>';
+    const d=p.data;
+    if(!d)return "";
+    const c=authorProfileCounts(d);
+    const listLine=(label,items,limit=8)=>{
+      const arr=Array.isArray(items)?items.filter(Boolean):[];
+      if(!arr.length)return "";
+      const shown=arr.slice(0,limit).map(esc).join("、");
+      return `<div class="xp-meta xp-profile-line"><b>${esc(label)}</b> ${shown}${arr.length>limit?` 等 ${arr.length} 项`:""}</div>`;
+    };
+    const homepage=safeHttpUrl(d.homepage);
+    const homepageHtml=homepage?` · <a href="${esc(homepage)}" target="_blank" rel="noopener noreferrer">公开主页 ↗</a>`:"";
+    const statusLabel={verified:"已核验",unresolved:"待核验",ambiguous:"同名待核",conflict:"冲突"};
+    const refs=d.references.map(r=>{
+      const st=["verified","unresolved","ambiguous","conflict"].includes(r.status)?r.status:"unresolved";
+      const doi=r.doi?` · DOI ${esc(r.doi)}`:"";
+      const year=r.year?` · ${esc(String(r.year))}`:"";
+      const journal=r.journal?` · ${esc(r.journal)}`:"";
+      const basis=[r.reason,r.source].filter(Boolean).map(esc).join(" · ");
+      const authors=(r.authors||[]).slice(0,8).map(esc).join("、");
+      const ids=(r.author_ids||[]).slice(0,6).map(esc).join("、");
+      return `<li class="xp-profile-ref xp-ref-${st}">
+        <span class="xp-mark xp-ref-badge xp-ref-${st}">${esc(statusLabel[st])}</span>
+        <b>${esc(r.title||"未命名文献")}</b>${doi}${year}${journal}
+        ${basis?`<div class="xp-meta">核验依据：${basis}</div>`:""}
+        ${authors?`<div class="xp-meta">作者：${esc(authors)}${r.authors.length>8?` 等 ${r.authors.length} 位`:""}</div>`:""}
+        ${ids?`<div class="xp-meta">匹配记录：${esc(ids)}</div>`:""}
+      </li>`;
+    }).join("");
+    const refsHtml=refs?`<div class="xp-profile-refs-head"><b>代表作核验</b><span class="xp-meta">已核验 ${c.verified} 篇 · 待核验 ${c.pending} 篇</span></div><ul class="xp-profile-refs">${refs}</ul>`:"";
+    const warnings=d.warnings.length?`<div class="xp-warning xp-profile-warnings">${d.warnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:"";
+    const retryEdit=c.pending&&p.token?`<label class="xp-author-profile">未识别 / 待核实文献文本（可修改后重试）<textarea data-author-ref-edit rows="2" maxlength="100000">${esc(p.refEdit)}</textarea></label>
+      <div class="xp-group"><button type="button" class="secondary small-btn" data-action="authorProfileRetryRefs">用修订文本重新解析</button><span class="xp-meta">保留已核验的代表作，用上面的完整列表替换待核实条目。无需再次访问官网。</span></div>`:"";
+    return `${error}<div class="xp-author-profile-result" data-profile-verified="${c.verified}" data-profile-pending="${c.pending}">
+      <div class="xp-adaptive-head"><b>${esc(d.name||authorFlow.primary.query||"未命名作者")}</b>
+        <span class="xp-mark xp-profile-enhanced">增强档案</span>
+        <span class="xp-meta">已核验 ${c.verified} 篇 · 待核验 ${c.pending} 篇</span>
+        <span class="xp-fill"></span>
+        ${p.token?`<button type="button" class="small-btn" data-action="authorProfileDiscover">用档案重新查找候选</button>`:""}</div>
+      <div class="xp-meta xp-profile-line">${esc([d.institution,d.department].filter(Boolean).join(" · ")||"机构未提供")}${homepageHtml}</div>
+      ${listLine("邮箱",d.emails)}${listLine("ORCID",d.orcids)}${listLine("别名",d.aliases)}${listLine("合作者",d.coauthors)}
+      ${listLine("主题",d.topics)}${listLine("履历",d.history)}${listLine("项目/资助",d.grants)}
+      ${refsHtml}${warnings}${retryEdit}
+      ${d.checked_at?`<div class="xp-meta">核验时间 ${esc(d.checked_at)}</div>`:""}
+    </div>`;
+  }
+  function authorSiteHtml(){
+    const st=authorFlow.primary;
+    const open=Boolean(authorFlow.primarySiteOpen);
+    return `<details class="xp-author-site" id="xp-authorSite" ${open?"open":""}>
+      <summary>官网与代表作 <span data-author-profile-status>${profileStatusInnerHtml()}</span></summary>
+      <p class="xp-meta">提交官网后读取公开资料，向 OpenAlex 和 Crossref 核对代表作。检索可能使用机构、合作者及公开邮箱。遇到身份冲突会停下请你核对。</p>
+      <div class="xp-plan-grid xp-author-grid">
+        <label>HTTPS 主页链接<input data-author-site="homepage" type="url" value="${esc(st.homepage)}" maxlength="500" placeholder="https://..."></label>
+        <label>ORCID（可选）<input data-author-site="orcid" value="${esc(st.orcid)}" maxlength="60" placeholder="0000-0002-..."></label>
+      </div>
+      <div class="xp-group xp-author-metrics">
+        <label><input type="checkbox" data-author-site="profileAi" ${st.profileAi?"checked":""}> AI 辅助识别（向所选模型发送公开资料，遇到多档案冲突可再比较一次，最多 2 次，可能收费）</label>
+        <label><input type="checkbox" data-author-site="refresh" ${st.refresh?"checked":""}> 强制刷新官网及题录</label>
+      </div>
+      <div class="xp-group">
+        <button type="submit" data-author-quick>识别官网并检索</button>
+        <button type="button" class="secondary" data-action="authorProfileFetch">仅解析官网</button>
+      </div>
+      <div data-resolution role="status" aria-live="polite"></div>
+      <div class="xp-group">
+        <span class="xp-meta">仅在点击后读取主页。代理返回虚拟 IP 且本机没有可用的公网连接时，会向公共 DNS 核对域名，不发送页面路径或表单内容。</span></div>
+      <label class="xp-author-profile">粘贴简介 / 履历 / 代表作列表（不抓网页）<textarea data-author-site="profile_text" rows="3" maxlength="100000" placeholder="可粘贴教授主页简介、履历、代表作题名/DOI 列表">${esc(st.profile_text)}</textarea></label>
+      <label class="xp-author-profile">代表性论文 DOI（每行一个，可选）<textarea data-author-site="doi" rows="2" maxlength="20000" placeholder="10.1021/...">${esc(st.doi)}</textarea></label>
+      <div class="xp-group"><button type="button" data-action="authorProfilePaste">解析粘贴内容</button>
+        <span class="xp-meta">不访问网页；未勾选 AI 辅助时不调用模型。</span></div>
+      <div data-author-profile-result>${profileResultHtml()}</div>
+    </details>`;
+  }
+  function authorPickBarHtml(slot){
+    const picks=authorPicks(slot),selected=authorSelected(slot);
+    const linked=verifiedAuthorPicks(slot);
+    const offer=linked.length>1&&linked.some(c=>!picks.includes(c))&&
+      new Set(linked.map(c=>c.orcid).filter(Boolean)).size<=1&&new Set(linked.flatMap(authorIdsOf)).size<=20;
+    return `${offer?`<button type="button" class="secondary small-btn" data-action="authorSelectVerified" data-value="${slot}">勾选官网关联档案（${linked.length}）</button>`:""}
+      <b aria-live="polite">已选 ${picks.length} 份档案${selected?` · ${authorIdsOf(selected).length} 个编号`:""}</b>
+      ${picks.length>1?`<button type="button" class="secondary small-btn" data-action="scholarSave" data-value="selected:${slot}" ${selected.saved?"disabled":""}>${selected.saved?"已合并保存":"合并保存到我的学者"}</button>`:""}
+      ${selected?`<button type="button" class="secondary small-btn" data-action="authorCandidateClear" data-value="${slot}">清空选择</button>`:""}`;
+  }
+  function authorSelectedHtml(slot){
+    const selected=authorSelected(slot),picks=authorPicks(slot),ids=authorIdsOf(selected);
+    const selectedHtml=selected?`<div class="xp-author-selected">
+      <div class="xp-adaptive-head"><b>已选作者：${esc(selected.name||selected.alias||"未命名作者")}</b>
+        <span class="xp-mark xp-author-confirmed">已确认</span>
+        <span class="xp-mark ${profileIsEnhanced()?"xp-profile-enhanced":"xp-profile-base"}" data-selected-profile-mode="${profileIsEnhanced()?"enhanced":"base"}">${profileIsEnhanced()?"增强档案":"基础身份"}</span>
+        ${candidateSavedMark(selected)}
+        <span class="xp-fill"></span>
+        ${picks.length===1?`<button type="button" class="secondary small-btn" data-action="scholarSave" data-value="selected:${esc(slot)}" ${selected.saved?"disabled":""}>${selected.saved?"已保存":"保存到我的学者"}</button>`:""}
+        ${!authorCandidates(slot).length?`<button type="button" class="secondary small-btn" data-action="authorCandidateClear" data-value="${esc(slot)}">清空选择</button>`:""}</div>
+      <p class="xp-meta">${esc(selected.institution||selected.affiliation||selected.affiliations?.[0]||"机构未提供")}${selected.department?" · "+esc(selected.department):""}${selected.orcid?" · ORCID "+esc(selected.orcid):""}</p>
+      <p class="xp-meta">${esc([...new Set(picks.map(c=>c.name))].join(" / "))} · ${ids.length} 个编号 · ${esc(ids.join("、"))}</p>
+      ${new Set(picks.map(c=>c.orcid).filter(Boolean)).size>1?'<p class="xp-warning">所选档案的 ORCID 不同，请核实是否同一人。合并时不采用冲突的 ORCID。</p>':""}
+    </div>`:"";
+    const pendingSecondary=slot==="secondary"&&authorFlow.secondaryEnabled&&!selected
+      ?`<p class="xp-warning xp-author-pending">${authorSlotHasInput("secondary")?"已填写第二位作者条件，需先查找并选择候选；未选择前不会按单作者提交。":"已添加第二位作者，请填写条件并查找选择候选，或移除第二位作者；未选择前不会按单作者提交。"}</p>`:"";
+    return selectedHtml+pendingSecondary;
+  }
+  function authorSlotHtml(slot,title,optional){
+    const st=authorSlot(slot);
+    const candidates=authorCandidates(slot);
+    const expanded=slot==="secondary"?Boolean(authorFlow.secondaryExpanded):Boolean(authorFlow.primaryExpanded);
+    const loading=slot==="secondary"?authorFlow.loadingSecondary:authorFlow.loadingPrimary;
+    const error=slot==="secondary"?authorFlow.errorSecondary:authorFlow.errorPrimary;
+    const searched=slot==="secondary"?authorFlow.searchedSecondary:authorFlow.searchedPrimary;
+    const warnings=slot==="secondary"?authorFlow.secondaryWarnings:authorFlow.primaryWarnings;
+    const picked=new Set(authorPicks(slot));
+    const visibleLimit=5;
+    let resultsHtml="";
+    if(loading)resultsHtml='<p class="xp-meta xp-adaptive-loading">正在查询候选作者…</p>';
+    else if(error)resultsHtml=`<p class="xp-warning">作者查询失败：${esc(error)}</p>`;
+    else if(searched&&!candidates.length)resultsHtml='<p class="xp-meta">未找到匹配作者。请检查姓名/ORCID/ID，补充大学、院系、代表作 DOI、合作者或主页资料后重试。</p>';
+    else if(candidates.length){
+      const indexed=candidates.map((c,i)=>[c,i]);
+      const shown=indexed.filter(([c,i])=>expanded||i<visibleLimit||picked.has(c));
+      const cards=shown.map(([c,i])=>authorCandidateCardHtml(c,slot,i,picked.has(c))).join("");
+      const moreHtml=candidates.length>visibleLimit?`<div class="xp-author-more-actions">
+        <button type="button" class="secondary small-btn" data-action="authorToggleMore" data-value="${esc(slot)}">${expanded?"收起候选":`展开更多候选（共 ${candidates.length} 份）`}</button>
+        <span class="xp-meta">${expanded?"已展开全部候选":`先展示前 ${visibleLimit} 份和已选档案，可展开核对其余候选`}</span></div>`:"";
+      resultsHtml=`<p class="xp-meta xp-author-result-count">找到 ${candidates.length} 份候选档案。同一人有多份档案时可多选，论文合并去重。请核对代表作，避免混入同名作者。</p>
+        <div class="xp-group xp-author-picks">${authorPickBarHtml(slot)}</div>
+        <div class="xp-author-results" role="list">${cards}</div>${moreHtml}`;
+    }
+    return `<div class="xp-author-slot" data-author-slot="${esc(slot)}">
+      <div class="xp-adaptive-head"><b>${esc(title)}</b>${optional?'<span class="xp-meta">可选；需查找并选择候选后与主作者一起检索</span>':""}
+        ${slot==="secondary"?'<span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="authorRemoveSecond">移除第二位作者</button>':""}</div>
+      <div data-author-selected="${esc(slot)}">${authorSelectedHtml(slot)}</div>
+      <div class="xp-plan-grid xp-author-grid">
+        <label>姓名 / ORCID / OpenAlex ID<input data-author-field="query" data-slot="${esc(slot)}" value="${esc(st.query)}" maxlength="200" placeholder="如 Dingguo Xu、0000-0002-... 或 A123456"></label>
+        <label>大学（用于识别，不是逐篇署名限制）<input data-author-field="institution" data-slot="${esc(slot)}" value="${esc(st.institution)}" maxlength="180" placeholder="如 Sichuan University / 四川大学"></label>
+        <label>学院 / 院系<input data-author-field="department" data-slot="${esc(slot)}" value="${esc(st.department)}" maxlength="180" placeholder="可选"></label>
+        <label>已知合作者（可选）<input data-author-field="coauthor" data-slot="${esc(slot)}" value="${esc(st.coauthor)}" maxlength="180" placeholder="用于辅助识别该作者"></label>
+        ${slot==="secondary"?`<label>代表作 DOI（可选）<input data-author-field="doi" data-slot="secondary" value="${esc(st.doi)}" maxlength="180" placeholder="如 10.1021/..."></label>
+        <label>公开主页链接（仅作参考）<input data-author-field="homepage" data-slot="secondary" type="url" value="${esc(st.homepage)}" maxlength="500" placeholder="https://..."></label>`:""}
+      </div>
+      <p class="xp-meta xp-author-help">${slot==="primary"?"只填教师官网即可检索。手动查找候选时，系统不会自动抓取主页内容。":"主页链接仅供核对，可补充公开简介和代表作 DOI。"}</p>
+      ${slot==="primary"?authorSiteHtml():`<label class="xp-author-profile">公开简介 / 代表作文本（可选）<textarea data-author-field="profile_text" data-slot="secondary" rows="2" maxlength="4000">${esc(st.profile_text)}</textarea></label>`}
+      <div class="xp-group"><button type="button" data-action="authorDiscover" data-value="${esc(slot)}">${slot==="secondary"?"查找第二位候选":"查找候选作者"}</button>
+        <span class="xp-meta">手动选择候选，仅查询公开元数据，不调用模型。</span></div>
+      ${warnings.length?`<div class="xp-warning xp-author-warnings">${warnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
+      <div data-author-results="${esc(slot)}">${resultsHtml}</div>
+    </div>`;
+  }
+  function authorConstraintsHtml(){
+    const role=["any","first","corresponding"].includes(authorFlow.role)?authorFlow.role:"any";
+    const topic=String(authorFlow.topic||"");
+    const hasTopic=Boolean(topic.trim());
+    const local=Boolean(authorFlow.localEmbedding)&&hasTopic;
+    const model=authorFlow.embeddingModel||$("embeddingModel")?.value||"Qwen3-Embedding-0.6B";
+    const cas=new Set((authorFlow.cas||[]).map(String));
+    const jcr=new Set((authorFlow.jcr||[]).map(String));
+    return `<div class="xp-plan-block xp-author-constraints">
+      <div class="xp-adaptive-head"><b>作者检索条件</b><span class="xp-meta">可核对修改角色、年份、文献类型、主题与期刊分区</span></div>
+      <div class="xp-plan-grid">
+        <label>作者角色<select data-author-constraint="role" aria-label="作者角色">${[["any","不限角色"],["first","第一作者"],["corresponding","通讯作者"]].map(([k,l])=>`<option value="${k}" ${role===k?"selected":""}>${l}</option>`).join("")}</select></label>
+        <label>逐篇署名机构限制（可选）<input data-author-constraint="author_institution" value="${esc(authorFlow.authorInstitution||"")}" maxlength="180" placeholder="留空不限制；仅限制逐篇署名，不用于身份识别"></label>
+      </div>
+      <label class="xp-author-topic">组合主题（可选）<textarea data-author-constraint="topic" rows="2" maxlength="500" placeholder="留空表示不限主题，不启用本地向量">${esc(topic)}</textarea></label>
+      <div class="xp-group xp-author-metrics"><label><input type="checkbox" data-author-constraint="local_embedding" ${local?"checked":""} ${hasTopic?"":"disabled"}> 本地向量排序</label>
+        <select data-author-constraint="embedding_model" aria-label="本地向量模型" ${hasTopic?"":"disabled"}>${Object.entries(EMBEDDING_MODELS).map(([value,info])=>`<option value="${esc(value)}" ${model===value?"selected":""}>${esc(info.label)} · ${esc(info.note)}</option>`).join("")}</select>
+        <span class="xp-meta">仅填写组合主题时可启用本地向量排序；留空不启用。</span></div>
+      <div class="xp-group xp-author-metrics"><span class="xp-meta">中科院分区</span>${[1,2,3,4].map(n=>`<label><input type="checkbox" data-author-cas value="${n}" ${cas.has(String(n))?"checked":""}> ${n} 区</label>`).join("")}</div>
+      <div class="xp-group xp-author-metrics"><span class="xp-meta">JCR 分区</span>${["Q1","Q2","Q3","Q4"].map(q=>`<label><input type="checkbox" data-author-jcr value="${q}" ${jcr.has(q)?"checked":""}> ${q}</label>`).join("")}</div>
+      <div class="xp-group xp-author-metrics"><label><input type="checkbox" data-author-constraint="use_scopus" ${authorFlow.useScopus?"checked":""}> 同时用 Scopus 补充（显式选用）</label><span class="xp-meta">默认关闭；仅在勾选且服务已配置时查询。</span></div>
+      <p class="xp-meta">年份、文献类型、检索篇数与期刊范围沿用主表单设置。识别用大学/院系不会自动写入逐篇署名机构限制。</p>
+    </div>`;
+  }
+  function authorFlowHtml(){
+    if(!authorFlow.active)return "";
+    return `<section class="xp-box xp-adaptive xp-author-flow" id="xp-authorFlowPanel" aria-label="作者检索核对">
+      <div class="xp-adaptive-head"><b>作者检索</b><span class="xp-meta">官网证据充分时自动检索，第二位共同作者需单独确认</span>
+        <span class="xp-fill"></span><button type="button" class="secondary small-btn" data-action="authorExit">退出作者检索</button></div>
+      <p class="xp-meta">${authorFlow.origin==="intent"?"已从主输入提取作者条件，可核对或补充资料。":authorFlow.origin==="saved"?"已从我的学者载入，可修改条件或重新查找候选；确认后才会创建检索。":"独立作者检索：无需填写主输入框，按姓名、ORCID 或 OpenAlex ID 查找并选择候选作者。"}</p>
+      ${authorSlotHtml("primary","主作者",false)}
+      ${authorFlow.secondaryEnabled?authorSlotHtml("secondary","第二位作者（共同署名，可选）",true):'<div class="xp-group"><button type="button" class="secondary small-btn" data-action="authorAddSecond">＋ 添加第二位共同作者</button><span class="xp-meta">两位作者分别确认后一起检索，身份记录不会混用</span></div>'}
+      ${authorConstraintsHtml()}
+      <div class="xp-group xp-author-force"><button type="button" class="secondary small-btn" data-action="authorForceTopic">按主题检索</button><span class="xp-meta">识别有误时改为按主输入框内容做主题检索，不会沿用当前作者身份。</span></div>
+    </section>`;
+  }
+  function scholarListInnerHtml(){
+    if(scholarsError)return `<p class="xp-warning">我的学者暂时无法加载：${esc(scholarsError)}</p>`;
+    if(scholarsLoading&&!scholars.length)return '<p class="xp-meta">正在读取我的学者…</p>';
+    if(!scholars.length)return `<p class="xp-meta">${scholarsLoaded?"尚未保存学者。发现作者后可保存到这里，便于快速复用。":"正在读取我的学者…"}</p>`;
+    return `<div class="xp-author-results xp-scholar-list" role="list">${scholars.map((s,index)=>{
+      const ids=authorIdsOf(s);
+      const watching=Boolean(s.watching);
+      const id=String(s.id||ids[0]||"").trim();
+      const orcid=s.orcid?`ORCID ${esc(s.orcid)}`:"ORCID 未提供";
+      const aff=[s.institution||s.affiliation||s.affiliations?.[0]||"",s.department||""].filter(Boolean).join(" · ");
+      const ap=s.author_profile&&typeof s.author_profile==="object"?s.author_profile:null;
+      const apRefs=ap&&Array.isArray(ap.references)?ap.references:[];
+      const apLine=ap?`<div class="xp-meta xp-scholar-profile">已关联档案${ap.institution?` · ${esc(String(ap.institution))}`:""}${apRefs.length?` · 代表作已核验 ${apRefs.filter(r=>r?.status==="verified").length}/${apRefs.length}`:""}</div>`:"";
+      return `<div class="xp-author-card xp-scholar-card" role="listitem" data-scholar-id="${esc(id)}">
+        <div class="xp-author-main"><b>${esc(s.name||"未命名作者")}</b>
+          ${watching?'<span class="xp-mark xp-watch-on">新刊追踪中</span>':'<span class="xp-mark xp-watch-off">未开启追踪</span>'}
+          <span class="xp-meta">记录 ${esc(id||"未提供")}${s.works_count?` · ${Number(s.works_count)||0} 篇作品`:""}</span></div>
+        ${s.alias&&s.alias!==s.name?`<div class="xp-meta">检索名：${esc(s.alias)}</div>`:""}
+        <div class="xp-meta">${orcid}${aff?` · ${esc(aff)}`:""}</div>
+        ${apLine}
+        ${ids.length>1?`<details class="xp-meta xp-author-ids"><summary>同一学者 · ${ids.length} 个编号 · ${s.papers?.length||0} 篇代表作</summary>
+          <div>${ids.map(x=>`<span class="xp-author-id">${esc(x)}</span>`).join("、")}</div>
+          ${s.papers?.length?`<ul>${s.papers.map(p=>`<li>${esc(p.title||p.doi||"")}${p.year?" · "+esc(String(p.year)):""}</li>`).join("")}</ul>`:""}
+        </details>`:""}
+        <div class="xp-group">
+          <button type="button" class="small-btn" data-action="scholarUse" data-value="${index}">快速复用</button>
+          <button type="button" class="secondary small-btn" data-action="scholarWatch" data-value="${esc(id)}|${watching?"0":"1"}" ${id?"":"disabled"}>${watching?"取消新刊追踪":"开启新刊追踪"}</button>
+          <button type="button" class="secondary small-btn" data-action="scholarRemove" data-value="${esc(id)}" ${id?"":"disabled"}>取消收藏</button>
+        </div>
+      </div>`;
+    }).join("")}</div>
+    <p class="xp-meta">收藏与追踪相互独立：保存或取消收藏不会自动开启或取消新刊追踪，追踪需单独点击。</p>`;
+  }
+  function renderScholars(){
+    const host=$("scholars");
+    if(host)host.innerHTML=scholarListInnerHtml();
+  }
+  function normalizeScholars(list){
+    return (Array.isArray(list)?list:[]).map(item=>{
+      const c=normalizeAuthorCandidate(item);
+      c.watching=Boolean(item?.watching);
+      return c;
+    }).filter(c=>c.id||c.name);
+  }
+  function updateScholarsFromResponse(res){
+    if(Array.isArray(res?.scholars))scholars=normalizeScholars(res.scholars);
+    scholarsLoaded=true;scholarsError="";
+  }
+  async function loadScholars(){
+    if(mode!=="sentence"||!$("search"))return;
+    const seq=++scholarSeq;
+    scholarsLoading=true;scholarsError="";
+    renderScholars();
+    try{
+      const res=await post("scholar_list",{});
+      if(seq!==scholarSeq)return;
+      scholars=normalizeScholars(res?.scholars);
+      scholarsLoaded=true;
+    }catch(e){
+      if(seq!==scholarSeq)return;
+      scholarsError=e?.message?String(e.message):"请求失败";
+    }
+    scholarsLoading=false;
+    if(mode==="sentence")renderScholars();
+  }
+  function authorCandidatePayload(candidate){
+    const copy={...candidate};
+    delete copy.watching;delete copy.saved;delete copy.picks;
+    return copy;
+  }
+  function archivedMatches(){
+    const query=($("find")?.value||"").trim().toLowerCase();
+    return historyItems.filter(x=>x.archived&&(x.name+" "+x.query).toLowerCase().includes(query));
+  }
+  function clearArchivedSelection(){
+    archivedSelection.clear();
+    historyList();
+  }
+  function toggleAllArchived(){
+    const matches=archivedMatches();
+    if(!matches.length)return;
+    const all=matches.every(x=>archivedSelection.has(Number(x.id)));
+    for(const x of matches){
+      const eid=Number(x.id);
+      if(all)archivedSelection.delete(eid);else archivedSelection.add(eid);
+    }
+    historyList();
+  }
+  function archivedDeleteMessage(targets,scope){
+    const count=targets.length;
+    const names=targets.slice(0,3).map(x=>`「${x.name||x.query||"未命名探索"}」`).join("、");
+    const sample=count>3?`${names} 等`:`${names}`;
+    return `永久删除 ${count} 条已归档探索（${scope}）？包含：${sample}。此操作永久不可恢复，将删除这些探索的全部版本、统读结果和 AI 问答；已保存到文献库的论文和 Zotero 条目保留。`;
+  }
+  function renderArchivedTools(list,query){
+    const host=$("archivedTools");
+    if(!host)return;
+    if(filter!=="archived"){host.hidden=true;host.innerHTML="";return;}
+    host.hidden=false;
+    const selectedCount=list.filter(x=>archivedSelection.has(Number(x.id))).length;
+    const allSelected=list.length>0&&selectedCount===list.length;
+    const hasSearch=Boolean(query);
+    const scopeText=hasSearch?`当前筛选 ${list.length} 条`:`已归档 ${list.length} 条`;
+    host.innerHTML=`<div class="xp-archive-tools-head">
+      <span class="xp-meta" role="status" aria-live="polite">已选 ${selectedCount} 条 · ${esc(scopeText)}</span>
+      <button type="button" class="xp-rail-btn" data-action="clearArchivedSelection" aria-label="清空已归档选择" ${selectedCount?"":"disabled"}>清空选择</button>
+    </div>
+    <div class="xp-archive-tools-actions">
+      <button type="button" class="xp-rail-btn" data-action="toggleAllArchived" aria-label="${allSelected?"取消全选当前匹配结果":"全选当前匹配结果"}" ${list.length?"":"disabled"}>${allSelected?"取消全选":"全选当前匹配"}</button>
+      <button type="button" class="xp-rail-btn xp-rail-danger" data-action="deleteSelectedArchived" aria-label="永久删除所选已归档探索（${selectedCount} 条）" ${selectedCount?"":"disabled"}>删除所选${selectedCount?`（${selectedCount}）`:""}</button>
+      <button type="button" class="xp-rail-btn xp-rail-danger" data-action="deleteFilteredArchived" aria-label="${hasSearch?`永久删除当前筛选结果（${list.length} 条）`:`永久删除全部已归档探索（${list.length} 条）`}" ${list.length?"":"disabled"}>${hasSearch?`删除筛选结果（${list.length}）`:`全部删除（${list.length}）`}</button>
+    </div>`;
   }
   function historyList(){
     const rail=$("rail"), railTop=rail?rail.scrollTop:0;
     const activeEl=document.activeElement;
-    const historyFocus=activeEl?.closest?.("#xp-history [data-action]");
+    const historyFocus=activeEl?.closest?.("#xp-history [data-action], #xp-archivedTools [data-action]");
     const historyFocusAction=historyFocus?.dataset?.action||"";
     const historyFocusValue=historyFocus?.dataset?.value||"";
+    const archiveCheckFocus=activeEl?.matches?.("[data-archive-check]")?activeEl.dataset.archiveCheck:"";
     const query=$("find").value.trim().toLowerCase();
     const list=historyItems.filter(x=>(filter==="archived"?x.archived:!x.archived && (!filter||x.mode===filter||x[filter])) &&
       (x.name+" "+x.query).toLowerCase().includes(query));
+    if(filter==="archived"){
+      const visible=new Set(list.filter(x=>x.archived).map(x=>Number(x.id)));
+      for(const eid of [...archivedSelection])if(!visible.has(eid))archivedSelection.delete(eid);
+    }else if(archivedSelection.size){
+      archivedSelection.clear();
+    }
     $("historyCount").textContent=list.length+" 条";
-    $("history").innerHTML=list.map(x=>`<article class="xp-history-item ${x.id===id?"current":""}">
-      <button class="xp-history-link" data-action="open" data-value="${Number(x.id)}" title="${esc(x.name||x.query)}" ${x.id===id?'aria-current="page"':""}>
-      <strong>${esc(x.name||x.query)}</strong><span data-history-job="${Number(x.id)}" hidden></span><span>${esc(modes[x.mode])} · ${Number(x.count)} 篇</span>
-      <span>${x.status==="running"?"检索中…":x.status==="error"?"检索失败":date(x.updated).slice(0,10)}${x.interval?" · 每 "+Number(x.interval)+" 天":""}</span></button>
-      <div class="xp-history-actions">${btn("star",x.starred?"★ 已置顶":"☆ 置顶",x.id,"xp-rail-btn")}${btn("archive",x.archived?"恢复":"归档",x.id,"xp-rail-btn")}</div></article>`).join("")||
+    renderArchivedTools(list,query);
+    $("history").innerHTML=list.map(x=>{
+      const eid=Number(x.id);
+      const link=`<button class="xp-history-link" data-action="open" data-value="${eid}" title="${esc(x.name||x.query)}" ${x.id===id?'aria-current="page"':""}>
+      <strong>${esc(x.name||x.query)}</strong><span data-history-job="${eid}" hidden></span><span>${esc(modes[x.mode])} · ${Number(x.count)} 篇</span>
+      <span>${x.status==="running"?"检索中…":x.status==="error"?"检索失败":date(x.updated).slice(0,10)}${x.interval?" · 每 "+Number(x.interval)+" 天":""}</span></button>`;
+      const check=filter==="archived"&&x.archived
+        ?`<label class="xp-archive-check"><input type="checkbox" data-archive-check="${eid}" aria-label="选择已归档探索：${esc(x.name||x.query||"未命名探索")}" ${archivedSelection.has(eid)?"checked":""}></label>`:"";
+      return `<article class="xp-history-item ${x.id===id?"current":""}">
+      ${check?`<div class="xp-history-top">${check}${link}</div>`:link}
+      <div class="xp-history-actions">${x.archived
+        ?btn("archive","恢复",x.id,"xp-rail-btn")+btn("deleteArchived","永久删除",x.id,"xp-rail-btn xp-rail-danger")
+        :btn("star",x.starred?"★ 已置顶":"☆ 置顶",x.id,"xp-rail-btn")+btn("archive","归档",x.id,"xp-rail-btn")}</div></article>`;
+    }).join("")||
       '<p class="xp-meta">'+(historyItems.length?"没有匹配记录":"暂无探索记录")+'</p>';
     if($("resume")){
       const recent=historyItems.filter(x=>!x.archived).slice(0,8);
@@ -1851,36 +3183,115 @@ const Explorer = (() => {
     updateToolbarNav();
     if(rail)rail.scrollTop=railTop;
     if(historyFocusAction&&$("history")){
-      const again=Array.from($("history").querySelectorAll("[data-action]"))
+      const again=Array.from(root.querySelectorAll("#xp-history [data-action], #xp-archivedTools [data-action]"))
         .find(b=>b.dataset.action===historyFocusAction&&b.dataset.value===historyFocusValue);
       if(again)again.focus({preventScroll:true});
     }
+    if(archiveCheckFocus&&$("history")){
+      const box=$("history").querySelector(`[data-archive-check="${archiveCheckFocus}"]`);
+      if(box)box.focus({preventScroll:true});
+    }
+  }
+  function screenContext(){
+    const sentence=mode==="sentence";
+    const author=sentence&&(Boolean(adaptive.author)||authorFlow.active);
+    const topic=sentence&&!author;
+    const agent=topic&&Boolean($("agent")?.checked);
+    return {sentence,author,topic,agent,ordinary:topic&&!agent};
   }
   function syncScreenOptions(){
-    const agent=mode==="sentence" && $("agent")?.checked;
-    if(!$("screenOptions"))return;
-    $("screenOptions").hidden=!agent||!data.prescreen_available;
-    if($("screenOptions").hidden)stopEmbeddingPoll();
+    const host=$("screenOptions");
+    if(!host)return;
+    const ctx=screenContext();
+    const available=Boolean(data.prescreen_available);
+    host.hidden=!ctx.topic||!available;
+    if(host.hidden)stopEmbeddingPoll();
     else if(embeddingStatus && ["running","cancelling"].includes(embeddingStatus.download?.status))scheduleEmbeddingPoll(embeddingSeq);
-    $("screenUpgrade").hidden=!agent||Boolean(data.prescreen_available);
+    $("screenUpgrade").hidden=!ctx.topic||available;
+    const semanticWrap=$("semanticWrap");
+    if(semanticWrap)semanticWrap.hidden=!ctx.agent;
     const oa=Boolean(root.querySelector("input[name=source][value=openalex]:checked"));
-    $("semantic").disabled=!agent||!oa;
-    if(!oa)$("semantic").checked=false;
+    $("semantic").disabled=!ctx.agent||!oa;
+    if(!ctx.agent||!oa)$("semantic").checked=false;
     $("semanticHint").textContent=oa?"将研究需求发送给 OpenAlex，额外消耗数据库额度。":"请先在数据来源中选中 OpenAlex。";
+    const local=$("localEmbedding");
+    if(local){
+      local.disabled=!available;
+      if(!ctx.topic||!available)local.checked=false;
+    }
   }
 
   const laneNames={relevance:"主题",recent:"近年",semantic:"语义",impact:"高被引",citation:"引文"};
   const branchName=b=>b==="cites"?"后续引用":b==="references"?"参考文献":b;
+  function ordinaryPaper(){
+    return Boolean(data.ordinary_ranking)&&!data.prescreen&&!data.agent;
+  }
+  function ordinaryLocked(){
+    const r=data.ordinary_ranking;
+    return Boolean(r&&(r.locked||r.rank_locked||r.rank_mode==="locked_append"));
+  }
+  function ordinaryRankingSummary(){
+    const r=data.ordinary_ranking;
+    if(!r||typeof r!=="object")return "";
+    const local=r.mode==="local";
+    const requested=Boolean(r.requested_local);
+    const reason=String(r.fallback_reason||"");
+    const attempted=local||Boolean(reason);
+    const fallback=requested&&!local&&Boolean(reason);
+    const locked=ordinaryLocked();
+    const model=String(r.model||(requested?data.item?.embedding_model||"":"")||"");
+    const rawDevice=String(r.device||"");
+    const device=rawDevice==="cuda"?"GPU / CUDA":rawDevice==="cpu"?"CPU":rawDevice;
+    const cache=Number(r.cache_hits||0);
+    const facts=[];
+    if(local){
+      if(model)facts.push("模型 "+model);
+      if(device)facts.push("设备 "+device);
+      facts.push("缓存命中 "+cache+" 篇");
+    }else if(fallback){
+      facts.push("已请求本地向量排序，但整批回退基础排序");
+      if(model)facts.push("请求模型 "+model);
+    }else if(requested&&!attempted){
+      facts.push("结果为空，未执行本地向量排序");
+      if(model)facts.push("请求模型 "+model);
+    }else{
+      facts.push("未启用本地向量");
+    }
+    const eligible=Number(r.eligible??data.total??data.papers.length??0);
+    const selected=Number(r.selected??data.papers.length??0);
+    const limit=Number(r.limit||0);
+    const more=data.has_more&&data.item?.status!=="running"&&Number(data.version)===Number(data.item?.version);
+    return `<section class="xp-box xp-screen xp-ordinary-screen" aria-label="检索排序">
+      <div class="xp-group"><strong>检索排序</strong><span class="xp-mark">${local?"本地向量增强":"基础排序"}</span>
+        ${locked?'<span class="xp-mark">已锁定编号 · 新文追加</span>':""}
+        <span class="xp-meta">${esc(facts.join(" · "))}</span>
+        ${more?'<span class="xp-meta">仍有更多文献可继续拉取</span>':""}</div>
+      <div class="xp-screen-counts">
+        <span><b>${eligible}</b>匹配筛选条件</span>
+        <span><b>${selected}</b>本版保留${limit?`（首批上限 ${limit} 篇，可继续追加）`:""}</span>
+        <span><b>${data.papers.length}</b>当前列表</span>
+      </div>
+      <p class="xp-meta">排序依据：多来源检索路径名次、题名与摘要主题词匹配、概念命中、年份偏好及期刊分区/被引等有限同分信号；${locked?"已有引用，原排名编号已锁定，续查新文仅追加在末尾":"融合排名决定默认列表顺序"}，原检索分仅用于筛选与对照。排序不逐篇调用模型判读，也不会自动下载本地模型。</p>
+      ${fallback?`<p class="xp-warning">本地向量排序未完成，已整批使用基础排序${reason?"："+esc(reason):""}。</p>`:""}
+    </section>`;
+  }
   function screenSummary(){
     const s=data.prescreen,a=data.agent;
     if(!s){
+      if(data.ordinary_ranking)return ordinaryRankingSummary();
       if(!a)return "";
       const total=Number(a.pool_total??data.total), queued=Number(a.judged||0)+Number(a.unjudged||0);
       return `<section class="xp-box xp-screen"><strong>历史初筛</strong>
         <span>候选 ${total} 篇 · 进入判读 ${queued} 篇 · 未进入 ${Math.max(0,total-queued)} 篇</span>
         <p class="xp-meta">此版本未保存完整快照，只能查看已保留的 ${data.papers.length} 篇。重新检索会生成新版本。</p></section>`;
     }
-    const last=s.rounds.at(-1)||{}, paths=s.paths||[];
+    const last=s.rounds.filter(r=>r.mode!=="skipped").at(-1)||{}, paths=s.paths||[];
+    const years=s.year_stats, recentPaths=paths.filter(p=>p.lane==="recent");
+    const retry=data.item.status!=="running"&&!data.item.archived&&Number(data.version)===Number(data.item.version)&&data.retry_citation;
+    const yearRows=years?[["eligible","候选"],["selected","入队"],["recommended","推荐"],["retained","保留"],["top","前十"]].map(([key,label])=>{
+      const y=years[key];
+      return `<span>${label} <b>${Number(y.recent)} / ${Number(y.total)}</b>${y.total?"（"+(100*y.recent/y.total).toFixed(1)+"%）":""}${y.unknown?" · 未知 "+Number(y.unknown):""}${y.future?" · 未来 "+Number(y.future):""}</span>`;
+    }).join(""):"";
     const pending=paths.filter(p=>p.has_more).length;
     const partial=paths.some(p=>p.stop_reason!=="来源已取完");
     const cont=s.has_more&&data.item.status!=="running"&&Number(data.version)===Number(data.item.version);
@@ -1891,13 +3302,23 @@ const Explorer = (() => {
         <span class="xp-meta">${partial?"部分路径未取完":"已完成本次检索路径"} · ${pending} 条可续查</span>
         <span class="xp-fill"></span>${cont?btn("continueScreen","继续取数 · 不调用 AI 判读"):""}</div>
       <div class="xp-screen-counts">${[[s.fetched_unique,"已取回去重"],[s.eligible,"符合硬条件"],[s.selected,"进入判读"],[s.outside_queue,"未进入判读"],[data.papers.length,"最终保留"]].map(([n,t])=>`<span><b>${Number(n)}</b>${t}</span>`).join("")}</div>
+      ${years?`<details class="xp-year-summary"><summary>近五年分布（${Number(years.year)-4}—${Number(years.year)}） · 推荐 ${Number(years.recommended.recent)} / ${Number(years.recommended.total)}</summary>
+      <div class="xp-screen-counts">${yearRows}</div>
+      <p class="xp-meta">近期专用路径共 ${recentPaths.length} 条 · 尝试 ${recentPaths.filter(p=>p.attempts||p.pages).length} 条 · 成功返回 ${recentPaths.filter(p=>p.pages).length} 条。普通路径也可能取到近年论文。年份未知的论文计入分母。</p></details>`:""}
+      ${retry?`<div class="xp-retry-citation"><strong>有未完成的引文扩展</strong>
+      ${retry.kind==="choose"?`<select id="xp-retrySeed" aria-label="选择已核验种子"><option value="">请选择原种子论文</option>${retry.choices.map(p=>`<option value="${esc(p.key)}">${esc(p.title)} · ${esc(p.doi)}</option>`).join("")}</select>`:esc(retry.title||"只重试失败的引文路径")}
+      ${btn("retryCitation","重试引文扩展 · 不调用 AI 判读")}</div>`:""}
+      ${s.citation_recovered?'<p class="xp-meta">本版已执行引文恢复。下方原任务记录保留当时的失败原因。</p>':""}
       ${s.added_candidates!=null?`<p class="xp-meta">续查新增 ${Number(s.added_candidates)} 篇候选。保留原有判读结果，下方智能体记录来自原检索。</p>`:""}
+      ${s.policy?.version>=3?`<p class="xp-meta">${["latest","recent"].includes(s.policy.mode)?(s.policy.recent_score_cap?"实验性年份加分上限 4%":"同分时近年优先")+" · ":""}临界摘要补查${s.policy.boundary_enabled?"已启用":"未启用"}</p>`:""}
+      ${s.policy?.omitted?.length?`<p class="xp-warning">本轮未执行的原式 · ${esc(s.policy.omitted.join(" / "))}</p>`:""}
       ${s.rounds.filter(r=>r.fallback_reason).map(r=>`<p class="xp-warning">第 ${Number(r.round)} 轮 · ${esc(r.fallback_reason)}，已整轮使用基础排序。</p>`).join("")}
       ${(s.warnings||[]).map(w=>`<p class="xp-warning">${esc(w)}</p>`).join("")}
       <details><summary>检索路径与停止原因 · ${paths.length} 条</summary>
         <p class="xp-meta">各路径可能重复命中同一篇文献。原始返回量与去重后篇数分别统计。来源请求共 ${Number(s.requests)} 次，其中语义检索 ${paths.filter(p=>p.lane==="semantic").reduce((n,p)=>n+(p.attempts??p.pages),0)} 次。</p>
-        ${s.rounds.map(r=>`<div class="xp-meta">第 ${Number(r.round)} 轮 · ${r.mode==="local"?esc(r.model)+" · "+esc(r.device)+" · 缓存命中 "+Number(r.cache_hits)+" 篇":"基础排序"}</div>`).join("")}
-        ${paths.map(p=>`<div class="xp-screen-path"><b>${esc(p.source)} · ${esc(laneNames[p.lane]||p.lane)} · ${esc(p.stop_reason)}</b>
+        ${s.rounds.map(r=>`<div class="xp-meta">第 ${Number(r.round)} 轮 · ${r.mode==="skipped"?"引文请求失败，未执行排序":r.mode==="local"?esc(r.model)+" · "+esc(r.device)+" · 缓存命中 "+Number(r.cache_hits)+" 篇":"基础排序"}</div>`).join("")}
+        ${s.rounds.filter(r=>r.boundary_lookups).map(r=>`<p class="xp-meta">第 ${Number(r.round)} 轮 · 临界补查候选 ${Number(r.boundary_lookups)} 篇 · 整批新增摘要 ${Number(r.abstracts_added||0)} 篇</p>`).join("")}
+        ${paths.map(p=>`<div class="xp-screen-path"><b>${esc(p.source)} · ${esc(laneNames[p.lane]||p.lane)} · ${esc(p.stop_reason)}${p.failure?" · "+esc(p.failure):""}</b>
           <span>${Number(p.pages)} 页 · 返回 ${Number(p.raw_count)} · 去重 ${Number(p.unique_count)} · 本轮首次取回 ${Number(p.added||0)}${p.source_total!=null?" · 来源估计 "+Number(p.source_total):""}</span>
           <div class="xp-meta">第 ${Number(p.round)} 轮 · ${p.year_from||p.year_to?Number(p.year_from||0)+" 至 "+(Number(p.year_to)||"至今"):"不限年份"} · ${p.lane==="citation"?esc(branchName(p.branch))+" · ":""}${esc(p.expression||p.query)}</div></div>`).join("")}
       </details>
@@ -1938,10 +3359,13 @@ const Explorer = (() => {
           ${p.selected?"第 "+Number(p.selected_round)+" 轮入选 · ":""}${data.prescreen.added_candidates==null?"第 "+Number(p.round)+" 轮 ":"续查 "}#${Number(p.prescreen_rank)} · ${esc(p.title)}
           </summary><div class="xp-meta">${esc(p.journal||"")} · ${esc(p.year||"年份未知")} · ${esc(p.doi||"无 DOI")}</div>
           <div class="xp-meta">${esc(badges||"期刊指标未知")} · ${p.citation_source?"被引 "+Number(p.citations)+"（"+esc(p.citation_source)+"）":"被引未知"}</div>
+          ${p.identity_note?`<div class="xp-meta">${esc(p.identity_note)}</div>`:""}
+          ${(p.publication_relations||[]).map(link=>`<div class="xp-meta">${esc(link.source)} · ${esc(link.label)} · ${esc(link.doi)}</div>`).join("")}
           ${p.outcome?`<div class="xp-meta">${esc(p.outcome)} · ${p.retained?"已保留在结果列表":"未保留在结果列表"}</div>`:""}
           <p>${esc(p.abstract||"初筛时仅有标题")} </p>
           ${p.enriched_abstract?`<details><summary>初筛后补查的摘要 ${esc(p.enriched_source||"")}</summary><p>${esc(p.enriched_abstract)}</p></details>`:""}
           <p class="xp-meta">融合 ${fmt(p.prescreen_score)} · 基础名次 ${Number(p.basic_rank)} · RRF ${fmt(sig.rrf)} · BM25 ${fmt(sig.bm25)} · 概念 ${fmt(sig.concept)} · 向量 ${fmt(sig.embedding)}</p>
+          ${p.topic_rank?`<p class="xp-meta">未计偏好第 ${Number(p.topic_rank)} 名 · 偏好加分 ${fmt(sig.preference_bonus)}${p.rank_before_lookup?" · 补查前第 "+Number(p.rank_before_lookup)+" 名":""} ${esc((sig.evidence_notes||[]).join("、"))}</p>`:""}
           <p class="xp-meta">匹配词 · ${esc((sig.matched_terms||[]).join("、")||"无")}${sig.best_query?" · 最匹配检索式 "+esc(sig.best_query):""}</p>
           ${(p.origins||[]).map(o=>`<div class="xp-meta">${esc(o.source)} · ${esc(laneNames[o.lane]||o.lane)} 第 ${Number(o.rank)} 名 · ${esc(o.query)}</div>`).join("")}
           ${(p.history||[]).map(h=>`<div class="xp-meta">第 ${Number(h.round)} 轮 · 初筛第 ${Number(h.rank)} 名 · ${h.selected?"本轮进入判读":"本轮未新增判读"}${h.selection_reason?" · "+esc(h.selection_reason):""}</div>`).join("")}
@@ -2043,8 +3467,20 @@ const Explorer = (() => {
   }
   function conditionText(x){
     const parts=ExploreScope.summary(x?.journal_scope,Boolean(x?.deep),x?.limit);
-    if(x?.prefer_recent)parts.push("优先新文献");
+    if(x?.sort_preference||x?.prefer_recent)parts.push(({latest:"最新研究优先",recent:"近年优先（兼顾经典）",classic:"经典与高影响力优先",relevance:"综合相关"})[x.sort_preference]||"近年优先");
+    const authorDirect=Boolean(x?.author_id||x?.author_name||(Array.isArray(x?.author_ids)&&x.author_ids.length));
     if(x?.agent)parts.push("智能体检索（共享调用预算）",x.local_embedding?"本地向量 · "+(x.embedding_model||"Qwen3-Embedding-0.6B"):"基础排序",x.openalex_semantic?"OpenAlex 语义检索已开启":"在线语义检索已关闭");
+    else if(authorDirect&&x?.mode==="sentence"){
+      parts.push("作者 "+(x.author_name||x.author_id||(x.author_ids||[]).join("、")));
+      if(x.author_role&&x.author_role!=="any")parts.push({first:"第一作者",corresponding:"通讯作者"}[x.author_role]||x.author_role);
+      if(x.author_institution)parts.push("逐篇署名机构 "+x.author_institution);
+      if(x.coauthor_name||(Array.isArray(x.coauthor_ids)&&x.coauthor_ids.length))parts.push("共同作者 "+(x.coauthor_name||x.coauthor_ids.join("、")));
+      if(x.author_topic)parts.push("组合主题 "+x.author_topic);
+      if(Array.isArray(x.author_cas)&&x.author_cas.length)parts.push("中科院 "+x.author_cas.join("/")+" 区");
+      if(Array.isArray(x.author_jcr)&&x.author_jcr.length)parts.push("JCR "+x.author_jcr.join("/"));
+      if(x.author_topic)parts.push(x.local_embedding?"本地向量 · "+(x.embedding_model||"Qwen3-Embedding-0.6B"):"基础排序");
+    }
+    else if(x?.mode==="sentence"&&!x?.author_id&&!x?.author_name&&(x?.local_embedding!==undefined||x?.embedding_model))parts.push(x.local_embedding?"本地向量 · "+(x.embedding_model||"Qwen3-Embedding-0.6B"):"基础排序");
     return parts.length?"检索条件："+parts.join(" · "):"";
   }
   function agentTierLabel(t){
@@ -2064,10 +3500,12 @@ const Explorer = (() => {
     const topGaps=listLine(a.coverage_gaps,8);
     return `<details class="xp-box" open><summary><b>智能体检索记录</b> · 推荐 ${num(a.recommended)} 篇 · 待核实 ${num(a.uncertain)} 篇${unjudged!=null?` · 队列内未判读 ${num(unjudged)} 篇`:""}${conflicts!=null?` · 判据冲突 ${num(conflicts)} 篇`:""}</summary>
       <p class="xp-meta">${esc(a.stop_reason||"")}</p>
+      <p class="xp-meta">推荐按研究相关性与证据核验分级。期刊分区和被引量另列，不能代替研究质量评价。</p>
       <p class="xp-meta">模型 ${esc(a.model||"")} · 检索 ${num(b.searches)}/${num(lim.searches)} · 摘要补查 ${num(b.abstract_lookups)}/${num(lim.abstract_lookups)} · 模型调用 ${num(b.model_calls)}/${num(lim.model_calls)}${b.citations!=null?` · 引文扩展 ${num(b.citations)}/${num(lim.citations)}`:""} · 判断 ${num(a.judged)} 篇${unjudged!=null?` · 队列内未判读 ${num(unjudged)} 篇`:""} · 失败 ${num(a.failed)} 篇</p>
       <p class="xp-meta">每批最多 ${num(lim.batch_size||6)} 篇。规划、判读、复核和补搜决策共用模型调用预算。请单独核对失败、未判读和判据冲突的条目。</p>
+      ${a.coverage?`<p class="xp-meta">条件核验 · ${esc(a.coverage.status)}${a.coverage.joint?" · "+Number(a.coverage.joint)+" 篇独立满足全部必选条件":""}</p>`:""}
       ${topGaps?`<div class="xp-warning xp-coverage-gaps"><b>覆盖缺口</b> ${esc(topGaps)}</div>`:""}
-      ${rounds.map(r=>{const roundUnjudged=r.unjudged??r.unprocessed??r.not_judged;const gaps=listLine(r.coverage_gaps,8);const queries=listLine(r.queries,6);const nextQueries=listLine(r.next?.queries,6);return `<div class="xp-note"><b>第 ${num(r.round)} 轮 · ${esc(r.action||"")}</b> · 候选 ${num(r.pool)} · 判断 ${num(r.judged)}${roundUnjudged!=null?` · 未判读 ${num(roundUnjudged)}`:""} · 高相关 ${num(r.high)} · 部分相关 ${num(r.medium)} · 待核实 ${num(r.uncertain)} · 不相关 ${num(r.irrelevant)} · 失败 ${num(r.failed)}
+      ${rounds.map(r=>{const roundUnjudged=r.unjudged??r.unprocessed??r.not_judged;const gaps=listLine(r.coverage_gaps,8);const queries=listLine(r.queries,6);const nextQueries=listLine(r.next?.queries,6);return `<div class="xp-note"><b>第 ${num(r.round)} 轮 · ${esc(r.action||"")}</b> · 候选 ${num(r.pool)} · 判断 ${num(r.judged)}${roundUnjudged!=null?` · 未判读 ${num(roundUnjudged)}`:""} · 高相关 ${num(r.high)} · 部分相关 ${num(r.medium)} · 待核实 ${num(r.uncertain)} · 不相关 ${num(r.irrelevant)} · 失败 ${num(r.failed)}${r.conflicts?" · 判据冲突 "+num(r.conflicts):""}${r.legacy_counts?" · 历史统计可能包含重叠项":""}
         ${queries?`<div class="xp-meta">检索式：${esc(queries)}</div>`:""}
         ${r.seed_title?`<div class="xp-meta">扩展种子：${esc(r.seed_title)}${r.direction?" · "+esc(r.direction):""}</div>`:""}
         ${r.error?`<div class="xp-warning">${esc(r.error)}</div>`:""}
@@ -2093,11 +3531,17 @@ const Explorer = (() => {
       <p>${esc(tags.filter(Boolean).join(" · "))}</p>
       ${r.queries.map(q=>`<div class="xp-note">${esc(q)}</div>`).join("")}
       ${r.concepts.map(g=>`<p><b>${esc(g.label)}</b> · ${esc(g.terms.join(" / "))}</p>`).join("")}
-      ${criteria.length?`<div class="xp-plan-block"><b>研究判据（模型核验）</b>${criteria.slice(0,12).map(c=>`<p><b>${esc(kindLabels[c.kind]||"必须满足")} · ${esc(c.label||"未命名判据")}</b>${Array.isArray(c.terms)&&c.terms.length?` <span class="xp-meta">提示词：${esc(listText(c.terms,8))}</span>`:""}</p>`).join("")}${criteria.length>12?`<p class="xp-meta">另有 ${criteria.length-12} 条判据未展开</p>`:""}</div>`:""}
+      ${criteria.length?`<div class="xp-plan-block"><b>研究判据（模型核验）</b>${criteria.slice(0,12).map(c=>`<p><b>${esc(kindLabels[c.kind]||"必须满足")} · ${esc(c.label||"未命名判据")}${c.any_of?`（任选组 ${esc(c.any_of)}）`:""}</b>${Array.isArray(c.terms)&&c.terms.length?` <span class="xp-meta">提示词：${esc(listText(c.terms,8))}</span>`:""}</p>`).join("")}${criteria.length>12?`<p class="xp-meta">另有 ${criteria.length-12} 条判据未展开</p>`:""}</div>`:""}
       <p class="xp-meta">${esc(r.model)} 生成检索条件。每组至少命中一个词，按检索时可用的题名和摘要判断。后续补查不会改变本版筛选结果。</p></details>`;
   }
   let readState={}, readScope=null, readFocus=null, minAI="";
   function setReadScope(){
+    if(identityActive()){
+      const visible=new Set(matches().map(x=>x.p.key));
+      readScope=selected.size?new Set([...selected].filter(k=>visible.has(k))):new Set(visible);
+      if(readScope.size===data.papers.length)readScope=null;
+      return;
+    }
     readScope=selected.size?new Set(selected):new Set(matches().map(x=>x.p.key));
     if(readScope.size===data.papers.length)readScope=null;
   }
@@ -2216,6 +3660,7 @@ const Explorer = (() => {
     if(tab==="reading"){readingPage();return;}
     if(tab==="overview"){
       body.innerHTML=`<div class="xp-strip">${[[data.total??ps.length,"去重后候选"],[ps.length,"本版保留"],[ps.filter(p=>p.new).length,"新增"],[ps.filter(p=>p.saved).length,"已入库"],[ps.filter(p=>p.zotero).length,"已关联 Zotero"]].map(([n,t])=>`<div class="xp-box xp-meta"><strong>${Number(n)}</strong>${t}</div>`).join("")}</div>
+        ${identityActive()?identityPanelHtml():""}
         <div class="row"><b class="xp-fill">优先阅读 · 按检索相关性</b>${btn("tab","全部文献 →","papers")}</div>
         ${ps.slice(0,5).map((p,i)=>row(p,i,false)).join("")}
         <div class="xp-layout">${chart("journal","主要期刊")}${chart("year","发表年份 · 按数量")}</div>
@@ -2229,7 +3674,8 @@ const Explorer = (() => {
     if(!filter)return true;
     if(filter==="top")return p.cas_top;
     if(filter==="cas12")return [1,2].includes(Number(p.cas_zone));
-    if(filter==="none")return !p.cas_zone&&!p.jcr;
+    if(filter==="none")return !p.cas_zone&&!p.jcr&&!p.scu_grade&&!Number.isFinite(p.impact_factor)&&p.journal_match!=="not_applicable";
+    if(["incomplete","unlisted","conflict","not_applicable","unavailable"].includes(filter))return p.journal_match===filter;
     return filter===p.jcr||filter===String(p.cas_zone);
   }
   function translatedTitle(p){
@@ -2271,7 +3717,98 @@ const Explorer = (() => {
     if(!excluded&&!unmet.length&&!partial.length&&!unknown.length&&!conflict&&!failed&&!unjudged)parts.push('<span class="xp-mark xp-check-met">判据均满足</span>');
     return parts.length?parts.join(" ")+" ":"";
   }
+  function identityMeta(){
+    const a=data.author_filters?.identity;
+    if(a&&typeof a==="object")return a;
+    const b=data.result?.author_filters?.identity;
+    return b&&typeof b==="object"?b:null;
+  }
+  function identityActive(){
+    return Boolean(identityMeta())||data.papers.some(p=>p?.author_identity&&typeof p.author_identity==="object");
+  }
+  function identityStatusOf(p){
+    const ai=p?.author_identity&&typeof p.author_identity==="object"?p.author_identity:null;
+    const status=String(ai?.status||"");
+    if(["confirmed","likely","review","excluded"].includes(status))return status;
+    if(p?.author_status==="confirmed")return "confirmed";
+    if(p?.author_status==="unknown")return "review";
+    return "review";
+  }
+  const IDENTITY_LABELS={confirmed:"已确认",likely:"高度可能",review:"待核实",excluded:"已排除"};
+  const identityRouteNames=new Map(Object.entries({
+    "openalex-author":"OpenAlex 主档案","reference-doi":"代表作 DOI","reference-structured":"代表作题录",
+    "reference-linked-id":"代表作关联档案","name-institution":"姓名与单位","name-history":"曾任单位",
+    "name-recent":"近期署名",orcid:"ORCID",coauthor:"合作者",topic:"研究方向",email:"公开邮箱",
+    name:"姓名",reference:"代表作",scopus:"Scopus",author_id:"作者标识"
+  }));
+  function identityRouteName(key){return identityRouteNames.get(key)||String(key||"未命名");}
+  function identityCounts(){
+    const meta=identityMeta();
+    const src=meta?.counts&&typeof meta.counts==="object"?meta.counts:{};
+    const out={confirmed:Number(src.confirmed)||0,likely:Number(src.likely)||0,review:Number(src.review)||0,excluded:Number(src.excluded)||0};
+    if(!meta){
+      for(const p of data.papers)out[identityStatusOf(p)]=(out[identityStatusOf(p)]||0)+1;
+    }
+    return out;
+  }
+  function identityPanelHtml(){
+    if(!identityActive())return "";
+    const meta=identityMeta()||{};
+    const counts=identityCounts();
+    const routes=Array.isArray(meta.routes)?meta.routes.filter(r=>r&&typeof r==="object"):[];
+    const warnings=Array.isArray(meta.warnings)?meta.warnings.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const total=Number(meta.reference_total)||0;
+    const matched=Number(meta.reference_matched)||0;
+    const coverage=total?`已核验代表作覆盖 ${matched}/${total}`:"";
+    return `<section class="xp-box xp-identity-panel" id="xp-identityPanel" aria-label="作者身份核验">
+      <div class="xp-identity-head">
+        <b>作者身份核验</b>
+        <span class="xp-identity-counts">
+          <button type="button" class="xp-ident-chip xp-ident-confirmed" data-action="identityFilter" data-value="confirmed">已确认 ${counts.confirmed}</button>
+          <button type="button" class="xp-ident-chip xp-ident-likely" data-action="identityFilter" data-value="likely">高度可能 ${counts.likely}</button>
+          <button type="button" class="xp-ident-chip xp-ident-review" data-action="identityFilter" data-value="review">待核实 ${counts.review}</button>
+          <button type="button" class="xp-ident-chip xp-ident-excluded" data-action="identityFilter" data-value="excluded">已排除 ${counts.excluded}</button>
+        </span>
+        <span class="xp-meta">${coverage?esc(coverage):""}${coverage&&routes.length?" · ":""}${routes.length?`检索路径（可重叠） ${esc(routes.map(r=>`${identityRouteName(r.name)} ${Number(r.count)||0}`).join(" / "))}`:""}</span>
+        <span class="xp-fill"></span>
+        <span class="xp-meta">默认仅显示确认+高度可能</span>
+      </div>
+      ${warnings.length?`<div class="xp-warning xp-identity-warnings">${warnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
+    </section>`;
+  }
+  function identityEmptyHtml(){
+    if(!identityActive())return empty("没有匹配的论文");
+    const counts=identityCounts();
+    const hidden=(counts.review||0)+(counts.excluded||0);
+    return `<div class="xp-muted xp-identity-empty" role="status">
+      <p>默认列表仅显示「确认 + 高度可能」，当前筛选下没有匹配文献。</p>
+      ${hidden?`<p class="xp-meta">另有待核实 ${counts.review} 篇、已排除 ${counts.excluded} 篇未自动显示，可显式查看。</p>`:""}
+      <div class="xp-group">
+        <button type="button" class="secondary small-btn" data-action="identityFilter" data-value="all">查看全部</button>
+        <button type="button" class="secondary small-btn" data-action="identityFilter" data-value="review">查看待核实（${counts.review}）</button>
+        <button type="button" class="secondary small-btn" data-action="identityFilter" data-value="excluded">查看已排除（${counts.excluded}）</button>
+      </div>
+    </div>`;
+  }
+  function identityRowHtml(p){
+    const ai=p?.author_identity&&typeof p.author_identity==="object"?p.author_identity:null;
+    if(!ai)return "";
+    const reasons=Array.isArray(ai.reasons)?ai.reasons.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const conflicts=Array.isArray(ai.conflicts)?ai.conflicts.map(x=>String(x??"").trim()).filter(Boolean):[];
+    if(conflicts.length)return `<div class="xp-warning xp-ident-row-conflict"><b>身份冲突</b> ${esc(conflicts[0])}${conflicts.length>1?` 等 ${conflicts.length} 项`:""}</div>`;
+    const status=identityStatusOf(p);
+    if((status==="review"||status==="excluded")&&reasons.length)return `<div class="xp-meta xp-ident-row-reason">身份依据：${esc(reasons[0])}</div>`;
+    return "";
+  }
   function authorStatusBadge(p){
+    const ai=p?.author_identity&&typeof p.author_identity==="object"?p.author_identity:null;
+    const status=String(ai?.status||"");
+    if(["confirmed","likely","review","excluded"].includes(status)){
+      const reasons=Array.isArray(ai.reasons)?ai.reasons.map(x=>String(x??"")).filter(Boolean):[];
+      const conflicts=Array.isArray(ai.conflicts)?ai.conflicts.map(x=>String(x??"")).filter(Boolean):[];
+      const tip=[...conflicts,...reasons].join("；")||"作者身份核验";
+      return `<span class="xp-mark xp-ident-${status}" title="${esc(tip)}">作者${esc(IDENTITY_LABELS[status])}</span> ${ai.manual?'<span class="xp-mark xp-ident-manual">手动</span> ':""}`;
+    }
     if(p.author_status==="confirmed")return '<span class="xp-mark xp-author-confirmed" title="目标作者身份已确认">作者已确认</span> ';
     if(p.author_status==="unknown")return '<span class="xp-mark xp-author-unknown" title="目标作者身份信息缺失或待核验">作者待核验</span> ';
     return "";
@@ -2279,21 +3816,28 @@ const Explorer = (() => {
   function rowMeta(p){
     const warning=identityWarning(p);
     const suppressAgentTier=Boolean(String(p.agent_error??"").trim())||Boolean(p.agent_unjudged)||Boolean(String(p.agent_conflict??"").trim());
-    return `${warning?`<span class="xp-mark xp-identity-warn" title="${esc(warning)}">身份待核验</span> `:""}${authorStatusBadge(p)}${agentChecksBadge(p)}${p.ai_score!=null?`<span class="xp-mark">AI ${esc(p.ai_score)}</span> `:""}${p.agent_tier&&!suppressAgentTier?`<span class="xp-mark">智能体 · ${esc(agentTierLabel(p.agent_tier))}</span> `:""}${meta(p)}`;
+    const ordinary=ordinaryPaper();
+    const ordinaryMarks=ordinary?`${p.basic_rank!=null?`<span class="xp-mark">基础名次 #${Number(p.basic_rank)}</span> `:""}${p.prescreen_score!=null?`<span class="xp-mark">融合分 ${Number(p.prescreen_score).toFixed(4)}</span> `:""}`:"";
+    return `${warning?`<span class="xp-mark xp-identity-warn" title="${esc(warning)}">身份待核验</span> `:""}${authorStatusBadge(p)}${agentChecksBadge(p)}${ordinaryMarks}${p.ai_score!=null?`<span class="xp-mark">AI ${esc(p.ai_score)}</span> `:""}${p.agent_tier&&!suppressAgentTier?`<span class="xp-mark">智能体 · ${esc(agentTierLabel(p.agent_tier))}</span> `:""}${meta(p)}`;
   }
   function rowSummaryHtml(p){
     const warning=identityWarning(p);
     const warningHtml=warning?`<div class="xp-warning xp-identity-warning"><b>身份待核验</b> ${esc(warning)}</div>`:"";
     const summary=summaryLine(p);
-    return warningHtml+(summary||`<div class="xp-meta xp-reason">${esc(p.ai_reason||p.reason)}</div>`);
+    const ordinary=ordinaryPaper();
+    const sig=p.prescreen_signals||{};
+    const terms=ordinary&&Array.isArray(sig.matched_terms)?sig.matched_terms.filter(Boolean):[];
+    const basis=ordinary?`<div class="xp-meta xp-ordinary-row">${terms.length?`匹配词 ${esc(terms.join("、"))}`:""}${terms.length&&sig.best_query?" · ":""}${sig.best_query?`最匹配检索式 ${esc(sig.best_query)}`:""}</div>`:"";
+    return warningHtml+identityRowHtml(p)+(summary||`<div class="xp-meta xp-reason">${esc(p.ai_reason||p.reason)}</div>`)+basis;
   }
   function row(p,i,selectable){
     const isSelected=selectable&&selected.has(p.key);
+    const ordinary=ordinaryPaper();
     return `<div class="xp-item ${selectable&&i===active?"active":""}" data-index="${i}" ${selectable?`role="option" aria-selected="${isSelected?"true":"false"}"`:""}>
       ${selectable?`<input type="checkbox" aria-label="选择第 ${i+1} 篇" data-check="${i}" ${isSelected?"checked":""}>`:""}
       <div class="xp-fill">
         <div class="xp-rowJournal">${journalLine(p)}</div>
-        <div class="xp-meta"><span class="xp-label">#${i+1} · ${Number(p.score).toFixed(1)}</span> <span class="xp-rowMeta">${rowMeta(p)}</span></div>
+        <div class="xp-meta"><span class="xp-label">${ordinary?`${ordinaryLocked()?"已锁定":"融合"} #${i+1} · 原检索分 ${Number(p.score).toFixed(1)}`:`#${i+1} · ${Number(p.score).toFixed(1)}`}</span> <span class="xp-rowMeta">${rowMeta(p)}</span></div>
         ${btn("pick",p.title,i,"xp-text")}
         <div class="xp-zh-slot">${translatedTitle(p)}</div>
         <div class="xp-rowSummary">${rowSummaryHtml(p)}</div>
@@ -2323,7 +3867,7 @@ const Explorer = (() => {
     bar.innerHTML=rules.map((rule,index)=>{
       const primary=index===0;
       const otherUsed=new Set(rules.filter((_,j)=>j!==index).map(r=>r.field));
-      const fieldOptions=Object.entries(SORT_FIELDS).filter(([key])=>
+      const fieldOptions=Object.entries(ordinaryPaper()?{...SORT_FIELDS,original:ordinaryLocked()?"已锁定编号（新文追加）":"融合排名",score:"原检索分"}:SORT_FIELDS).filter(([key])=>
         primary||(key!=="original"&&(key===rule.field||!otherUsed.has(key)))
       ).map(([key,label])=>`<option value="${key}" ${key===rule.field?"selected":""}>${esc(label)}</option>`).join("");
       return `<div class="xp-sort-rule ${primary?"primary":""}" data-sort-rule="${index}">
@@ -2404,28 +3948,39 @@ const Explorer = (() => {
     }
     if(!keepSort)renderSortControls([{field:"original",dir:"asc"}]);
   }
+  function canSupplementJournal(p){
+    return p.doi&&["incomplete","unlisted"].includes(p.journal_match)&&!(p.journal_issns||[]).length;
+  }
   function papers(){
     const journals=[...new Set(data.papers.map(p=>p.journal).filter(Boolean))].sort();
-    $("body").innerHTML=`<div class="xp-filterbar" role="search" aria-label="筛选文献">
+    const recoverable=data.papers.filter(canSupplementJournal);
+    $("body").innerHTML=`${recoverable.length?`<div class="xp-group xp-meta">
+      <button type="button" class="secondary small-btn" data-action="journalSupplement">补全期刊信息</button>
+      <span>本版 ${recoverable.length} 篇可按 DOI 核对。仅查询所选或当前筛选范围内的论文，不调用 AI。</span></div>`:""}<div class="xp-filterbar" role="search" aria-label="筛选文献">
       <label class="xp-field xp-field-wide"><span>搜索</span><input id="xp-term" type="search" placeholder="中英文标题、作者、DOI、摘要"></label>
       <label class="xp-field"><span>期刊</span><select id="xp-journal" aria-label="期刊"><option value="">全部期刊</option>${journals.map(j=>`<option>${esc(j)}</option>`).join("")}</select></label>
       <label class="xp-field"><span>期刊等级</span><select id="xp-rank" aria-label="期刊等级"><option value="">全部等级</option>
         <option value="top">中科院 TOP</option><option value="cas12">中科院 1–2 区</option>${[1,2,3,4].map(z=>`<option value="${z}">中科院 ${z}区</option>`).join("")}
         ${[1,2,3,4].map(q=>`<option value="Q${q}">JCR Q${q}</option>`).join("")}
-        <option value="none">分区未匹配</option></select></label>
+        <option value="none">无期刊指标</option><option value="incomplete">期刊信息待补全</option>
+        <option value="unlisted">分区目录未匹配</option><option value="conflict">期刊身份待核实</option>
+        <option value="not_applicable">不适用期刊分区</option><option value="unavailable">分区数据未安装</option></select></label>
       <label class="xp-field"><span>川大分级</span><select id="xp-scu" aria-label="川大分级" ${data.scu_available?"":"disabled"}>
         <option value="">${data.scu_available?"川大全部等级":"川大目录未加载"}</option>
         ${["A","A-","B","C","D","E"].map(g=>`<option value="${g}">川大 ${g}</option>`).join("")}
         <option value="none">川大未匹配</option></select></label>
       <label class="xp-field"><span>摘要状态</span><select id="xp-abstractFilter" aria-label="摘要状态"><option value="">全部摘要状态</option><option value="available">有摘要或描述</option><option value="missing">无摘要或描述</option><option value="translated">已译摘要</option><option value="pending">有摘要或描述待翻译</option></select></label>
       <label class="xp-field"><span>范围</span><select id="xp-flags" aria-label="范围"><option value="">全部候选</option><option value="new">本版新增</option><option value="oa">开放获取</option><option value="saved">已入库</option><option value="zotero">已关联 Zotero</option></select></label>
-      ${data.papers.some(p=>p.author_status)?'<label class="xp-field"><span>作者核验</span><select id="xp-authorFilter" aria-label="作者核验"><option value="">全部</option><option value="confirmed">已确认本人</option><option value="unknown">待核验</option></select></label>':""}
+      ${identityActive()
+        ?`<label class="xp-field"><span>作者身份</span><select id="xp-identityFilter" aria-label="作者身份"><option value="">默认（确认+高度可能）</option><option value="all">全部（含待核实/排除）</option><option value="confirmed">已确认</option><option value="likely">高度可能</option><option value="review">待核实</option><option value="excluded">已排除</option></select></label>`
+        :(data.papers.some(p=>p.author_status)?'<label class="xp-field"><span>作者核验</span><select id="xp-authorFilter" aria-label="作者核验"><option value="">全部</option><option value="confirmed">已确认本人</option><option value="unknown">待核验</option></select></label>':"")}
       <label class="xp-field"><span>最低检索分</span><select id="xp-min" aria-label="最低检索相关性"><option value="0">全部分数</option><option value="5">≥ 5 分</option><option value="7">≥ 7 分</option><option value="8">≥ 8 分</option><option value="9">≥ 9 分</option></select></label>
       <label class="xp-field xp-field-num"><span>最低 IF</span><input id="xp-minIF" type="number" min="0" step="0.1" placeholder="不限"></label>
       <label class="xp-field xp-field-num"><span>年份从</span><input id="xp-yearFrom" type="number" min="1000" max="2100" placeholder="起始"></label>
       <label class="xp-field xp-field-num"><span>年份至</span><input id="xp-yearTo" type="number" min="1000" max="2100" placeholder="截止"></label>
       <label class="xp-field xp-check"><input type="checkbox" id="xp-excludeConf"> <span>排除会议论文</span></label>
       </div>
+      ${identityActive()?identityPanelHtml():""}
       <div class="xp-sortbar" id="xp-sortbar" role="group" aria-label="排序方式">
         <span class="xp-sort-title">排序</span>
         <div class="xp-sort-rules" id="xp-sortRules"></div>
@@ -2464,6 +4019,10 @@ const Explorer = (() => {
     if(!matches().some(x=>x.i===index)){
       // A link from the graph or overview may point outside the current filters.
       resetFilterFields(true);
+      if(!matches().some(x=>x.i===index)&&identityActive()){
+        const select=$("identityFilter");
+        if(select)select.value="all";
+      }
     }
     active=index;
     detailClosed=false;
@@ -2485,7 +4044,16 @@ const Explorer = (() => {
     };
     const term=String(val("term")).trim().toLowerCase(), journal=val("journal"), rank=val("rank"), flag=val("flags");
     const rules=currentSortRules();
-    const state=val("abstractFilter"), scu=val("scu"), authorFilter=val("authorFilter");
+    const identOn=identityActive();
+    const identityFilter=identOn?val("identityFilter"):"";
+    const state=val("abstractFilter"), scu=val("scu"), authorFilter=identOn?"":val("authorFilter");
+    const identOk=p=>{
+      if(!identOn)return true;
+      const st=identityStatusOf(p);
+      if(!identityFilter)return st==="confirmed"||st==="likely";
+      if(identityFilter==="all")return true;
+      return st===identityFilter;
+    };
     const minScore=Number(val("min"))||0;
     const minIF=num("minIF"), yearFrom=num("yearFrom"), yearTo=num("yearTo");
     const excludeConf=val("excludeConf")==="1";
@@ -2502,7 +4070,7 @@ const Explorer = (() => {
         if(yearFrom!=null&&year<yearFrom)return false;
         if(yearTo!=null&&year>yearTo)return false;
       }
-      return accepts(p)&&(!scu||(p.scu_grade||"none")===scu)&&(!authorFilter||(p.author_status||"unknown")===authorFilter)&&rankMatch(p,rank)&&(!journal||p.journal===journal)&&(!flag||p[flag])&&
+      return accepts(p)&&identOk(p)&&(!scu||(p.scu_grade||"none")===scu)&&(!authorFilter||(p.author_status||"unknown")===authorFilter)&&rankMatch(p,rank)&&(!journal||p.journal===journal)&&(!flag||p[flag])&&
         Number(p.score)>=minScore&&
         [p.title,p.title_zh,p.abstract,p.abstract_zh,p.doi,p.authors].join(" ").toLowerCase().includes(term);
     });
@@ -2548,7 +4116,7 @@ const Explorer = (() => {
     listPage=Math.max(1,Math.min(totalPages,listPage));
     const start=(listPage-1)*size;
     const pageItems=listPageSize>0?list.slice(start,start+size):list;
-    $("list").innerHTML=pageItems.map(({p,i})=>row(p,i,true)).join("")||empty("没有匹配的论文");
+    $("list").innerHTML=pageItems.map(({p,i})=>row(p,i,true)).join("")||(list.length?empty("没有匹配的论文"):identityEmptyHtml());
     const pager=$("listPages");
     if(pager){
       if(list.length>50){
@@ -2723,12 +4291,71 @@ const Explorer = (() => {
       ${confirmed?"":'<p class="xp-meta">来源未明确记录目标作者的一作/通讯身份，或缺少作者角色信息；需核对原文作者信息。</p>'}
       ${itemLines?`<ul class="xp-author-items">${itemLines}</ul>`:""}</div>`;
   }
+  function authorIdentityDetailHtml(p){
+    const ai=p.author_identity&&typeof p.author_identity==="object"?p.author_identity:null;
+    if(!ai)return authorStatusHtml(p);
+    const status=identityStatusOf(p);
+    const label={confirmed:"已确认本人",likely:"高度可能",review:"待核实",excluded:"已排除"}[status]||"待核实";
+    const reasons=Array.isArray(ai.reasons)?ai.reasons.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const conflicts=Array.isArray(ai.conflicts)?ai.conflicts.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const routes=Array.isArray(ai.routes)?ai.routes.map(x=>String(x??"").trim()).filter(Boolean):[];
+    const archived=Boolean(data.item?.archived);
+    const readonly=Boolean(data.readonly||data.item?.readonly);
+    const current=Number(data.version)===Number(data.item?.version??data.version);
+    const editable=!archived&&!readonly&&current;
+    const key=String(p.key||"");
+    const busy=authorDecisionBusy.has(key)||authorReviewBusy.has(key);
+    const disabled=editable&&!busy?"":"disabled";
+    const advice=authorReviewAdvice.get(`${id}:${data.version}:${key}`)||"";
+    const note=archived?'<p class="xp-meta">已归档探索仅可查看，不能修改作者身份。</p>':
+      readonly?'<p class="xp-meta">只读模式仅可查看，不能修改作者身份。</p>':
+      !current?'<p class="xp-meta">历史版本仅可查看；手动纠错与 AI 复核请在最新版本操作。</p>':"";
+    return `<div class="xp-box xp-author-status xp-ident-detail ${status}" data-identity-status="${esc(status)}">
+      <div class="xp-adaptive-head"><b>作者身份 · ${esc(label)}</b>
+        ${ai.manual?'<span class="xp-mark xp-ident-manual">手动判断</span>':""}
+        <span class="xp-meta">作者身份状态</span></div>
+      ${conflicts.length?`<div class="xp-warning xp-ident-conflict"><b>冲突</b><ul>${conflicts.map(x=>`<li>${esc(x)}</li>`).join("")}</ul></div>`:""}
+      ${reasons.length?`<div class="xp-meta"><b>身份依据</b></div><ul class="xp-author-items">${reasons.map(x=>`<li>${esc(x)}</li>`).join("")}</ul>`:""}
+      ${routes.length?`<p class="xp-meta">来源路径 · ${esc(routes.map(identityRouteName).join(" / "))}</p>`:""}
+      ${note}
+      <div class="xp-group xp-ident-actions">
+        <button type="button" class="small-btn" data-action="authorDecision" data-value="${esc(key)}" data-decision="confirmed" ${disabled}>确认为本人</button>
+        <button type="button" class="secondary small-btn" data-action="authorDecision" data-value="${esc(key)}" data-decision="excluded" ${disabled}>排除</button>
+        <button type="button" class="secondary small-btn" data-action="authorDecision" data-value="${esc(key)}" data-decision="reset" ${disabled}>撤销手动</button>
+        <button type="button" class="secondary small-btn" data-action="authorReview" data-value="${esc(key)}" ${disabled}>AI 复核（可能收费）</button>
+      </div>
+      <p class="xp-meta">手动纠错仅影响本探索当前版本；AI 复核只发送最少必要材料，结果仅供参考且不会自动改判。</p>
+      ${advice?`<div class="xp-box xp-ident-advice"><b>AI 复核建议 · 仅供参考，不改判</b><p>${esc(advice)}</p></div>`:""}
+    </div>`;
+  }
+  function ordinarySignalsHtml(p){
+    if(!ordinaryPaper())return "";
+    if(p.prescreen_score==null&&p.basic_rank==null&&!p.prescreen_signals&&!p.origins)return "";
+    const sig=p.prescreen_signals||{};
+    const fmt=x=>x==null?"未使用":Number(x).toFixed(4);
+    const terms=Array.isArray(sig.matched_terms)?sig.matched_terms.filter(Boolean):[];
+    const notes=Array.isArray(sig.evidence_notes)?sig.evidence_notes.filter(Boolean):[];
+    const origins=Array.isArray(p.origins)?p.origins:[];
+    const parts=[];
+    if(p.prescreen_score!=null)parts.push(`融合分 ${fmt(p.prescreen_score)}`);
+    if(p.basic_rank!=null)parts.push(`基础名次 #${Number(p.basic_rank)}`);
+    if(p.topic_rank!=null)parts.push(`未计偏好第 ${Number(p.topic_rank)} 名`);
+    parts.push(`原检索分 ${Number(p.score||0).toFixed(1)}`);
+    const originLines=origins.map(o=>`<div class="xp-meta">${esc(o.source||"")} · ${esc(laneNames[o.lane]||o.lane||"检索")} 第 ${Number(o.rank||0)} 名${o.page!=null?" · 第 "+Number(o.page)+" 页":""} · ${esc(o.query||o.branch||"")}</div>`).join("");
+    return `<div class="xp-box xp-ordinary-basis"><b>排序依据</b>
+      <p class="xp-meta xp-ordinary-signals">${esc(parts.join(" · "))} · RRF ${fmt(sig.rrf)} · BM25 ${fmt(sig.bm25)} · 概念 ${fmt(sig.concept)} · 向量 ${fmt(sig.embedding)}${sig.preference_bonus!=null?` · 偏好加分 ${fmt(sig.preference_bonus)}`:""}${sig.evidence_factor!=null?` · 证据系数 ${Number(sig.evidence_factor).toFixed(3)}`:""}</p>
+      <p class="xp-meta">匹配词 · ${esc(terms.join("、")||"无")}${sig.best_query?" · 最匹配检索式 "+esc(sig.best_query):""}</p>
+      ${notes.length?`<p class="xp-meta">排序说明 · ${esc(notes.join("、"))}</p>`:""}
+      ${originLines?`<details><summary>检索来源与名次 · ${origins.length} 条</summary>${originLines}</details>`:""}
+    </div>`;
+  }
   function panelSummaryHtml(p){
     const conflict=String(p.agent_conflict??"").trim();
     const failed=String(p.agent_error??"").trim();
     const unjudged=Boolean(p.agent_unjudged);
     const stateLabel=conflict?"判据冲突":failed?"判读失败":unjudged?"未判读":agentTierLabel(p.agent_tier);
-    return `${summaryLine(p)}${authorStatusHtml(p)}${agentChecksHtml(p)}<b>匹配依据</b><p>${esc(p.reason)}</p>
+    return `${summaryLine(p)}${authorIdentityDetailHtml(p)}${agentChecksHtml(p)}<b>匹配依据</b><p>${esc(p.reason)}</p>
+      ${ordinarySignalsHtml(p)}
       ${(p.agent_tier||conflict||failed||unjudged)?`<div class="xp-box"><b>智能体判断 · ${esc(stateLabel)}${p.agent_basis&&!failed&&!unjudged&&!conflict?" · "+esc(p.agent_basis):""}${p.agent_verified?" · 摘录已匹配原文":""}</b>
         <p>${esc(p.agent_reason||"")}</p>
         ${p.agent_evidence?`<p class="xp-meta">原文证据：${esc(p.agent_evidence)}</p>`:""}
@@ -2741,14 +4368,14 @@ const Explorer = (() => {
     const p=data.papers[active];
     if(!p)return;
     const link=p.doi?"https://doi.org/"+p.doi:p.url;
-    $("panel").innerHTML=`<div class="xp-panel-head"><div class="xp-label">#${active+1} · ${esc((p.sources||[]).join(" / "))}</div>
+    $("panel").innerHTML=`<div class="xp-panel-head"><div class="xp-label">${ordinaryPaper()?(ordinaryLocked()?"已锁定编号 #":"融合 #"):"#"}${active+1} · ${esc((p.sources||[]).join(" / "))}</div>
       <button type="button" class="xp-panel-close" data-action="closeDetail" aria-label="关闭详情" title="关闭详情（Esc）">×</button></div>
       <div class="xp-rowJournal">${journalLine(p)}</div><h3>${esc(p.title)}</h3>
       <div class="xp-zh-slot" id="xp-panelTitleZh">${translatedTitle(p)}</div>
       <div class="xp-meta" id="xp-panelMeta">${esc(p.authors)}<br>${meta(p)}</div>
       <div id="xp-panelIdentity">${identityWarningHtml(p)}</div>
       ${data.scu_available?`<div class="xp-meta">${p.scu_grade?`川大 ${esc(p.scu_grade)} · ${esc(p.scu_field||"学科未注明")} · 目录第 ${Number(p.scu_page)} 页`:"川大分级未匹配"} · <a href="https://chromewebstore.google.com/detail/aikhhfekpgfmdcoloneojoijaaoomnen" target="_blank" rel="noopener noreferrer">分级助手${p.scu_version?" v"+esc(p.scu_version):""} ↗</a> · <a href="https://lib.scu.edu.cn/" target="_blank" rel="noopener noreferrer">校图书馆核对 ↗</a></div>`:""}
-      ${p.metric_source==="cas2025"?'<div class="xp-meta">2025 版 · 中科院大类 / JCR 最佳分区 · <a href="https://github.com/yeahzelin/journal-rank-data" target="_blank" rel="noopener noreferrer">指标来源 ↗</a></div>':""}
+      ${p.metric_origin==="local_csv"?'<div class="xp-meta">本机分区表 · CAS 2025</div>':p.metric_source==="cas2025"?'<div class="xp-meta">2025 版 · 中科院大类 / JCR 最佳分区 · <a href="https://github.com/yeahzelin/journal-rank-data" target="_blank" rel="noopener noreferrer">指标来源 ↗</a></div>':""}
       <div>${/^https?:\/\//i.test(link)?`<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(p.doi||"访问原文")} ↗</a>`:""}</div>
       <div class="xp-group" id="xp-panelActions">${panelActionsHtml(p)}</div>
       <div id="xp-panelSummary">${panelSummaryHtml(p)}</div>
@@ -2947,6 +4574,16 @@ const Explorer = (() => {
     renderSyncStatus();
     return runSyncCheck(seq,true);
   }
+  async function finishArchivedDelete(ids,res){
+    for(const eid of ids)archivedSelection.delete(Number(eid));
+    if(id&&ids.includes(Number(id))){
+      lastOpened=null;
+      await open(0);
+    }else{
+      await refreshHistory();
+    }
+    return res?.message||`已永久删除 ${ids.length} 条已归档探索`;
+  }
   let readDestination;
   function zotero(){
     if(!selected.size||selected.size>50) throw Error("请选择 1 至 50 篇论文。");
@@ -2971,7 +4608,7 @@ const Explorer = (() => {
   async function translateTitles(single){
     return startTranslation("title",single);
   }
-  async function action(a,v){
+  async function action(a,v,el){
     switch(a){
       case "settings":
         if(!id){
@@ -2980,8 +4617,221 @@ const Explorer = (() => {
         }
         showView("settings");return;
       case "mode":switchMode(v);return;
-      case "home":adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;return open(0);
-      case "showHistory":adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;return open(0);
+      case "home":resetHomeDefaults();forceHomeRender=true;return open(0);
+      case "showHistory":resetHomeDefaults();forceHomeRender=true;return open(0);
+      case "authorMode":{
+        if(mode!=="sentence")switchMode("sentence");
+        intentSeq++;
+        resetAuthorFlowState();
+        adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+        if($("agent"))$("agent").checked=false;
+        authorFlow.active=true;authorFlow.origin="manual";authorFlow.primarySiteOpen=true;
+        authorFlow.embeddingModel=$("embeddingModel")?.value||"Qwen3-Embedding-0.6B";
+        renderAdaptive();
+        scrollAuthorFlowIntoView();
+        root.querySelector('#xp-authorFlow [data-author-field="query"][data-slot="primary"]')?.focus();
+        return "请填写作者身份信息并查找候选作者。";
+      }
+      case "authorExit":resetAuthorFlowState();renderAdaptive();return "";
+      case "authorToggleMore":{
+        syncAuthorInputsFromDom();
+        const slot=v==="secondary"?"secondary":"primary";
+        if(slot==="secondary")authorFlow.secondaryExpanded=!authorFlow.secondaryExpanded;
+        else authorFlow.primaryExpanded=!authorFlow.primaryExpanded;
+        renderAdaptive();
+        return "";
+      }
+      case "authorAddSecond":{
+        syncAuthorInputsFromDom();
+        authorFlow.secondaryEnabled=true;
+        renderAdaptive();
+        root.querySelector('#xp-authorFlow [data-author-field="query"][data-slot="secondary"]')?.focus();
+        return "";
+      }
+      case "authorRemoveSecond":{
+        syncAuthorInputsFromDom();
+        discoverSeq.secondary++;
+        authorFlow.secondaryEnabled=false;
+        authorFlow.secondary=emptyAuthorSlot();
+        authorFlow.secondarySelected=null;authorFlow.secondaryCandidates=[];
+        authorFlow.loadingSecondary=false;authorFlow.errorSecondary="";
+        authorFlow.searchedSecondary=false;authorFlow.secondaryWarnings=[];
+        renderAdaptive();
+        return "";
+      }
+      case "authorDiscover":{
+        const slot=v==="secondary"?"secondary":"primary";
+        if(slot==="secondary"&&!authorFlow.secondaryEnabled)throw Error("请先添加第二位作者。");
+        const ok=await runAuthorDiscover(slot);
+        if(!ok)return "";
+        const err=slot==="secondary"?authorFlow.errorSecondary:authorFlow.errorPrimary;
+        if(err)throw Error("作者查询失败："+err);
+        const list=authorCandidates(slot);
+        if(!list.length)return "未找到匹配作者，请调整姓名、机构或补充资料后重试。";
+        return `找到 ${list.length} 位候选作者，请核对身份并选择。`;
+      }
+      case "authorProfileFetch":case "authorProfilePaste":{
+        const fetchHomepage=a==="authorProfileFetch";
+        const ok=await runAuthorProfile(fetchHomepage);
+        const p=authorFlow.primaryProfile;
+        if(!ok){
+          if(p.error)throw Error((p.rateLimited?"请求受限/限流：":"解析失败：")+p.error);
+          return "";
+        }
+        const c=authorProfileCounts(p.data);
+        return `已解析作者档案：已核验 ${c.verified} 篇，待核验 ${c.pending} 篇。可重新查找候选或直接确认检索。`;
+      }
+      case "authorProfileDiscover":{
+        if(!profileValid())throw Error("档案已失效或尚未解析，请重新解析后再查找候选。");
+        const ok=await runAuthorDiscover("primary");
+        if(!ok)return "";
+        if(authorFlow.errorPrimary)throw Error("作者查询失败："+authorFlow.errorPrimary);
+        const list=authorCandidates("primary");
+        if(!list.length)return "未找到匹配作者，请调整资料后重试。";
+        return `已结合档案重新查找候选，找到 ${list.length} 位，请核对后选择。`;
+      }
+      case "authorProfileRetryRefs":{
+        syncAuthorInputsFromDom();
+        const host=$("authorFlow");
+        const edit=host?.querySelector("[data-author-ref-edit]")?.value||"";
+        const refText=String(edit||"").trim();
+        if(!refText)throw Error("请填写待核实文献文本或 DOI 后再重新解析。");
+        if(!profileValid())throw Error("请先重新解析作者档案。");
+        authorFlow.primaryProfile.refEdit=refText;
+        const ok=await runAuthorProfile(false,{profile_text:refText,doi:"",previous_profile_token:authorFlow.primaryProfile.token});
+        const p=authorFlow.primaryProfile;
+        if(!ok){
+          if(p.error)throw Error((p.rateLimited?"请求受限/限流：":"解析失败：")+p.error);
+          return "";
+        }
+        const c=authorProfileCounts(p.data);
+        return `已用修订文本重新解析：已核验 ${c.verified} 篇，待核验 ${c.pending} 篇。`;
+      }
+      case "authorCandidateSelect":
+      case "authorSelectVerified":
+      case "authorCandidateClear":{
+        const [slot,idx]=String(v).split(":");
+        changeAuthorPicks(slot,a==="authorSelectVerified"?"verified":a==="authorCandidateClear"?"clear":"toggle",Number(idx));
+        return "";
+      }
+      case "authorForceTopic":{
+        syncAuthorInputsFromDom();
+        const queryText=$("query")?.value.trim()||"";
+        if(!queryText)throw Error("请先在主输入框填写主题需求，再按主题检索。");
+        const sources=[...root.querySelectorAll("input[name=source]:checked")].map(x=>x.value);
+        if(!sources.length)throw Error("请至少选择一个来源。");
+        const modeVal=$("limitMode")?.value||"0";
+        let limit=0;
+        if(modeVal==="custom"){
+          limit=Number($("limit").value);
+          if(!Number.isInteger(limit)||limit<1)throw Error("自定义篇数需为大于 0 的整数。");
+        }else{
+          limit=Number(modeVal)||0;
+        }
+        const pause_every=Number($("pauseEvery")?.value||0);
+        const pause_seconds=pause_every===0?0:(pause_every>=1000?180:120);
+        const deep=limit===0||limit>200;
+        const journal_scope=scopeCtrl?scopeCtrl.value():"";
+        const sort_preference=$("preferRecent")?.value||"relevance";
+        const prefer_recent=["latest","recent"].includes(sort_preference);
+        const body={mode:"sentence",sources,name:$("name")?.value.trim()||"",query:queryText,focus:"",
+          year_from:Number($("start")?.value)||0,year_to:Number($("end")?.value)||0,type:$("type")?.value||"",
+          limit,pause_every,pause_seconds,deep,prefer_recent,sort_preference,use_ai:false,agent:false,force_topic:true};
+        if(journal_scope)body.journal_scope=journal_scope;
+        if(data.prescreen_available){
+          body.local_embedding=Boolean($("localEmbedding")?.checked);
+          body.embedding_model=$("embeddingModel")?.value||"";
+        }
+        const result=await post("create",body);
+        resetAuthorFlowState();adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+        await open(result.id,0,"papers");
+        return "";
+      }
+      case "scholarSave":{
+        syncAuthorInputsFromDom();
+        const [slotRaw,idxRaw]=String(v||"").split(":");
+        let candidate=null;
+        if(slotRaw==="selected")candidate=authorSelected(idxRaw==="secondary"?"secondary":"primary");
+        else{
+          const slot=slotRaw==="secondary"?"secondary":"primary";
+          candidate=authorCandidates(slot)[Number(idxRaw)];
+        }
+        if(!candidate)throw Error("请先选择或查找候选作者。");
+        if(!candidate.id&&!authorIdsOf(candidate).length)throw Error("该候选缺少 OpenAlex ID，无法保存。");
+        const primaryCandidate=slotRaw==="primary"||(slotRaw==="selected"&&idxRaw!=="secondary");
+        const saveProfileToken=primaryCandidate&&profileValid()?authorFlow.primaryProfile.token:"";
+        let res;
+        try{
+          const payload={author:authorCandidatePayload(candidate)};
+          if(candidate.picks)payload.merge_records=true;
+          if(saveProfileToken)payload.profile_token=saveProfileToken;
+          if(candidate.picks||(primaryCandidate&&authorFlow.primaryCandidates.length>1))payload.author_selection_only=true;
+          res=await post("scholar_save",payload);
+        }catch(e){
+          if(isProfileTokenError(e?.message)){invalidatePrimaryProfile("edit");renderAdaptive();}
+          throw e;
+        }
+        updateScholarsFromResponse(res);
+        candidate.saved=true;
+        if(candidate.picks)candidate.picks.forEach(c=>{c.saved=true;});
+        renderScholars();renderAdaptive();
+        return candidate.picks?`已合并为一位学者，包含 ${authorIdsOf(candidate).length} 个编号，可在「我的学者」快速复用。`:"已保存到我的学者；新刊追踪需单独开启。";
+      }
+      case "scholarRemove":{
+        const authorId=String(v||"").trim();
+        if(!authorId)throw Error("缺少作者 ID。");
+        const removedIds=new Set(authorIdsOf(scholars.find(s=>s.id===authorId)));
+        const res=await post("scholar_remove",{author_id:authorId});
+        updateScholarsFromResponse(res);
+        for(const c of [...authorFlow.primaryCandidates,...authorFlow.secondaryCandidates,...[authorFlow.primarySelected,authorFlow.secondarySelected].filter(Boolean)]){
+          if(removedIds.has(c.id)||String(c.id)===authorId)c.saved=false;
+        }
+        renderScholars();
+        if(authorFlow.active)renderAdaptive();
+        return "已从我的学者移除；新刊追踪设置保持不变。";
+      }
+      case "scholarWatch":{
+        const [idRaw,flag]=String(v||"").split("|");
+        const authorId=String(idRaw||"").trim();
+        if(!authorId)throw Error("缺少作者 ID。");
+        const enabled=flag==="1";
+        const res=await post("scholar_watch",{author_id:authorId,enabled});
+        updateScholarsFromResponse(res);
+        renderScholars();
+        return enabled?"已开启该学者的新刊追踪。":"已关闭该学者的新刊追踪。";
+      }
+      case "scholarUse":{
+        const s=scholars[Number(v)];
+        if(!s)throw Error("已保存学者不存在，请刷新重试。");
+        if(mode!=="sentence")switchMode("sentence");
+        resetAuthorFlowState();adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;
+        authorFlow.active=true;authorFlow.origin="saved";
+        const c={...s,saved:true};
+        c.author_ids=authorIdsOf(c);
+        authorFlow.primarySelected=c;
+        authorFlow.primary.query=String(c.name||c.alias||c.id||"");
+        authorFlow.primary.institution=String(c.institution||c.affiliation||c.affiliations?.[0]||"");
+        authorFlow.primary.department=String(c.department||"");
+        authorFlow.primary.orcid=String(c.orcid||"");
+        const ap=s.author_profile&&typeof s.author_profile==="object"?s.author_profile:null;
+        const reuseEid=String(s.profile_eid||s.eid||"").trim();
+        const reuseScholarId=String(s.profile_scholar_id||s.scholar_id||s.id||"").trim();
+        if(reuseEid||reuseScholarId){
+          authorFlow.primaryReuse={};
+          if(reuseEid)authorFlow.primaryReuse.profile_eid=reuseEid;
+          if(reuseScholarId)authorFlow.primaryReuse.profile_scholar_id=reuseScholarId;
+        }
+        if(ap){
+          authorFlow.primaryProfile.data=normalizeAuthorProfile(ap);
+          authorFlow.primaryProfile.reused=true;
+          authorFlow.primaryProfile.token="";
+          authorFlow.primaryProfile.stale=false;
+        }
+        authorFlow.role="any";
+        authorFlow.embeddingModel=$("embeddingModel")?.value||"Qwen3-Embedding-0.6B";
+        renderAdaptive();
+        return "已载入我的学者，请核对条件后确认检索。";
+      }
       case "adaptivePlan":{
         const queryText=$("query")?.value.trim()||"";
         if(!queryText)throw Error("请先输入检索内容。");
@@ -3028,7 +4878,7 @@ const Explorer = (() => {
         if(!plan.queries.length&&!plan.author_name)throw Error("规划结果缺少检索式，请调整补充条件后重试。");
         if(!isPureAuthorPlan(plan)&&!hasMeaningfulCriteria(plan))throw Error("规划结果缺少有效的研究判据（需覆盖研究设计、关键结果或主要贡献等）。请调整补充条件后点击「生成追问计划并新建」手动重试，系统不会自动重复调用模型。");
         mode="sentence";
-        adaptive=emptyAdaptive();authorSeq++;
+        adaptive=emptyAdaptive();authorSeq++;resetAuthorFlowState();forceHomeRender=true;
         await open(0);
         if($("query"))$("query").value=combined;
         if($("agent"))$("agent").checked=true;
@@ -3057,10 +4907,41 @@ const Explorer = (() => {
         if(id===target.id && key==="archived")return refresh();
         return refreshHistory();
       }
+      case "toggleAllArchived":toggleAllArchived();return "";
+      case "clearArchivedSelection":clearArchivedSelection();return "";
+      case "deleteArchived":{
+        const target=historyItems.find(x=>x.id===Number(v));
+        if(!target||!target.archived)return refreshHistory();
+        const targetName=target.name||target.query||"该探索";
+        if(!confirm(`永久删除探索「${targetName}」？此操作永久不可恢复，将删除该探索的全部版本、统读结果和 AI 问答；已保存到文献库的论文和 Zotero 条目保留。`))return;
+        const ids=[Number(target.id)];
+        const res=await post("deleteArchived",{ids,confirm:true});
+        return finishArchivedDelete(ids,res);
+      }
+      case "deleteSelectedArchived":{
+        if(filter!=="archived")throw Error("请先切换到已归档筛选");
+        const targets=archivedMatches().filter(x=>archivedSelection.has(Number(x.id)));
+        if(!targets.length)throw Error("请先勾选要删除的已归档探索");
+        const ids=targets.map(x=>Number(x.id));
+        if(!confirm(archivedDeleteMessage(targets,"所选已归档探索")))return;
+        const res=await post("deleteArchived",{ids,confirm:true});
+        return finishArchivedDelete(ids,res);
+      }
+      case "deleteFilteredArchived":{
+        if(filter!=="archived")throw Error("请先切换到已归档筛选");
+        const query=$("find")?.value.trim()||"";
+        const targets=archivedMatches();
+        if(!targets.length)throw Error("没有可删除的已归档探索");
+        const ids=targets.map(x=>Number(x.id));
+        const scope=query?`当前筛选结果，搜索词「${query}」`:"全部已归档";
+        if(!confirm(archivedDeleteMessage(targets,scope)))return;
+        const res=await post("deleteArchived",{ids,confirm:true});
+        return finishArchivedDelete(ids,res);
+      }
       case "refine":{
         const x=data.item;
-        adaptive=emptyAdaptive();
-        mode=x.mode; await open(0);
+        adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;resetAuthorFlowState();
+        mode=x.mode;forceHomeRender=true;await open(0);
         const lim=Number(x.limit||0);
         if(["0","200","500","1000"].includes(String(lim))){
           $("limitMode").value=String(lim);
@@ -3072,20 +4953,69 @@ const Explorer = (() => {
         if(["0","200","500","1000"].includes(pe))$("pauseEvery").value=pe;
         $("deep").checked=Boolean(x.deep);
         syncDeep();
-        $("agent").checked=Boolean(x.agent);
-        syncAgent();
+        const authorDirect=Boolean(x.author_id||x.author_name||(Array.isArray(x.author_ids)&&x.author_ids.length));
+        $("agent").checked=Boolean(x.agent)&&!authorDirect;
         for(const [field,value] of Object.entries({query:x.query,focus:x.focus,start:x.year_from,end:x.year_to,type:x.type})){
           $(field).value=value||"";
         }
-        if($("preferRecent"))$("preferRecent").value=x.prefer_recent?"recent":"relevance";
+        if($("preferRecent"))$("preferRecent").value=x.sort_preference||(x.prefer_recent?"recent":"relevance");
         root.querySelectorAll("input[name=source]").forEach(el=>{el.checked=(x.sources||[]).includes(el.value);});
-        $("localEmbedding").checked=Boolean(x.local_embedding);
-        if(x.embedding_model)$("embeddingModel").value=x.embedding_model;
+        const ctx=screenContext();
+        $("localEmbedding").checked=Boolean(ctx.topic&&data.prescreen_available&&x.local_embedding);
+        if(x.embedding_model&&EMBEDDING_MODELS[x.embedding_model])$("embeddingModel").value=x.embedding_model;
+        $("semantic").checked=Boolean(ctx.agent&&x.openalex_semantic);
         renderEmbeddingMeta();
         renderEmbeddingState();
-        $("semantic").checked=Boolean(x.openalex_semantic);
         scopeCtrl.restore(x.journal_scope);
+        if(mode==="sentence"&&authorDirect){
+          const rawIds=Array.isArray(x.author_ids)?x.author_ids.map(v=>String(v||"").trim()).filter(Boolean):[];
+          const pid=String(x.author_id||rawIds[0]||"").trim();
+          const primaryIds=[...new Set([...(pid?[pid]:[]),...rawIds])];
+          const primary={id:pid,author_ids:primaryIds,name:String(x.author_name||""),alias:String(x.author_name||""),
+            affiliation:"",affiliations:[],orcid:String(x.author_orcid||""),works_count:0,saved:false};
+          authorFlow.active=true;authorFlow.origin="refine";
+          authorFlow.primarySelected=primary;
+          authorFlow.primary.query=String(x.author_name||pid||"");
+          authorFlow.role=["any","first","corresponding"].includes(x.author_role)?x.author_role:"any";
+          authorFlow.authorInstitution=String(x.author_institution||"");
+          authorFlow.topic=String(x.author_topic||"");
+          authorFlow.cas=Array.isArray(x.author_cas)?x.author_cas.map(Number).filter(n=>[1,2,3,4].includes(n)):[];
+          authorFlow.jcr=Array.isArray(x.author_jcr)?x.author_jcr.map(s=>String(s).toUpperCase()).filter(q=>["Q1","Q2","Q3","Q4"].includes(q)):[];
+          authorFlow.localEmbedding=Boolean(x.author_topic&&x.local_embedding);
+          authorFlow.embeddingModel=x.embedding_model||$("embeddingModel")?.value||"Qwen3-Embedding-0.6B";
+          const coIds=Array.isArray(x.coauthor_ids)?x.coauthor_ids.map(v=>String(v||"").trim()).filter(Boolean):[];
+          if(coIds.length||x.coauthor_name){
+            authorFlow.secondaryEnabled=true;
+            const co={id:coIds[0]||"",author_ids:coIds,name:String(x.coauthor_name||""),alias:String(x.coauthor_name||""),
+              affiliation:"",affiliations:[],orcid:"",works_count:0,saved:false};
+            authorFlow.secondarySelected=co;
+            authorFlow.secondary.query=String(x.coauthor_name||coIds[0]||"");
+          }
+          authorFlow.primary.institution=String(x.identity_institution||"");
+          authorFlow.primary.department=String(x.identity_department||"");
+          authorFlow.primary.coauthor=String(x.identity_coauthor||"");
+          authorFlow.primary.orcid=String(x.author_orcid||"");
+          const ap=x.author_profile&&typeof x.author_profile==="object"?x.author_profile:null;
+          if(ap||x.profile_eid||x.profile_scholar_id){
+            const reuse={};
+            const sourceId=Number(x.id||id);
+            const eid=String(x.profile_eid||(ap&&sourceId>0?sourceId:"")).trim();
+            const sid=String(x.profile_scholar_id||"").trim();
+            if(eid)reuse.profile_eid=eid;
+            if(sid)reuse.profile_scholar_id=sid;
+            if(eid||sid)authorFlow.primaryReuse=reuse;
+            if(ap){
+              authorFlow.primaryProfile.data=normalizeAuthorProfile(ap);
+              authorFlow.primaryProfile.reused=true;
+              authorFlow.primaryProfile.token="";
+              authorFlow.primaryProfile.stale=false;
+              authorFlow.primarySiteOpen=true;
+            }
+          }
+        }
+        syncAgent();
         updateSourceHint();
+        renderAdaptive();
         $("query").focus(); return;
       }
       case "rename":{
@@ -3104,6 +5034,12 @@ const Explorer = (() => {
       }
       case "candidatePage":return candidatePage(Number(v));
       case "filterCandidates":return candidatePage();
+      case "retryCitation":{
+        const seed_key=$("retrySeed")?.value||"";
+        if(data.retry_citation?.kind==="choose"&&!seed_key)throw Error("请先选择原种子论文");
+        await post("retryCitation",{id,version:data.version,seed_key});
+        return open(id,0,tab);
+      }
       case "continueScreen":{
         await post("continue",{id,version:data.version});
         return open(id,0,tab);
@@ -3120,7 +5056,7 @@ const Explorer = (() => {
       }
       case "delete":
         if(confirm("永久删除该探索、各版本、统读结果和 AI 问答？已保存的文献库与 Zotero 条目保留。")){
-          await post("delete",{id});await open(0);
+          await post("delete",{id});resetHomeDefaults();forceHomeRender=true;await open(0);
         }
         return;
       case "pick":{
@@ -3134,6 +5070,59 @@ const Explorer = (() => {
         return;
       }
       case "resetFilters":resetFilterFields(true);renderList();return;
+      case "identityFilter":{
+        const value=String(v||"");
+        if(tab!=="papers"){tab="papers";renderTab();}
+        const select=$("identityFilter");
+        if(select)select.value=["all","confirmed","likely","review","excluded"].includes(value)?value:"";
+        listPage=1;
+        renderList();
+        return "";
+      }
+      case "authorDecision":{
+        const key=String(v||"");
+        const decision=String(el?.dataset?.decision||"");
+        if(!["confirmed","excluded","reset"].includes(decision))throw Error("无效的作者身份操作。");
+        if(!id||!data.item)throw Error("请先打开探索结果。");
+        if(data.item.archived)throw Error("已归档探索不可修改作者身份。");
+        if(data.readonly||data.item.readonly)throw Error("只读模式不可修改作者身份。");
+        if(Number(data.version)!==Number(data.item.version??data.version))throw Error("仅当前版本可修改作者身份，请切换到最新版本。");
+        if(!data.papers.some(p=>String(p.key)===key))throw Error("当前版本找不到该论文，请刷新后重试。");
+        if(authorDecisionBusy.has(key)||authorReviewBusy.has(key))return "";
+        authorDecisionBusy.add(key);
+        try{
+          await post("author_decision",{id,version:data.version,key,decision});
+          authorReviewAdvice.delete(`${id}:${data.version}:${key}`);
+          authorDecisionBusy.delete(key);
+          await refresh();
+          return decision==="reset"?"已撤销手动作者身份判断。":decision==="confirmed"?"已手动确认该文献作者身份。":"已手动排除该文献。";
+        }catch(err){
+          authorDecisionBusy.delete(key);
+          if(tab==="papers"&&$("list"))redrawPapers();
+          throw err;
+        }
+      }
+      case "authorReview":{
+        const key=String(v||"");
+        if(!id||!data.item)throw Error("请先打开探索结果。");
+        if(data.item.archived)throw Error("已归档探索不可调用 AI 复核。");
+        if(data.readonly||data.item.readonly)throw Error("只读模式不可调用 AI 复核。");
+        if(Number(data.version)!==Number(data.item.version??data.version))throw Error("仅当前版本可调用 AI 复核，请切换到最新版本。");
+        if(!data.papers.some(p=>String(p.key)===key))throw Error("当前版本找不到该论文，请刷新后重试。");
+        if(authorDecisionBusy.has(key)||authorReviewBusy.has(key))return "";
+        if(!confirm("AI 复核将仅发送该论文的题名、DOI、作者与当前身份线索至模型，可能产生费用；建议仅供参考，不会自动改判。继续吗？"))return "";
+        authorReviewBusy.add(key);
+        let advice="";
+        try{
+          const res=await post("author_review",{id,version:data.version,key});
+          advice=String(res?.advice||"").trim();
+          authorReviewAdvice.set(`${id}:${data.version}:${key}`,advice||"模型未返回建议。");
+        }finally{
+          authorReviewBusy.delete(key);
+          if(tab==="papers"&&$("list"))redrawPapers();
+        }
+        return advice?`AI 复核建议（仅供参考，不改判）：${advice}`:"已获取 AI 复核建议（仅供参考，未改判）。";
+      }
       case "addSortRule":addSortRule();return;
       case "removeSortRule":removeSortRule(Number(v));return;
       case "resetSort":resetSortRules();return;
@@ -3146,7 +5135,8 @@ const Explorer = (() => {
       case "cancelTranslation":case "retryTranslation":return controlTranslation(a,v);
       case "expand":{
         const doi=data.papers[active].doi;
-        mode="similar"; await open(0); $("query").value=doi; $("query").focus();return;
+        adaptive=emptyAdaptive();adaptivePlanSeq++;authorSeq++;resetAuthorFlowState();
+        mode="similar";forceHomeRender=true;await open(0);$("query").value=doi;$("query").focus();return;
       }
       case "all":matches().forEach(({p})=>selected.add(p.key));renderList();return;
       case "clear":selected.clear();renderList();return;
@@ -3154,6 +5144,18 @@ const Explorer = (() => {
       case "abstracts":case "abstractOne":return fillAbstracts(a==="abstractOne");
       case "translateAbstract":case "translateAbstractOne":return translateAbstracts(a==="translateAbstractOne");
       case "translate":case "translateOne":return translateTitles(a==="translateOne");
+      case "journalSupplement":{
+        const pool=selected.size?data.papers.filter(p=>selected.has(p.key)):matches().map(x=>x.p);
+        const keys=pool.filter(canSupplementJournal).map(p=>p.key);
+        if(!keys.length)throw Error("当前范围没有可按 DOI 补全的论文。");
+        if(keys.length>500)throw Error("请缩小筛选范围，每次最多核对 500 篇。");
+        if(!confirm("将向 OpenAlex 发送当前范围内 "+keys.length+" 篇论文的 DOI 核对期刊信息，继续吗？"))return "";
+        notice("正在按 DOI 核对期刊…");
+        const result=await post("journalSupplement",{id,version:data.version,keys});
+        if(result.filled)await refresh();
+        return "已核对 "+result.checked+" 个 DOI，补全 "+result.filled+" 条期刊信息。"+
+          (result.failed_batches?"另有 "+result.failed_batches+" 批查询失败，可重试。":"");
+      }
       case "copyDoi":{
         if(typeof ExportDialog==="undefined")throw Error("导出模块未加载，请刷新页面");
         const matchedKeys=matches().map(x=>x.p.key);
@@ -3214,6 +5216,7 @@ const Explorer = (() => {
     if(b){
       const a=b.dataset.action;
       const v=b.dataset.value;
+      if(a==="cancelResolution"){e.preventDefault();cancelResolution();notice("已停止官网检索。");return;}
       if(a==="listPage"){e.preventDefault();listPage=Math.max(1,Number(v)||1);renderList();if($("list"))$("list").scrollTop=0;return;}
       if(a==="planAddQuery"||a==="planRemoveQuery"||a==="planAddCriterion"||a==="planRemoveCriterion"||a==="authorSelect"||a==="authorClear"){
         e.preventDefault();adaptiveUiAction(a,v);return;
@@ -3228,8 +5231,26 @@ const Explorer = (() => {
         e.preventDefault();startTranslationAction(a);return;
       }
       if(a==="openJob"){e.preventDefault();dockOpen=false;renderTaskDock();task(()=>action(a,v),"正在打开…");return;}
-      const msg=({ask:"正在生成回答…",score:"正在分析文献…",confirm:"正在导入 Zotero…",recheckSync:"",dismissSync:""})[a];
-      task(()=>action(a,v),msg===undefined?"正在处理…":msg);
+      if(a==="toggleAllArchived"||a==="clearArchivedSelection"){
+        e.preventDefault();
+        if(a==="toggleAllArchived")toggleAllArchived();else clearArchivedSelection();
+        return;
+      }
+      if(authorIntentPending&&(a==="mode"||a==="home"||a==="showHistory")){
+        if(a==="mode"){
+          try{action(a,v);}catch(err){notice(err.message,true);}
+          return;
+        }
+        intentSeq++;
+        action(a,v).catch(err=>notice(err.message,true));
+        return;
+      }
+      const msg=({ask:"正在生成回答…",score:"正在分析文献…",confirm:"正在导入 Zotero…",recheckSync:"",dismissSync:"",
+        authorDiscover:"正在查询候选作者…",scholarSave:"正在保存学者…",scholarRemove:"正在移除学者…",
+        scholarWatch:"正在更新新刊追踪…",scholarUse:"正在载入我的学者…",authorForceTopic:"正在创建主题探索…",
+        authorProfileFetch:"正在解析官网…",authorProfilePaste:"正在解析粘贴内容…",authorProfileDiscover:"正在结合档案查找候选…",
+        authorProfileRetryRefs:"正在重新解析…",authorDecision:"正在更新作者身份…",authorReview:"正在请求 AI 复核…"})[a];
+      task(()=>action(a,v,b),msg===undefined?"正在处理…":msg);
       return;
     }
     if(e.target.closest("input,button,a,label,select,textarea,summary,details,[contenteditable],[data-no-detail]"))return;
@@ -3246,7 +5267,35 @@ const Explorer = (() => {
       task(()=>action("pick",e.target.dataset.value));
     }
   });
+  root.addEventListener("input",e=>{
+    const el=e.target;
+    if(el.matches?.("[data-author-site]")){syncAuthorSiteFromEl(el);return;}
+    if(el.matches?.("[data-author-field]")){syncAuthorFieldFromEl(el);return;}
+    if(el.matches?.("[data-author-ref-edit]")){authorFlow.primaryProfile.refEdit=el.value;return;}
+    if(el.matches?.("[data-author-constraint]")){syncAuthorConstraintFromEl(el);return;}
+    if(el.matches?.("[data-author-cas],[data-author-jcr]")){syncAuthorMetricsFromEl(el);return;}
+  });
   root.addEventListener("change",e=>{
+    if(e.target.matches?.("[data-author-site]")){syncAuthorSiteFromEl(e.target);return;}
+    if(e.target.matches?.("[data-author-field]")){syncAuthorFieldFromEl(e.target);return;}
+    if(e.target.matches?.("[data-author-constraint]")){syncAuthorConstraintFromEl(e.target);return;}
+    if(e.target.matches?.("[data-author-cas],[data-author-jcr]")){syncAuthorMetricsFromEl(e.target);return;}
+    if(e.target.matches("[data-author-pick]")){
+      const [slot,idx]=e.target.dataset.authorPick.split(":");
+      try{
+        if(busy){e.target.checked=!e.target.checked;return;}
+        changeAuthorPicks(slot,"toggle",Number(idx));
+        notice("");
+      }catch(err){e.target.checked=!e.target.checked;notice(err.message,true);}
+      return;
+    }
+    if(e.target.matches("[data-archive-check]")){
+      const eid=Number(e.target.dataset.archiveCheck);
+      if(e.target.checked&&historyItems.some(x=>Number(x.id)===eid&&x.archived))archivedSelection.add(eid);
+      else archivedSelection.delete(eid);
+      historyList();
+      return;
+    }
     if(!e.target.matches("[data-check]"))return;
     const idx=Number(e.target.dataset.check);
     const paper=data.papers[idx];

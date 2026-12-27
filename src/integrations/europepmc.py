@@ -97,10 +97,12 @@ def _normalize(item: dict) -> dict:
     pub_date = _valid_date(item.get("firstPublicationDate"))
     journal_info = item.get("journalInfo")
     journal = ""
+    issns = []
     if isinstance(journal_info, dict):
         journal_obj = journal_info.get("journal")
         if isinstance(journal_obj, dict):
             journal = _text(journal_obj.get("title"))
+            issns = [journal_obj[k] for k in ("issn", "essn", "electronicIssn") if journal_obj.get(k)]
     if doi:
         url = f"https://doi.org/{doi}"
     elif source and source_id:
@@ -110,6 +112,7 @@ def _normalize(item: dict) -> dict:
     return {
         "title": _text(item.get("title")),
         "journal": journal,
+        "journal_issns": issns,
         "publisher": "DEFAULT",
         "url": url,
         "doi": doi,

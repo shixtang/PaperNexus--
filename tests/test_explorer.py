@@ -382,6 +382,154 @@ class ExplorerTest(unittest.TestCase):
         self.assertEqual(run()["reused"],0)
         self.post("readBatch",400,id=eid,version=1,keys=["10.1234/other"])
 
+    def test_delete_archived_batch_validation_and_cascade(self):
+        def insert(name, archived=1, status="ready"):
+            with self.ctx.explorer.connection() as db:
+                cur = db.execute(
+                    """INSERT INTO explorations(name,params,created,updated,version,status,starred,archived,keywords)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (name, json.dumps({"mode": "keyword", "query": name}, ensure_ascii=False),
+                     "2026-01-01T00:00:00", "2026-01-01T00:00:00", 0, status, 0, archived, ""),
+                )
+                return cur.lastrowid
+
+        archived = insert("归档有效")
+        with self.ctx.explorer.connection() as db:
+            db.execute("INSERT INTO explore_versions VALUES(?,?,?,?,?,?)",
+                       (archived, 1, "2026-01-01T00:00:00", 1, 1, "{}"))
+            db.execute("INSERT INTO explore_hits VALUES(?,?,?,?,?,?)",
+                       (archived, 1, "10.1234/test", 1, json.dumps(self.paper), "{}"))
+            db.execute("INSERT INTO explore_answers VALUES(?,?,?,?,?,?,?)",
+                       (archived, 1, "2026-01-01T00:00:00", "问题", "回答", "fake", "[]"))
+
+        def counts(eid):
+            with self.ctx.explorer.connection() as db:
+                return (
+                    db.execute("SELECT count(*) FROM explorations WHERE id=?", (eid,)).fetchone()[0],
+                    db.execute("SELECT count(*) FROM explore_versions WHERE eid=?", (eid,)).fetchone()[0],
+                    db.execute("SELECT count(*) FROM explore_hits WHERE eid=?", (eid,)).fetchone()[0],
+                    db.execute("SELECT count(*) FROM explore_answers WHERE eid=?", (eid,)).fetchone()[0],
+                )
+
+        invalid = [
+            {"ids": [], "confirm": True},
+            {"confirm": True},
+            {"ids": [archived]},
+            {"ids": [archived], "confirm": False},
+            {"ids": [archived], "confirm": 1},
+            {"ids": [archived], "confirm": "true"},
+            {"ids": str(archived), "confirm": True},
+            {"ids": [True], "confirm": True},
+            {"ids": [str(archived)], "confirm": True},
+            {"ids": [float(archived)], "confirm": True},
+            {"ids": [0], "confirm": True},
+            {"ids": [-1], "confirm": True},
+            {"ids": [9007199254740992], "confirm": True},
+            {"ids": [archived, archived], "confirm": True},
+        ]
+        for payload in invalid:
+            result = self.post("deleteArchived", 400, **payload)
+            self.assertIn("error", result)
+            self.assertEqual(counts(archived), (1, 1, 1, 1))
+
+        active = insert("活动探索", 0)
+        restored = insert("已恢复探索", 0)
+        running = insert("运行中归档", 1, status="running")
+        for bad in (active, restored, running, 999999):
+            result = self.post("deleteArchived", 400, ids=[archived, bad], confirm=True)
+            self.assertIn("error", result)
+            self.assertEqual(counts(archived), (1, 1, 1, 1))
+            if bad != 999999:
+                self.assertEqual(counts(bad)[0], 1)
+
+        keep = insert("保留归档")
+        created = self.post("create", mode="keyword", query="keep article")["id"]
+        self.get(id=created)
+        self.post("save", id=created, version=1, keys=["10.1234/test"])
+        self.post("edit", id=created, archived=True)
+        result = self.post("deleteArchived", ids=[archived, created], confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["deleted"], 2)
+        self.assertEqual(counts(archived), (0, 0, 0, 0))
+        self.assertEqual(counts(created), (0, 0, 0, 0))
+        for eid in (active, restored, running, keep):
+            self.assertEqual(counts(eid)[0], 1)
+        with self.ctx.explorer.connection() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM articles").fetchone()[0], 1)
+
+        self.assertEqual(
+            requests.post(
+                self.url,
+                json={"action": "deleteArchived", "ids": [keep], "confirm": True},
+                timeout=5,
+            ).status_code,
+            401,
+        )
+        self.ctx.config["web"]["readonly"] = True
+        try:
+            self.post("deleteArchived", 403, ids=[keep], confirm=True)
+        finally:
+            self.ctx.config["web"]["readonly"] = False
+        self.assertEqual(counts(keep)[0], 1)
+
+    def test_delete_archived_batch_null_status_and_rowcount_guard(self):
+        def insert(name, archived=1, status="ready"):
+            with self.ctx.explorer.connection() as db:
+                cur = db.execute(
+                    """INSERT INTO explorations(name,params,created,updated,version,status,starred,archived,keywords)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (name, json.dumps({"mode": "keyword", "query": name}, ensure_ascii=False),
+                     "2026-01-01T00:00:00", "2026-01-01T00:00:00", 0, status, 0, archived, ""),
+                )
+                return cur.lastrowid
+
+        def exists(eid):
+            with self.ctx.explorer.connection() as db:
+                return db.execute(
+                    "SELECT count(*) FROM explorations WHERE id=?", (eid,)
+                ).fetchone()[0]
+
+        # 历史 archived=1、status=NULL 记录与普通已归档记录混合时都应准确删除
+        null_status = insert("历史空状态", archived=1, status=None)
+        ready = insert("普通已归档", archived=1, status="ready")
+        result = self.post("deleteArchived", ids=[null_status, ready], confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["deleted"], 2)
+        self.assertEqual(exists(null_status), 0)
+        self.assertEqual(exists(ready), 0)
+
+        # 非法归档位 2 / NULL 均阻止整批删除
+        valid = insert("合法归档", archived=1)
+        bad_archived = insert("归档位为2", archived=2)
+        bad_null_archived = insert("归档位为空", archived=None)
+        for bad in (bad_archived, bad_null_archived):
+            result = self.post("deleteArchived", 400, ids=[valid, bad], confirm=True)
+            self.assertIn("error", result)
+            self.assertEqual(exists(valid), 1)
+            self.assertEqual(exists(bad), 1)
+
+        # 用触发器模拟单条未删除：rowcount 不符必须报错并整批回滚
+        skipped = insert("触发器忽略", archived=1)
+        with self.ctx.explorer.connection() as db:
+            db.execute(
+                """CREATE TRIGGER skip_archived_delete BEFORE DELETE ON explorations
+                   WHEN OLD.id=%d BEGIN SELECT RAISE(IGNORE); END""" % int(skipped)
+            )
+        try:
+            result = self.post("deleteArchived", 400, ids=[valid, skipped], confirm=True)
+            self.assertIn("error", result)
+            self.assertEqual(exists(valid), 1)
+            self.assertEqual(exists(skipped), 1)
+        finally:
+            with self.ctx.explorer.connection() as db:
+                db.execute("DROP TRIGGER skip_archived_delete")
+
+        result = self.post("deleteArchived", ids=[valid, skipped], confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["deleted"], 2)
+        self.assertEqual(exists(valid), 0)
+        self.assertEqual(exists(skipped), 0)
+
     def test_guards(self):
         self.assertEqual(requests.get(self.url, timeout=4).status_code, 401)
         self.assertEqual(requests.post(self.url, json={}, timeout=4).status_code, 401)

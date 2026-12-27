@@ -6,7 +6,7 @@ import unicodedata
 from datetime import date
 
 from core import explore_ai
-from utils.explore_ranks import annotate, ranks, scu_ranks
+from utils.explore_ranks import resolver
 
 PROMPT = """将中文科研文献需求转换为英文数据库检索计划。只输出紧凑的 json 对象，不回答问题，不提供论文。
 用户明确消歧时按指定语义生成短语，不能单独使用多义词。例如智能体用 AI agent、agentic、LLM agent 等，不单用 agent。示例论文可作为一路检索式，勿将其特有方法或名称设为所有论文必须满足的条件。
@@ -34,6 +34,8 @@ ADAPTIVE_PROMPT = """
 "author_name":"","institution":"","role":"any"
 - 主题型自适应计划必须给出非空且有意义的 criteria：至少一条包含明确的 label 或 terms，覆盖研究设计/方法、关键研究结果、作者角色或主要贡献，并明确区分主要贡献与附带提及；不得返回空 criteria 或占位判据。
 - 判据优先使用正向、可核验的必须证据（如“主要贡献是计算筛选”“研究采用……设计”），避免双重否定（如“不是不包含……”）或含糊措辞。
+- 只有明确的二选一、任选其一条件才给这些 must 同一个 any_of 字符串组名。跨论文综述的各独立方向作为 prefer，不能要求每篇同时满足全部方向。
+- “优先近年”是排序偏好，不设起止年份。仅在用户明确限制年份时填入硬范围。
 - must 仅用于用户明确要求必须具备的核心条件；prefer 用于倾向性/加分条件；exclude 用于用户明确排除的内容，由模型结合语境逐条核验，不能当作关键词黑名单。
 - 如果用户说“只有 X 除外”而同时要求 Y，则必须把 Y 设为 must；X 只能作为需要语境核验的排除判据，不能把 X 当成字面关键词黑名单，也不要因此省略 Y 的 must 判据。
 - 不要把可选方法、推测的子分支或宽泛问题的某一种路线写成 must；不要擅自限定期刊分区。
@@ -296,7 +298,11 @@ def _sanitize_adaptive_rule(raw, *, strict=False, model="", generated=False):
             continue
         meaningful_criteria = True
         label = raw_label[:80] or terms[0]
-        criteria.append({"label": label, "kind": kind, "terms": terms})
+        criterion = {"label": label, "kind": kind, "terms": terms}
+        group = str(item.get("any_of") or "").strip()[:32]
+        if group and kind == "must":
+            criterion["any_of"] = group
+        criteria.append(criterion)
 
     author_name = raw.get("author_name")
     author_name = author_name.strip()[:120] if isinstance(author_name, str) else ""
@@ -440,6 +446,9 @@ def _relax_query_by_concepts(query, concepts):
 
 
 def prepare(params, rule):
+    if ((params.get("year_from") and rule.get("year_to") and params["year_from"] > rule["year_to"])
+            or (params.get("year_to") and rule.get("year_from") and params["year_to"] < rule["year_from"])):
+        raise ValueError("网页年份与检索计划范围没有交集，请调整年份")
     for k in ("year_from", "year_to", "type", "limit"):
         if rule[k] and (not params[k] or k == "limit" and params[k] in (0, 50)):
             params[k] = rule[k]
@@ -464,6 +473,10 @@ def prepare(params, rule):
             seen_norm.add(key)
             expanded.append(q)
 
+    # Protect complete phrases before a relaxed expression consumes the query budget.
+    if params.get("agent") or params.get("sort_preference"):
+        for original in base_queries:
+            _add_query(original)
     # Ensure a minimal suffix-free backbone query derived strictly from concepts exists
     # so papers using alternative material/form nouns (network/polymer/film) are not missed.
     backbone = _concept_backbone(concepts)
@@ -477,6 +490,7 @@ def prepare(params, rule):
         _add_query(q)
     # Keep at most 4 queries (1 minimal backbone + up to 3 branches) to bound latency.
     final_queries = expanded[:4] if expanded else base_queries
+    params["skipped_queries"] = [q for q in base_queries if q not in final_queries]
     params.update(
         mode="keyword",
         keywords=final_queries[0] if final_queries else "",
@@ -557,10 +571,23 @@ def _literal_excludes(rule):
     return list(rule.get("exclude") or [])
 
 
+SCREEN_METRIC_KEYS = ("cas_zone", "cas_top", "jcr", "impact_factor",
+                      "metric_source", "metric_date", "scu_grade")
+
+
+def _screen_metrics(journal):
+    """Freeze only safe journal metrics actually available when hard filters ran."""
+    return {key: journal[key] for key in SCREEN_METRIC_KEYS
+            if journal.get(key) is not None}
+
+
 def metadata_filter(papers, rule, path):
     """Enforce explicit journal-rank and exclusion metadata without concept screening."""
     path = path or "."
-    index, scu = ranks(path), scu_ranks(path)
+    lookup = resolver(path)
+    if isinstance(papers, (list, tuple)):
+        lookup.prime(papers)
+    index, scu = lookup.index, lookup.scu
     if (
         rule.get("scu")
         and not scu
@@ -571,8 +598,7 @@ def metadata_filter(papers, rule, path):
     literal = _literal_excludes(rule)
     kept = []
     for p in papers:
-        journal = {"journal": p.get("journal")}
-        annotate(journal, index, {}, scu)
+        journal = lookup.resolve(p)
         if (
             any(
                 rule.get(k)
@@ -590,15 +616,15 @@ def metadata_filter(papers, rule, path):
         title, abstract = norm(p.get("title")), norm(p.get("abstract"))
         if any(match(title, t) or match(abstract, t) for t in literal):
             continue
-        # Freeze only the metrics actually available when the hard filters ran.
-        metrics = {key: journal[key] for key in ("cas_zone", "cas_top", "jcr", "impact_factor",
-                   "metric_source", "metric_date", "scu_grade") if journal.get(key) is not None}
+        metrics = _screen_metrics(journal)
         kept.append(dict(p, screen_metrics=metrics) if metrics else p)
     return kept
 
 
-def screen(result, rule, path):
-    index, scu = ranks(path), scu_ranks(path)
+def filter_eligible(result, rule, path):
+    """Apply hard journal/exclusion/concept filters and keep the full eligible pool."""
+    lookup = resolver(path).prime(result["papers"])
+    index, scu = lookup.index, lookup.scu
     warnings = result.setdefault("warnings", [])
     if rule["note"]:
         warnings.append(rule["note"])
@@ -612,8 +638,7 @@ def screen(result, rule, path):
     kept = []
     incomplete = 0
     for p in result["papers"]:
-        journal = {"journal": p.get("journal")}
-        annotate(journal, index, {}, scu)
+        journal = lookup.resolve(p)
         if (
             any(
                 rule[k] and str(journal.get(field)) not in rule[k]
@@ -648,6 +673,9 @@ def screen(result, rule, path):
             if found:
                 hits.append(found)
         if len(hits) == len(rule["concepts"]):
+            metrics = _screen_metrics(journal)
+            if metrics:
+                p = dict(p, screen_metrics=metrics)
             p["reason"] = "、".join(hits)
             kept.append(p)
         elif not abstract:
@@ -656,5 +684,12 @@ def screen(result, rule, path):
         warnings.append(
             f"{incomplete} 篇候选缺少摘要且标题未命中全部概念，未纳入结果。"
         )
+    result.update(papers=kept, intent=rule, matched=len(kept))
+    return kept
+
+
+def screen(result, rule, path):
+    kept = filter_eligible(result, rule, path)
     out_limit = int(rule.get("limit") or 0)
-    result.update(papers=kept[:out_limit] if out_limit > 0 else kept, intent=rule, matched=len(kept))
+    result.update(papers=kept[:out_limit] if out_limit > 0 else kept,
+                  intent=rule, matched=len(kept))

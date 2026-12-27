@@ -244,6 +244,7 @@ def files_ready(model, folder=None):
 
 def _public(state):
     return {
+        **{k: state[k] for k in ("stage", "device") if k in state},
         **({"retryable": False} if state.get("retryable") is False else {}),
         "status": str(state.get("status") or "idle"),
         "downloaded_bytes": int(state.get("downloaded_bytes") or 0),
@@ -258,7 +259,9 @@ def download_status(model, *, ready=None):
         ready = files_ready(model)
     with _lock:
         state = _states.get(model)
-        if state and state["status"] in ("running", "cancelling"):
+        if state and (state["status"] in ("running", "cancelling") or
+                      ("device" in state and state["status"] in ("failed", "cancelled")
+                       and state.get("retryable") is not False)):
             return _public(state)
         if ready:
             return {
@@ -375,12 +378,24 @@ def _publish(folder, staging, items, existing, revision):
         raise
 
 
-def _worker(model, cancel):
+def _worker(model, cancel, device=None, reuse_files=False):
+    from core import explore_runtime
     staging = None
     try:
         folder = _model_dir(model)
         if folder.resolve() != folder.parent.resolve() / folder.name:
             raise _DownloadError("模型目录指向其他位置，已停止写入")
+        def finish():
+            if device is not None:
+                def update(stage):
+                    _set_progress(model, cancel, stage=stage, downloaded_bytes=total_bytes(model), file="")
+                explore_runtime.prepare(folder, device, cancel, update)
+            _set_progress(model, cancel, status="completed", downloaded_bytes=total_bytes(model),
+                          error="", file="", stage="")
+
+        if reuse_files:
+            finish()
+            return
         items = _manifest(model)["files"]
         existing = {}
         for item in items:
@@ -391,8 +406,7 @@ def _worker(model, cancel):
                                          "请先备份并移走冲突文件，再检查本地模型。")
                 existing[item["target"]] = True
         if len(existing) == len(items):
-            _set_progress(model, cancel, status="completed",
-                          downloaded_bytes=total_bytes(model), error="", file="")
+            finish()
             return
         if cancel.is_set():
             raise _Cancelled()
@@ -420,12 +434,11 @@ def _worker(model, cancel):
             path = folder / item["target"]
             stat = path.stat()
             _verify_cache[(str(path), stat.st_size, stat.st_mtime_ns, item["sha256"])] = True
-        _set_progress(model, cancel, status="completed",
-                      downloaded_bytes=total_bytes(model), error="", file="")
-    except _Cancelled:
+        finish()
+    except (_Cancelled, InterruptedError):
         _set_progress(model, cancel, status="cancelled",
                       downloaded_bytes=0, error="", file="")
-    except _DownloadError as exc:
+    except (_DownloadError, explore_runtime.SetupError) as exc:
         _set_progress(model, cancel, status="failed",
                       downloaded_bytes=0, error=str(exc), file="", retryable=not isinstance(exc, _LocalConflict))
     except OSError:
@@ -441,9 +454,12 @@ def _worker(model, cancel):
             shutil.rmtree(staging, ignore_errors=True)
 
 
-def start(model):
+def start(model, *, device=None, reuse_files=False):
     """Start a background download worker or reject a concurrent duplicate."""
     _validate(model)
+    if device is not None:
+        from core import explore_runtime
+        explore_runtime.target(device)
     with _lock:
         state = _states.get(model)
         if state and state["status"] in ("running", "cancelling"):
@@ -456,10 +472,12 @@ def start(model):
             "file": "",
             "cancel": cancel,
         }
+        if device is not None:
+            state.update(device=device, stage="正在准备运行环境" if reuse_files else "")
         _states[model] = state
         thread = threading.Thread(
             target=_worker,
-            args=(model, cancel),
+            args=(model, cancel, device, reuse_files),
             daemon=True,
             name=f"embedding-download-{model}",
         )

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from core import explore_downloads, explore_embeddings
+from core import explore_downloads, explore_embeddings, explore_runtime
 from core.db import Database
 from core.explorer import Explorer
 from local_priority import semantic_matches
@@ -157,11 +157,75 @@ class DownloadTests(unittest.TestCase):
         (self.model_dir / "model.onnx").write_bytes(b"alternate ONNX export")
         (self.model_dir / "tokenizer.json").write_bytes(b"{}")
         with patch.object(explore_downloads, "_module_available", return_value=True), \
-             patch.object(explore_downloads, "start") as start:
+             patch.object(explore_downloads.requests, "get") as request, \
+             patch.object(explore_runtime, "prepare") as setup:
             state = explore_embeddings.start_download(explore_downloads.MINI)
+            explore_downloads.wait(explore_downloads.MINI)
         self.assertTrue(state["available"])
         self.assertFalse(state["files_verified"])
-        start.assert_not_called()
+        request.assert_not_called()
+        self.assertEqual(setup.call_args.args[:2], (self.model_dir, "auto"))
+
+    def test_auto_gpu_and_cpu_selection_probe_then_activate(self):
+        self.model_dir.mkdir(parents=True)
+        (self.model_dir / "model.onnx").write_bytes(b"local")
+        (self.model_dir / "tokenizer.json").write_bytes(b"{}")
+        def build(folder, device, cancel, update):
+            env = explore_runtime._env_dir(folder, device)
+            py = explore_runtime._python(env)
+            py.parent.mkdir(parents=True, exist_ok=True)
+            py.touch()
+            (env / "pyvenv.cfg").touch()
+            return py
+        with patch.object(explore_runtime, "gpu_name", return_value="NVIDIA GPU"), \
+             patch.object(explore_runtime, "_install", side_effect=build), \
+             patch.object(explore_embeddings, "run_encoder", return_value=([.2], {"device":"cuda"})) as run:
+            prepare = lambda pref: explore_runtime.prepare(self.model_dir, pref, Event(), lambda x: None)
+            prepare("auto")
+            state = explore_embeddings.status(explore_downloads.MINI)
+            self.assertTrue(state["runtime_verified"])
+            self.assertEqual(state["device"], "cuda")
+            explore_embeddings.similarities("test", [{"title":"paper"}], model=explore_downloads.MINI)
+            self.assertEqual(run.call_args.kwargs["device"], "cuda")
+            self.assertEqual(run.call_args.args[0], explore_runtime.active(self.model_dir)["python"])
+            with self.assertRaises(explore_runtime.SetupError):
+                prepare("cpu")
+            self.assertEqual(explore_runtime.active(self.model_dir)["device"], "cuda")
+            run.return_value = ([.3], {"device":"cpu"})
+            prepare("cpu")
+            self.assertEqual(explore_runtime.active(self.model_dir)["device"], "cpu")
+            (self.model_dir / "model.onnx").write_bytes(b"changed")
+            self.assertIsNone(explore_runtime.active(self.model_dir))
+
+    def test_failed_install_is_visible_with_verified_files_and_retry_skips_download(self):
+        model = explore_downloads.MINI
+        manifest = _fixture_manifest([("file", "model.onnx", b"valid")])
+        with patch.object(explore_downloads, "MANIFEST", {model:manifest}), \
+             patch.object(explore_downloads.requests, "get", return_value=_Response([b"valid"])) as get, \
+             patch.object(explore_runtime, "prepare", side_effect=[explore_runtime.SetupError("安装失败"), None]) as setup:
+            explore_embeddings.start_download(model, device="cpu")
+            self.assertEqual(explore_downloads.wait(model)["status"], "failed")
+            state = explore_embeddings.status(model)
+            self.assertTrue(state["files_ready"])
+            self.assertEqual(state["download"]["error"], "安装失败")
+            explore_embeddings.start_download(model, device="cpu")
+            self.assertEqual(explore_downloads.wait(model)["status"], "completed")
+            self.assertEqual(setup.call_count, 2)
+            get.assert_called_once()
+
+    def test_device_and_recipe_are_not_client_controlled_commands(self):
+        with patch.object(explore_runtime, "gpu_name", return_value=""), \
+             patch.object(explore_runtime, "_run") as run:
+            self.assertEqual(explore_runtime.target("auto"), "cpu")
+            with self.assertRaises(ValueError):
+                explore_embeddings.start_download(explore_downloads.MINI, device="../anything")
+            with self.assertRaises(explore_runtime.SetupError):
+                explore_runtime.prepare(self.model_dir, "cuda", Event(), lambda msg: None)
+            run.assert_not_called()
+            explore_runtime._install(self.model_dir, "cpu", Event(), lambda msg: None)
+            cmd = run.call_args.args[0]
+            self.assertIn("--only-binary=:all:", cmd)
+            self.assertIn("onnxruntime>=1.20,<2", cmd)
 
     def test_low_disk_fails_before_network_and_cleans_staging(self):
         with patch.object(explore_downloads.shutil, "disk_usage", return_value=SimpleNamespace(free=0)), \
@@ -362,6 +426,7 @@ class DownloadTests(unittest.TestCase):
                 return_value=(folder / "models" / explore_downloads.MINI, folder / "cache.db"),
             ))
             stack.enter_context(patch.object(explore_downloads, "_module_available", return_value=False))
+            setup = stack.enter_context(patch.object(explore_runtime, "prepare"))
             stack.enter_context(patch.object(explore_downloads.requests, "get",
                                              side_effect=lambda *a, **k: _Response([b"http-model"])))
             client = requests.Session()
@@ -397,6 +462,7 @@ class DownloadTests(unittest.TestCase):
             self.assertIn("download", started.json())
             final = explore_downloads.wait(explore_downloads.MINI, 5)
             self.assertEqual(final["status"], "completed")
+            self.assertEqual(setup.call_args.args[1], "auto")
             cancelled = client.post(root + "/api/explore",
                                     json={"action": "cancelEmbedding", "model": explore_downloads.MINI},
                                     headers={"X-API-Token": "fixture-token"}, timeout=5)

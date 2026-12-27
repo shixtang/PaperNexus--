@@ -89,6 +89,16 @@ def _paper(src, w):
         source = ((w.get('primary_location') or {}).get('source') or {})
         journal_issns = _raw_issns(source.get('issn'))
         a = openalex._normalize_work(w)
+        linking = explore_scope.normalize_issn(source.get("issn_l"))
+        if linking:
+            a["journal_issn_l"] = linking
+            if linking not in journal_issns:
+                journal_issns.append(linking)
+        sid = str(source.get("id") or "").rsplit("/",1)[-1].upper()
+        if re.fullmatch(r"S\d+", sid):
+            a["journal_source_id"] = sid
+        if source.get("host_organization_name"):
+            a["journal_publisher"] = source["host_organization_name"]
         a.update(authors=', '.join(a['authors']), year=w.get('publication_year'),
                  citations=w.get('cited_by_count'), oa=(w.get('open_access') or {}).get('is_oa'),
                  type=w.get('type'), _id=w.get('id'), _refs=w.get('referenced_works') or [],
@@ -98,12 +108,23 @@ def _paper(src, w):
         component = explore_identity.is_component_item(w)
         if component:
             parent_doi = explore_identity.component_parent(w)
-        raw_issns = list(w.get('ISSN') or [])
+        raw_issns = _raw_issns(w.get('ISSN'))
         for entry in w.get('issn-type') or []:
             if isinstance(entry, dict) and entry.get('value'):
                 raw_issns.append(entry['value'])
         journal_issns = _raw_issns(raw_issns)
         a = crossref._normalize_item(w)
+        if w.get("publisher"):
+            a["journal_publisher"] = w["publisher"]
+        relations = explore_identity.crossref_relations(w)
+        if relations:
+            a['publication_relations'] = relations
+            parents = {link['doi'] for link in relations if link['kind'] == 'is-supplement-to'}
+            if parents:
+                component = True
+                if parent_doi:
+                    parents.add(parent_doi)
+                parent_doi = parents.pop() if len(parents) == 1 else ''
         date = (w.get('issued') or w.get('published') or {}).get('date-parts') or [[]]
         a.update(year=(date[0] or [0])[0], citations=w.get('is-referenced-by-count'),
                  type='article' if w.get('type') == 'journal-article' else w.get('type'),
@@ -226,7 +247,7 @@ def _recency_score_delta(year, current_year):
     """Post-curve score adjustment (0..10 scale) for prefer_recent=True on topical papers.
     Applied outside exp-saturation so recent 2022-2026 top-relevant papers genuinely surface
     ahead of 1980s-2000s classics without ever promoting irrelevant papers."""
-    if not year or not current_year:
+    if not year or not current_year or year > current_year:
         return 0.0
     if year >= current_year - 2:
         return 0.90
@@ -243,13 +264,9 @@ def _quality_bonus(paper, rank_index, current_year):
     """Modest, bounded quality signal (0..0.13) for already-topical candidates."""
     bonus = 0.0
     if rank_index:
-        from utils.explore_ranks import name_key
-        info = rank_index.get(name_key(paper.get('journal') or ''))
-        if not info:
-            for issn in (paper.get('journal_issns') or paper.get('issns') or []):
-                info = rank_index.get(str(issn).strip()) or rank_index.get(str(issn).strip().upper())
-                if info:
-                    break
+        from utils.explore_ranks import Resolver
+        lookup = rank_index if isinstance(rank_index, Resolver) else Resolver(rank_index)
+        info = lookup.resolve(paper)
         if isinstance(info, dict):
             cas = info.get('cas_zone')
             jcr = str(info.get('jcr') or '').upper()
@@ -265,16 +282,11 @@ def _quality_bonus(paper, rank_index, current_year):
         cites = 0
     if cites > 0:
         bonus += min(0.04, 0.014 * math.log1p(cites))
-    try:
-        year = int(paper.get('year') or 0)
-    except (TypeError, ValueError):
-        year = 0
-    if year and current_year and year >= current_year - 2:
-        bonus += 0.03
+    # Recency is applied only by the selected retrieval/ranking policy.
     return min(0.13, bonus)
 
 
-def _rank(rows, seed, text, *, title_floor=False, query_list=None, db_path='', quality_boost=False, prefer_recent=False):
+def _rank(rows, seed, text, *, title_floor=False, query_list=None, db_path='', quality_boost=False, prefer_recent=False, reference_year=None, sort_preference=None):
     """similar-papers weighting with multi-branch anti-dilution and optional quality/recency signal."""
     branches = [str(q).strip() for q in (query_list or []) if str(q or '').strip()]
     if not branches:
@@ -298,11 +310,11 @@ def _rank(rows, seed, text, *, title_floor=False, query_list=None, db_path='', q
     refs = set(seed.get('_refs', []))
 
     rank_index = {}
-    current_year = time.gmtime().tm_year
+    current_year = reference_year or time.gmtime().tm_year
     if quality_boost and db_path:
         try:
-            from utils.explore_ranks import ranks
-            rank_index = ranks(db_path) or {}
+            from utils.explore_ranks import resolver
+            rank_index = resolver(db_path).prime(rows)
         except Exception:
             rank_index = {}
 
@@ -329,12 +341,15 @@ def _rank(rows, seed, text, *, title_floor=False, query_list=None, db_path='', q
                      .03*(a['cites_seed'] or a['in_seed_refs']) + .12*any(len(p)==2 and p <= hits for p in pairs) +
                      q_bonus)
         base_score = 10*(1-math.exp(-3*raw_score))/(1-math.exp(-3*denom))
+        a['topic_retrieval_score'] = round(base_score, 3)
+        if sort_preference == 'classic' and (cos > 0.05 or hits) and base_score >= 3.5:
+            base_score += min(.4, math.log1p(max(0, int(a.get('citations') or 0))) / 20)
         if prefer_recent and (cos > 0.05 or hits) and base_score >= 3.5:
             try:
                 yr = int(a.get('year') or 0)
             except (TypeError, ValueError):
                 yr = 0
-            base_score = min(9.99, max(0.0, base_score + _recency_score_delta(yr, current_year)))
+            base_score = min(9.99, max(0.0, base_score + _recency_score_delta(yr, current_year) * (1.25 if sort_preference == "latest" else 1)))
         a['score'] = round(base_score, 3)
         reasons = []
         if hits:
@@ -375,8 +390,10 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
     start, end = (int(params.get(k) or 0) for k in ('year_from', 'year_to'))
     deep = params.get('deep') is True
     prefer_recent = params.get('prefer_recent') is True
-    current_year = time.gmtime().tm_year
+    current_year = int(params.get("reference_year") or time.gmtime().tm_year)
     recent_start = current_year - 4
+    if params.get("sort_preference") == "latest" and (not end or end >= current_year - 1):
+        recent_start = current_year - 1
     use_recent_pass = bool(
         prefer_recent
         and (not start or start < recent_start)
@@ -426,10 +443,11 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
         if 'arxiv' in sources:
             warnings.append('arXiv 不支持期刊范围匹配，已跳过')
     requests_left = int(params['max_requests']) if params.get('max_requests') else None
-    prescreen = bool(params.get('_prescreen') and params.get('agent'))
-    if prescreen:
+    prescreen = bool(params.get('_prescreen'))
+    if prescreen and params.get('agent') is True:
         requests_left = min(requests_left or _MAX_DEEP_REQUESTS, _MAX_DEEP_REQUESTS)
     paths = []
+    requests_used = 0
     budget_warned = False
     started_at = time.monotonic()
 
@@ -437,8 +455,9 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
         return cancel is not None and cancel.is_set()
 
     def take_budget():
-        nonlocal requests_left, budget_warned
+        nonlocal requests_left, budget_warned, requests_used
         if requests_left is None:
+            requests_used += 1
             return True
         if requests_left <= 0:
             if not budget_warned:
@@ -446,6 +465,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                 budget_warned = True
             return False
         requests_left -= 1
+        requests_used += 1
         return True
 
     def log_query(src, label, path, args):
@@ -668,9 +688,9 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             return False
         if resolved and not explore_scope.matches_paper(a, resolved):
             return False
-        if start and a.get('year', 0) < start:
+        if start and (a.get('year') or 0) < start:
             return False
-        if end and not (0 < a.get('year', 0) <= end):
+        if end and not (0 < (a.get('year') or 0) <= end):
             return False
         if kind and a.get('type') != kind:
             return False
@@ -932,17 +952,26 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                 done=bool(st.get('done')),
             )
 
+    from core.paper_identity import citation_doi, source_id
     internal_seed = params.get('internal_seed')
     internal_only = False
     if internal_seed is not None:
         if not isinstance(internal_seed, dict) or set(internal_seed) - {'doi', 'direction'}:
             raise ValueError('无效的种子参数')
         direction = internal_seed.get('direction')
-        doi = str(internal_seed.get('doi') or '').strip().lower()
-        if (direction not in ('cites', 'references')
-                or not re.fullmatch(r'10\.\d{4,9}/[^\s<>"?#]+', doi)
-                or len(doi) > 250 or any(c.isspace() for c in doi)):
+        doi = citation_doi(internal_seed.get('doi'))
+        if not doi and prescreen:
+            doi = source_id(internal_seed.get('doi'))
+        if direction not in ('cites', 'references'):
             raise ValueError('无效的种子参数')
+        if not doi and prescreen:
+            doi = next((value for item in params.get('_other_seeds', [])
+                        if (value := citation_doi(item) or source_id(item))), '')
+            if doi:
+                warnings.append('主种子标识不支持，改用已核验的备选论文')
+        if not doi:
+            raise ValueError('无效的种子参数')
+        params = dict(params, internal_seed=dict(doi=doi, direction=direction))
         if 'openalex' not in sources:
             raise ValueError('引用扩展需要选择 OpenAlex 来源')
         internal_only = True
@@ -965,8 +994,8 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             dois_raw = [dois_raw]
         dois = []
         for d in (dois_raw or []):
-            d = str(d or '').strip().lower()
-            if re.fullmatch(r'10\.\d{4,9}/[^\s<>"?#]+', d) and len(d) <= 250 and not any(c.isspace() for c in d):
+            d = citation_doi(d)
+            if d:
                 if d not in dois:
                     dois.append(d)
         if not 1 <= len(dois) <= 10:
@@ -1077,8 +1106,23 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             recent_start if use_recent_pass else None, resume=resume_state, fetch=fetch_raw,
             extra=extra_fetch, oa=oa_raw, cr_filter=cr_filter_str, oa_fields=_OA, s2_fields=_S2,
             warnings=warnings, pool=pool, cancelled=is_cancelled, progress=progress_cb,
-            remaining=lambda: requests_left, passes=_paper_passes)
+            remaining=lambda: requests_left if requests_left is not None else float('inf'),
+            passes=_paper_passes)
         has_more_out = any(p['has_more'] for p in paths)
+        if params.get('agent') is not True:
+            reasons = {p.get('stop_reason', '') for p in paths if p.get('has_more')}
+            if any('时间检查点' in r for r in reasons):
+                paused_reason = 'checkpoint_time'
+            elif any('候选检查点' in r for r in reasons):
+                paused_reason = 'checkpoint_count'
+            elif any('用户停止' in r for r in reasons):
+                paused_reason = 'stopped'
+            elif any('请求上限' in r for r in reasons):
+                paused_reason = 'limit_reached'
+            elif has_more_out:
+                paused_reason = 'checkpoint_count'
+            else:
+                paused_reason = ''
     elif not internal_only:
         texts = [keywords, *params.get('extra_queries', [])]
         use_paginated = deep or unlimited or limit > page_size or resume_state is not None
@@ -1170,6 +1214,15 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
                     by_doi[parent] = parent_paper
             else:
                 skipped += 1
+        # Only the detailed prescreen snapshot carries reverse attachment links.
+        # Standalone keyword results must stay free of attachment identifiers.
+        for comp in (components if prescreen else ()):
+            parent = by_doi.get(comp.get('_parent_doi'))
+            child = citation_doi(comp.get('doi'))
+            if parent and child and child != parent['doi']:
+                links = parent.setdefault('publication_relations', [])
+                if len(links) < 20 and not any(link['doi'] == child for link in links):
+                    links.append(dict(doi=child, kind='has-component', label='附属条目', source='Crossref'))
         if skipped and '部分附件无法回查正文，已跳过' not in warnings:
             warnings.append('部分附件无法回查正文，已跳过')
     if resolved:
@@ -1193,7 +1246,7 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
             continue
         valid.append(a)
     rows = list(combine(valid))
-    rows = [a for a in rows if (not start or a['year'] >= start) and (not end or 0 < a['year'] <= end)
+    rows = [a for a in rows if (not start or (a['year'] or 0) >= start) and (not end or 0 < (a['year'] or 0) <= end)
             and (not kind or a['type'] == kind)]
     if kind == 'review' and 'crossref' in sources:
         warnings.append('Crossref 期刊元数据未细分综述，仅保留其他来源明确标注的综述')
@@ -1205,19 +1258,23 @@ def search(params: dict, *, cancel=None, progress_cb=None, resume_state=None) ->
         title_floor=not seed and (params.get('agent') is True or 'extra_queries' in params),
         query_list=all_q,
         db_path=str(params.get('db_path') or ''),
-        quality_boost=bool(params.get('agent') is True or 'extra_queries' in params),
-        prefer_recent=prefer_recent,
+        quality_boost=bool(params.get('agent') is True or 'extra_queries' in params
+                           or params.get('_ordinary_quality')),
+        prefer_recent=prefer_recent and not prescreen,
+        reference_year=current_year,
+        sort_preference=None if prescreen else params.get("sort_preference"),
     )
     for a in rows+[seed]:
         for k in ('_id', '_refs', '_related', '_parent_doi', '_is_component'):
             a.pop(k, None)
-    out_papers = rows if ('extra_queries' in params or unlimited or resume_state is not None) else rows[:limit]
+    out_papers = rows if ((prescreen and params.get('agent') is not True)
+                          or 'extra_queries' in params or unlimited or resume_state is not None) else rows[:limit]
     result = dict(seed=seed, papers=out_papers,
                   total=len(rows), queries=queries, warnings=warnings,
                   pagination=pagination_out, has_more=has_more_out, paused_reason=paused_reason)
     if prescreen:
         result['paths'] = paths
-        result['requests_used'] = min(int(params.get('max_requests') or _MAX_DEEP_REQUESTS), _MAX_DEEP_REQUESTS) - requests_left
+        result['requests_used'] = requests_used
     if params.get('agent') is True:
         result['pool'] = rows
     return result

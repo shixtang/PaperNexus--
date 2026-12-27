@@ -26,7 +26,7 @@ def model_name(config: dict) -> str:
     return str(_provider(config).get("model") or "").strip()
 
 
-def _complete(config, instruction, payload, limit=4096, *, search_plan=False):
+def _complete(config, instruction, payload, limit=4096, *, search_plan=False, timeout=90):
     provider = _provider(config)
     model = model_name(config)
     base = str(provider.get("base_url") or "").strip()
@@ -51,7 +51,7 @@ def _complete(config, instruction, payload, limit=4096, *, search_plan=False):
             # Judgments return a JSON array, so disable thinking without forcing json_object.
             options = {"extra_body": {"thinking": {"type": "disabled"}}}
     try:
-        with openai.OpenAI(api_key=key, base_url=base, timeout=90, max_retries=0) as client:
+        with openai.OpenAI(api_key=key, base_url=base, timeout=timeout, max_retries=0) as client:
             result = client.chat.completions.create(
                 model=model,
                 messages=[

@@ -125,16 +125,7 @@ const Article = {
 
   async loadJournal(a) {
     const box = document.getElementById("journalInfo");
-    box.textContent = a.journal || "期刊信息未提供";
-    try {
-      const data = await API.get("/api/journal-metrics");
-      const metric = (data.items || []).find(m => m.name === a.journal);
-      if (!metric) return;
-      const zone = API.casZoneLabel(metric.cas_zone);
-      box.innerHTML = `<strong>${API.esc(a.journal)}</strong>` +
-        `<p class="small">影响因子：${API.esc(metric.if_value ?? "未提供")} · 中科院分区：${API.esc(zone || "未提供")}</p>` +
-        '<p class="small muted">本地期刊指标：影响因子为 2025 年数据；部分分区沿用既有值</p>';
-    } catch (e) { box.append(document.createTextNode("（指标暂不可用）")); }
+    box.innerHTML = API.journalLine(a);
   },
 
   async loadRelated(a) {

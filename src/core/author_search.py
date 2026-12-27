@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 
-from core import explore_authors, explore_identity, explore_intent, explore_search
+from core import author_filters, explore_authors, explore_identity, explore_intent, explore_search
 from integrations import openalex
 
 _ROLES = ("any", "first", "corresponding")
@@ -313,6 +313,91 @@ def _evaluate_author_record(
     return checks
 
 
+def _evaluate_coauthor_record(
+    raw,
+    *,
+    primary_ids,
+    coauthor_ids,
+    coauthor_name: str = "",
+) -> dict:
+    """Verify the second author by a distinct OpenAlex authorship record."""
+    label_name = coauthor_name or "、".join(coauthor_ids)
+    label = f"共同作者：{label_name}"
+    authorships = (
+        raw.get("authorships")
+        if isinstance(raw, dict) and isinstance(raw.get("authorships"), list)
+        else []
+    )
+    if not authorships:
+        return dict(
+            label=label,
+            kind="must",
+            status="unknown",
+            evidence="来源缺少作者署名信息，无法确认共同作者身份",
+        )
+    primary_indices, coauthor_indices, all_ids = [], [], []
+    coauthor_names = []
+    for index, auth in enumerate(authorships):
+        if not isinstance(auth, dict):
+            continue
+        author = auth.get("author") if isinstance(auth.get("author"), dict) else {}
+        aid = explore_authors.short_openalex_id(author.get("id"), "A").upper()
+        if not aid:
+            continue
+        all_ids.append(aid)
+        if aid in primary_ids:
+            primary_indices.append(index)
+        if aid in coauthor_ids:
+            coauthor_indices.append(index)
+            display = " ".join(str(author.get("display_name") or "").split())
+            if display and display not in coauthor_names:
+                coauthor_names.append(display)
+    if not coauthor_indices:
+        if not all_ids:
+            return dict(
+                label=label,
+                kind="must",
+                status="unknown",
+                evidence="来源署名缺少 OpenAlex 作者 ID，无法确认共同作者身份",
+            )
+        return dict(
+            label=label,
+            kind="must",
+            status="unmet",
+            evidence=f"署名中的 OpenAlex 作者 ID 不含共同作者 {label_name}",
+        )
+    distinct = [index for index in coauthor_indices if index not in primary_indices]
+    if not distinct:
+        return dict(
+            label=label,
+            kind="must",
+            status="unmet",
+            evidence="共同作者与主作者为同一署名记录，须为不同作者的真实署名",
+        )
+    if not primary_indices:
+        display = coauthor_names[0] if coauthor_names else label_name
+        return dict(
+            label=label,
+            kind="must",
+            status="unknown",
+            evidence=f"已找到共同作者「{display}」的署名，但未找到主作者的独立署名记录",
+        )
+    matched_ids = [
+        aid for aid in coauthor_ids if aid in set(all_ids)
+    ]
+    display = coauthor_names[0] if coauthor_names else label_name
+    shown_ids = matched_ids or coauthor_ids
+    return dict(
+        label=label,
+        kind="must",
+        status="met",
+        evidence=(
+            f"共同作者「{display}」在独立署名记录中与主作者同时出现"
+            f"（OpenAlex 作者 ID {'、'.join(shown_ids[:3])}）"
+        ),
+    )
+
+
 def author_checks_and_status(
     paper: dict,
     raw_work: dict,
@@ -323,6 +408,8 @@ def author_checks_and_status(
     role: str = "any",
     author_institution: str = "",
     plan: dict | None = None,
+    coauthor_ids: list[str] | None = None,
+    coauthor_name: str = "",
 ) -> tuple[str, list[dict]]:
     """Evaluate identity, role and optional per-paper affiliation restriction.
 
@@ -336,6 +423,27 @@ def author_checks_and_status(
         author_id,
     )
     primary = selected[0]
+    coauthor_ids = (
+        author_filters.parse_coauthor_ids(list(coauthor_ids), selected)
+        if coauthor_ids
+        else []
+    )
+    coauthor_primary = set(selected)
+    coauthor_group = set(coauthor_ids)
+
+    def with_coauthor(checks):
+        if not coauthor_ids:
+            return checks
+        return [
+            *checks,
+            _evaluate_coauthor_record(
+                raw_work,
+                primary_ids=coauthor_primary,
+                coauthor_ids=coauthor_group,
+                coauthor_name=coauthor_name,
+            ),
+        ]
+
     role = normalize_role(role)
     authorships = (
         raw_work.get("authorships")
@@ -400,6 +508,7 @@ def author_checks_and_status(
                 role=role,
                 author_institution=author_institution,
             )
+            checks = with_coauthor(checks)
             status = (
                 "confirmed"
                 if all(c["status"] == "met" for c in checks)
@@ -465,7 +574,7 @@ def author_checks_and_status(
                     evidence=f"未确认目标作者署名记录，无法核对署名机构「{author_institution}」",
                 )
             )
-        return "unknown", checks
+        return "unknown", with_coauthor(checks)
 
     confirmed = [
         checks
@@ -490,6 +599,7 @@ def author_checks_and_status(
                 evaluated,
                 key=lambda checks: sum(c["status"] == "unmet" for c in checks),
             )
+    chosen = with_coauthor(chosen)
     status = (
         "confirmed" if all(c["status"] == "met" for c in chosen) else "unknown"
     )
@@ -527,6 +637,15 @@ def search_author(
     resume_state=None,
 ) -> dict:
     """Fetch one author's OpenAlex works directly, preserving search contract."""
+    profile = params.get("author_profile") if isinstance(params, dict) else None
+    if isinstance(profile, dict) and profile:
+        return _search_author_profile(
+            params,
+            config,
+            cancel=cancel,
+            progress_cb=progress_cb,
+            resume_state=resume_state,
+        )
     openalex.configure(config or {})
     if not openalex._API_KEY and params.get("openalex_api_key"):
         openalex.set_api_key(str(params.get("openalex_api_key") or ""))
@@ -558,6 +677,57 @@ def search_author(
     kind = str(params.get("type") or plan.get("type") or "").strip().lower()
     if kind not in ("", "article", "review"):
         raise ValueError("无效文献类型")
+
+    def option(key, default=None):
+        if key in params and params.get(key) is not None:
+            return params.get(key)
+        if isinstance(plan, dict) and plan.get(key) is not None:
+            return plan.get(key)
+        return default
+
+    author_topic = author_filters.parse_topic(option("author_topic", ""))
+    coauthor_ids = author_filters.parse_coauthor_ids(
+        option("coauthor_ids", []), author_ids
+    )
+    coauthor_name = author_filters.parse_coauthor_name(option("coauthor_name", ""))
+    if coauthor_name and not coauthor_ids:
+        raise ValueError("共同作者需要提供已确认的 OpenAlex 作者 ID")
+    author_cas = author_filters.parse_cas(option("author_cas", []))
+    author_jcr = author_filters.parse_jcr(option("author_jcr", []))
+    requested_local = bool(option("local_embedding", False))
+    if requested_local and not author_topic:
+        raise ValueError("本地向量排序仅支持已填写作者主题的检索")
+    topic_spec = (
+        author_filters.translate_topic(author_topic) if author_topic else None
+    )
+    local_embedding = requested_local if author_topic else False
+    embedding_model = ""
+    if author_topic:
+        from core.explore_embeddings import MODEL, MODELS
+        embedding_model = str(option("embedding_model", "") or MODEL)
+        if embedding_model not in MODELS:
+            raise ValueError("请选择支持的本地模型")
+    metadata_filters = author_filters.prepare_metadata_filters({
+        "journal_scope": option("journal_scope"),
+        "author_cas": author_cas,
+        "author_jcr": author_jcr,
+        "db_path": params.get("db_path") or params.get("_db_path"),
+    })
+    sort_preference = str(option("sort_preference", "") or "").strip().lower()
+    if sort_preference not in ("latest", "recent", "relevance", "classic"):
+        sort_preference = (
+            "recent" if option("prefer_recent", False) else "relevance"
+        )
+    prefer_recent = bool(option("prefer_recent", False)) or (
+        sort_preference in ("latest", "recent")
+    )
+    topic_params = {
+        "query": topic_spec["query"] if topic_spec else "",
+        "local_embedding": local_embedding,
+        "embedding_model": embedding_model,
+        "sort_preference": sort_preference,
+        "prefer_recent": prefer_recent,
+    }
     limit = max(0, int(params.get("limit") or 0))
     pause_every = max(0, int(params.get("pause_every") or 0))
     saved_cursors = (resume_state or {}).get("cursors") or {}
@@ -569,6 +739,72 @@ def search_author(
     seen_works: set[str] = set()
     papers: list[dict] = []
     warnings: list[str] = []
+    for message in [
+        *(metadata_filters.get("warnings") or []),
+        *((topic_spec or {}).get("warnings") or []),
+    ]:
+        if message and message not in warnings:
+            warnings.append(message)
+    applied = ["author_id"]
+    if role != "any":
+        applied.append("role")
+    if author_institution:
+        applied.append("author_institution")
+    if coauthor_ids:
+        applied.append("coauthor")
+    if topic_spec:
+        applied.append("author_topic")
+    if start or end:
+        applied.append("year")
+    if kind:
+        applied.append("type")
+    if metadata_filters.get("journal_scope"):
+        applied.append("journal_scope")
+    if author_cas:
+        applied.append("author_cas")
+    if author_jcr:
+        applied.append("author_jcr")
+    if local_embedding:
+        applied.append("local_embedding")
+    filter_status = {
+        "applied": applied,
+        "author_id": author_id,
+        "author_ids": list(author_ids),
+        "author_name": author_name,
+        "role": role,
+        "author_institution": author_institution,
+        "coauthor_ids": list(coauthor_ids),
+        "coauthor_name": coauthor_name,
+        "year_from": start,
+        "year_to": end,
+        "type": kind,
+        "journal_scope": params.get("journal_scope") or None,
+        "author_cas": list(author_cas),
+        "author_jcr": list(author_jcr),
+        "author_topic": author_topic,
+        "topic_query": topic_spec["query"] if topic_spec else "",
+        "topic_concepts": (
+            list(topic_spec["concepts"]) if topic_spec else []
+        ),
+        "local_embedding": local_embedding,
+        "embedding_model": embedding_model if local_embedding else "",
+        "scanned": 0,
+        "returned": 0,
+        "matched": 0,
+        "topic_ranking": None,
+        "excluded": {
+            "retracted_or_invalid": 0,
+            "year": 0,
+            "type": 0,
+            "duplicate": 0,
+            "author_checks": 0,
+            "coauthor": 0,
+            "journal_scope": 0,
+            "author_cas": 0,
+            "author_jcr": 0,
+            "topic": 0,
+        },
+    }
     queries: list[str] = []
     has_more = False
     paused_reason = ""
@@ -576,6 +812,8 @@ def search_author(
     done = False
     first_request = True
     if cancel is not None and cancel.is_set():
+        filter_status["returned"] = 0
+        filter_status["warnings"] = list(warnings)
         return dict(
             seed={},
             papers=[],
@@ -594,6 +832,7 @@ def search_author(
             paused_reason="stopped",
             intent=plan,
             matched=0,
+            author_filters=filter_status,
         )
     while not done:
         if cancel is not None and cancel.is_set():
@@ -650,30 +889,41 @@ def search_author(
             break
         first_request = False
         raw_works = raw_works if isinstance(raw_works, list) else []
+        page_candidates = []
+        page_aborted = False
         for raw in raw_works:
             if cancel is not None and cancel.is_set():
                 paused_reason = "stopped"
                 has_more = True
+                page_aborted = True
                 break
+            filter_status["scanned"] += 1
             if not isinstance(raw, dict) or raw.get("is_retracted"):
+                filter_status["excluded"]["retracted_or_invalid"] += 1
                 continue
             paper = explore_search._paper("openalex", raw)
             if not paper.get("title") or explore_identity.excluded(paper):
+                filter_status["excluded"]["retracted_or_invalid"] += 1
                 continue
             year = int(paper.get("year") or 0)
             if start and (not year or year < start):
+                filter_status["excluded"]["year"] += 1
                 continue
             if end and (not year or year > end):
+                filter_status["excluded"]["year"] += 1
                 continue
             if kind and str(raw.get("type") or "").strip().lower() != kind:
+                filter_status["excluded"]["type"] += 1
                 continue
             key = _paper_key(paper)
             raw_work_id = explore_authors.short_openalex_id(
                 raw.get("id"), "W"
             ).upper()
             if not key or key in seen_keys:
+                filter_status["excluded"]["duplicate"] += 1
                 continue
             if raw_work_id and raw_work_id in seen_works:
+                filter_status["excluded"]["duplicate"] += 1
                 continue
             paper["author_items"] = explore_authors.from_openalex_authorships(
                 raw.get("authorships")
@@ -687,18 +937,70 @@ def search_author(
                 role=role,
                 author_institution=author_institution,
                 plan=plan,
+                coauthor_ids=coauthor_ids or None,
+                coauthor_name=coauthor_name,
             )
             if any(c.get("status") == "unmet" for c in checks):
+                coauthor_failed = any(
+                    str(c.get("label") or "").startswith("共同作者")
+                    and c.get("status") == "unmet"
+                    for c in checks
+                )
+                filter_status["excluded"][
+                    "coauthor" if coauthor_failed else "author_checks"
+                ] += 1
+                continue
+            rejected = author_filters.metadata_rejection(paper, metadata_filters)
+            if rejected:
+                filter_status["excluded"][rejected] += 1
                 continue
             paper["author_status"] = status
             paper["agent_checks"] = checks
             paper["sources"] = ["openalex"]
+            if topic_spec:
+                seen_keys.add(key)
+                if raw_work_id:
+                    seen_works.add(raw_work_id)
+                page_candidates.append(paper)
+                continue
             seen_keys.add(key)
             if raw_work_id:
                 seen_works.add(raw_work_id)
             papers.append(paper)
             if limit and len(papers) >= limit:
                 break
+        if topic_spec and page_candidates and not paused_reason and not (
+            cancel is not None and cancel.is_set()
+        ):
+            kept, topic_meta = author_filters.apply_topic_filter(
+                page_candidates, topic_spec, topic_params, cancel=cancel
+            )
+            if cancel is not None and cancel.is_set():
+                paused_reason = "stopped"
+                has_more = True
+                break
+            filter_status["excluded"]["topic"] += len(page_candidates) - len(kept)
+            filter_status["topic_ranking"] = topic_meta
+            if (
+                topic_meta.get("requested_local")
+                and topic_meta.get("fallback_reason")
+            ):
+                message = (
+                    "本地向量排序不可用，已使用基础主题匹配："
+                    + str(topic_meta["fallback_reason"])
+                )
+                if message not in warnings:
+                    warnings.append(message)
+            for paper in kept:
+                if limit and len(papers) >= limit:
+                    break
+                papers.append(paper)
+        elif topic_spec and page_candidates and not paused_reason:
+            filter_status["excluded"]["topic"] += len(page_candidates)
+        if page_aborted:
+            # Cancelled mid-page: keep the current cursor so continuation
+            # re-fetches this page instead of skipping its remaining works.
+            break
         next_cursor = meta.get("next_cursor")
         page = int(meta.get("page") or page)
         if next_cursor:
@@ -753,6 +1055,10 @@ def search_author(
             "done": bool(done and not has_more),
         }
     }
+    filter_status["returned"] = len(papers)
+    filter_status["matched"] = len(papers)
+    filter_status["has_more"] = bool(has_more and not done)
+    filter_status["warnings"] = list(warnings)
     result = dict(
         seed={},
         papers=papers,
@@ -764,8 +1070,384 @@ def search_author(
         paused_reason=paused_reason,
         intent=plan,
         matched=len(papers),
+        author_filters=filter_status,
     )
     return result
+
+
+def _search_author_profile(
+    params: dict,
+    config=None,
+    *,
+    cancel=None,
+    progress_cb=None,
+    resume_state=None,
+) -> dict:
+    """Profile-evidence author search with multi-route recall and per-paper checks."""
+    from core import author_evidence, author_recall
+
+    openalex.configure(config or {})
+    if not openalex._API_KEY and params.get("openalex_api_key"):
+        openalex.set_api_key(str(params.get("openalex_api_key") or ""))
+    plan = _resolve_plan(params)
+    ctx = author_evidence.build_context(params.get("author_profile"), params)
+    profile = ctx["profile"]
+    author_id = explore_authors.short_openalex_id(
+        params.get("author_id") or plan.get("author_id"), "A"
+    ).upper()
+    raw_author_ids = params.get("author_ids")
+    if raw_author_ids is None and isinstance(plan, dict):
+        raw_author_ids = plan.get("author_ids")
+    if raw_author_ids:
+        primary = author_id or (ctx["param_ids"][0] if ctx["param_ids"] else "")
+        if not primary:
+            raise ValueError("缺少已确认的 OpenAlex 作者 ID")
+        author_ids = parse_author_ids(raw_author_ids, primary)
+        author_id = author_ids[0]
+    else:
+        author_ids = list(ctx["param_ids"])
+        if author_id and author_id not in author_ids:
+            author_ids.insert(0, author_id)
+    author_name = (
+        str(params.get("author_name") or plan.get("author_name") or profile.get("name") or "").strip()
+    )
+    role = normalize_role(
+        params.get("author_role") or params.get("role") or plan.get("role") or "any"
+    )
+    author_institution = str(params.get("author_institution") or "").strip()
+    start, end = (int(params.get(k) or 0) for k in ("year_from", "year_to"))
+    if any(y and not 1000 <= y <= 9999 for y in (start, end)) or (
+        start and end and start > end
+    ):
+        raise ValueError("请检查年份范围")
+    kind = str(params.get("type") or plan.get("type") or "").strip().lower()
+    if kind not in ("", "article", "review"):
+        raise ValueError("无效文献类型")
+
+    def option(key, default=None):
+        if key in params and params.get(key) is not None:
+            return params.get(key)
+        if isinstance(plan, dict) and plan.get(key) is not None:
+            return plan.get(key)
+        return default
+
+    author_topic = author_filters.parse_topic(option("author_topic", ""))
+    coauthor_ids = author_filters.parse_coauthor_ids(
+        option("coauthor_ids", []), author_ids or ctx["target_ids"]
+    )
+    coauthor_name = author_filters.parse_coauthor_name(option("coauthor_name", ""))
+    if coauthor_name and not coauthor_ids:
+        raise ValueError("共同作者需要提供已确认的 OpenAlex 作者 ID")
+    author_cas = author_filters.parse_cas(option("author_cas", []))
+    author_jcr = author_filters.parse_jcr(option("author_jcr", []))
+    requested_local = bool(option("local_embedding", False))
+    if requested_local and not author_topic:
+        raise ValueError("本地向量排序仅支持已填写作者主题的检索")
+    topic_spec = (
+        author_filters.translate_topic(author_topic) if author_topic else None
+    )
+    local_embedding = requested_local if author_topic else False
+    embedding_model = ""
+    if author_topic:
+        from core.explore_embeddings import MODEL, MODELS
+        embedding_model = str(option("embedding_model", "") or MODEL)
+        if embedding_model not in MODELS:
+            raise ValueError("请选择支持的本地模型")
+    metadata_filters = author_filters.prepare_metadata_filters({
+        "journal_scope": option("journal_scope"),
+        "author_cas": author_cas,
+        "author_jcr": author_jcr,
+        "db_path": params.get("db_path") or params.get("_db_path"),
+    })
+    sort_preference = str(option("sort_preference", "") or "").strip().lower()
+    if sort_preference not in ("latest", "recent", "relevance", "classic"):
+        sort_preference = (
+            "recent" if option("prefer_recent", False) else "relevance"
+        )
+    prefer_recent = bool(option("prefer_recent", False)) or (
+        sort_preference in ("latest", "recent")
+    )
+    topic_params = {
+        "query": topic_spec["query"] if topic_spec else "",
+        "local_embedding": local_embedding,
+        "embedding_model": embedding_model,
+        "sort_preference": sort_preference,
+        "prefer_recent": prefer_recent,
+    }
+    limit = max(0, int(params.get("limit") or 0))
+    decisions = params.get("_author_decisions")
+    if not isinstance(decisions, dict):
+        decisions = {}
+
+    recall = author_recall.collect(
+        params, config, ctx,
+        cancel=cancel, progress_cb=progress_cb,
+        resume_state=resume_state, plan=plan,
+    )
+    if recall.get("main_error") and not recall["candidates"] and not ctx["verified_references"]:
+        raise ValueError(f"OpenAlex 作者论文请求失败：{recall['main_error']}")
+    warnings = list(recall.get("warnings") or [])
+    for message in [
+        *(metadata_filters.get("warnings") or []),
+        *((topic_spec or {}).get("warnings") or []),
+        *(profile.get("warnings") or []),
+    ]:
+        if message and message not in warnings:
+            warnings.append(message)
+    if not ctx["enhanced"]:
+        weak_hint = "档案缺少增强资料，仅依据姓名/ID 的弱证据结果标为待核实，请补充主页或代表作"
+        if weak_hint not in warnings:
+            warnings.append(weak_hint)
+    applied = ["author_id", "author_profile"]
+    if role != "any":
+        applied.append("role")
+    if author_institution:
+        applied.append("author_institution")
+    if coauthor_ids:
+        applied.append("coauthor")
+    if topic_spec:
+        applied.append("author_topic")
+    if start or end:
+        applied.append("year")
+    if kind:
+        applied.append("type")
+    if metadata_filters.get("journal_scope"):
+        applied.append("journal_scope")
+    if author_cas:
+        applied.append("author_cas")
+    if author_jcr:
+        applied.append("author_jcr")
+    if local_embedding:
+        applied.append("local_embedding")
+    if params.get("use_scopus"):
+        applied.append("scopus")
+    filter_status = {
+        "applied": applied,
+        "author_id": author_id,
+        "author_ids": list(author_ids),
+        "author_name": author_name,
+        "role": role,
+        "author_institution": author_institution,
+        "coauthor_ids": list(coauthor_ids),
+        "coauthor_name": coauthor_name,
+        "year_from": start,
+        "year_to": end,
+        "type": kind,
+        "journal_scope": params.get("journal_scope") or None,
+        "author_cas": list(author_cas),
+        "author_jcr": list(author_jcr),
+        "author_topic": author_topic,
+        "topic_query": topic_spec["query"] if topic_spec else "",
+        "topic_concepts": list(topic_spec["concepts"]) if topic_spec else [],
+        "local_embedding": local_embedding,
+        "embedding_model": embedding_model if local_embedding else "",
+        "scanned": 0,
+        "returned": 0,
+        "matched": 0,
+        "topic_ranking": None,
+        "excluded": {
+            "retracted_or_invalid": 0,
+            "year": 0,
+            "type": 0,
+            "duplicate": 0,
+            "author_checks": 0,
+            "coauthor": 0,
+            "journal_scope": 0,
+            "author_cas": 0,
+            "author_jcr": 0,
+            "topic": 0,
+        },
+    }
+    if cancel is not None and cancel.is_set():
+        pagination = recall.get("pagination") or {
+            "openalex-author": {
+                "cursor": "*", "page": 1,
+                "use_cursor": bool(openalex._API_KEY), "done": False,
+            }
+        }
+        filter_status["warnings"] = list(warnings)
+        return dict(
+            seed={}, papers=[], total=0, queries=list(recall.get("queries") or []),
+            warnings=warnings, pagination=pagination, has_more=True,
+            paused_reason="stopped", intent=plan, matched=0,
+            author_filters=filter_status,
+        )
+
+    retained: list[dict] = []
+    for cand in recall["candidates"]:
+        raw = cand.get("raw")
+        paper = cand["paper"]
+        filter_status["scanned"] += 1
+        if isinstance(raw, dict) and raw.get("is_retracted"):
+            filter_status["excluded"]["retracted_or_invalid"] += 1
+            continue
+        if not paper.get("title") or explore_identity.excluded(paper):
+            filter_status["excluded"]["retracted_or_invalid"] += 1
+            continue
+        year = int(paper.get("year") or 0)
+        if start and (not year or year < start):
+            filter_status["excluded"]["year"] += 1
+            continue
+        if end and (not year or year > end):
+            filter_status["excluded"]["year"] += 1
+            continue
+        if kind:
+            raw_type = (
+                str(raw.get("type") or "").strip().lower()
+                if isinstance(raw, dict) else str(paper.get("type") or "").strip().lower()
+            )
+            if raw_type != kind:
+                filter_status["excluded"]["type"] += 1
+                continue
+        result = author_evidence.classify_identity(
+            paper, raw, ctx,
+            ref=cand.get("ref"), routes=cand.get("routes"),
+            decisions=decisions, role=role,
+            author_institution=author_institution,
+            coauthor_ids=coauthor_ids, coauthor_name=coauthor_name,
+        )
+        identity = result["identity"]
+        checks = result["checks"]
+        # Hard author checks: unmet excludes; unknown downgrades confirmed/likely.
+        role_label = {"first": "第一作者", "corresponding": "通讯作者"}.get(role, "作者角色")
+        hard_unmet = False
+        for check in checks:
+            label = str(check.get("label") or "")
+            status = check.get("status")
+            if label.startswith("作者身份："):
+                continue
+            if role == "any" and label == "作者角色":
+                continue
+            if status == "unmet":
+                if label.startswith("共同作者"):
+                    filter_status["excluded"]["coauthor"] += 1
+                else:
+                    filter_status["excluded"]["author_checks"] += 1
+                hard_unmet = True
+                break
+            if (
+                status == "unknown"
+                and not identity.get("manual")
+                and identity["status"] in ("confirmed", "likely")
+                and (
+                    (role != "any" and label == role_label)
+                    or label.startswith("署名机构：")
+                    or label.startswith("共同作者")
+                )
+            ):
+                identity["status"] = "review"
+                reason = f"硬条件未证实：{label}"
+                if reason not in identity["reasons"]:
+                    identity["reasons"].append(reason)
+        if hard_unmet:
+            continue
+        rejected = author_filters.metadata_rejection(paper, metadata_filters)
+        if rejected:
+            filter_status["excluded"][rejected] += 1
+            continue
+        paper["author_identity"] = identity
+        paper["author_status"] = "confirmed" if identity["status"] == "confirmed" else "unknown"
+        paper["agent_checks"] = checks
+        if not paper.get("author_items"):
+            paper["author_items"] = explore_authors.from_names(paper.get("authors") or "")
+        retained.append(paper)
+
+    if topic_spec and retained:
+        kept, topic_meta = author_filters.apply_topic_filter(
+            retained, topic_spec, topic_params, cancel=cancel
+        )
+        if cancel is not None and cancel.is_set():
+            # Preserve partial deterministic results without topic pruning.
+            kept = []
+            topic_meta = {}
+        filter_status["excluded"]["topic"] += len(retained) - len(kept)
+        if topic_meta:
+            filter_status["topic_ranking"] = topic_meta
+            if topic_meta.get("requested_local") and topic_meta.get("fallback_reason"):
+                message = (
+                    "本地向量排序不可用，已使用基础主题匹配："
+                    + str(topic_meta["fallback_reason"])
+                )
+                if message not in warnings:
+                    warnings.append(message)
+        retained = kept
+
+    priority = {"confirmed": 0, "likely": 1, "review": 2, "excluded": 3}
+    indexed = list(enumerate(retained))
+    indexed.sort(key=lambda entry: (
+        priority.get((entry[1].get("author_identity") or {}).get("status"), 2),
+        entry[0],
+    ))
+    ordered = [paper for _idx, paper in indexed]
+    truncated_by_limit = False
+    if limit and len(ordered) > limit:
+        ordered = ordered[:limit]
+        truncated_by_limit = True
+    papers = ordered
+    paused_reason = str(recall.get("paused_reason") or "")
+    has_more = bool(recall.get("has_more"))
+    if truncated_by_limit and not paused_reason:
+        paused_reason = "limit_reached"
+        has_more = False
+
+    counts = {"confirmed": 0, "likely": 0, "review": 0, "excluded": 0}
+    matched_refs: set[str] = set()
+    for paper in papers:
+        identity = paper.get("author_identity") or {}
+        status = identity.get("status")
+        if status in counts:
+            counts[status] += 1
+        ref = author_evidence.find_reference(paper, ctx)
+        if ref and ref.get("status") == "verified" and status in ("confirmed", "likely"):
+            matched_refs.add(ref.get("doi") or "title:" + author_evidence._title_key(ref.get("title")))
+    route_names = [r.get("name") for r in recall.get("routes") or [] if isinstance(r, dict)]
+    routes_overview = []
+    for name in route_names:
+        if not name:
+            continue
+        count = sum(
+            1 for p in papers
+            if name in ((p.get("author_identity") or {}).get("routes") or [])
+        )
+        entry = {"name": name, "count": count}
+        if entry not in routes_overview:
+            routes_overview.append(entry)
+    identity_warnings = list(warnings)
+    if not ctx["enhanced"]:
+        hint = "档案缺少增强资料，仅依据姓名/ID 的弱证据，请补充主页或代表作"
+        if hint not in identity_warnings:
+            identity_warnings.append(hint)
+    filter_status["identity"] = {
+        "counts": counts,
+        "reference_total": len(ctx["verified_references"]),
+        "reference_matched": len(matched_refs),
+        "routes": routes_overview,
+        "warnings": identity_warnings,
+    }
+    pagination = recall.get("pagination") or {}
+    if "openalex-author" not in pagination:
+        pagination["openalex-author"] = {
+            "cursor": "*", "page": 1,
+            "use_cursor": bool(openalex._API_KEY),
+            "done": bool(not has_more),
+        }
+    filter_status["returned"] = len(papers)
+    filter_status["matched"] = len(papers)
+    filter_status["has_more"] = bool(has_more)
+    filter_status["warnings"] = list(warnings)
+    return dict(
+        seed={},
+        papers=papers,
+        total=len(papers),
+        queries=list(recall.get("queries") or []),
+        warnings=warnings,
+        pagination=pagination,
+        has_more=bool(has_more),
+        paused_reason=paused_reason,
+        intent=plan,
+        matched=len(papers),
+        author_filters=filter_status,
+    )
 
 
 def author_plan(params: dict, author_id: str, author_name: str = "") -> dict:
@@ -779,6 +1461,31 @@ def author_plan(params: dict, author_id: str, author_name: str = "") -> dict:
     institution = str(
         params.get("author_institution") or params.get("institution") or ""
     ).strip()
+    topic = author_filters.parse_topic(params.get("author_topic"))
+    if topic:
+        # Validate unknown Chinese terms synchronously before the caller stores
+        # or runs the exploration; never defer this to a background failure.
+        author_filters.translate_topic(topic)
+    coauthor_ids = author_filters.parse_coauthor_ids(
+        params.get("coauthor_ids"), author_ids
+    )
+    coauthor_name = author_filters.parse_coauthor_name(params.get("coauthor_name"))
+    if coauthor_name and not coauthor_ids:
+        raise ValueError("共同作者需要提供已确认的 OpenAlex 作者 ID")
+    author_cas = author_filters.parse_cas(params.get("author_cas"))
+    author_jcr = author_filters.parse_jcr(params.get("author_jcr"))
+    local_embedding = bool(params.get("local_embedding")) if topic else False
+    embedding_model = ""
+    if topic:
+        from core.explore_embeddings import MODEL, MODELS
+        embedding_model = str(params.get("embedding_model") or MODEL)
+        if embedding_model not in MODELS:
+            raise ValueError("请选择支持的本地模型")
+    sort_preference = str(params.get("sort_preference") or "").strip().lower()
+    if sort_preference not in ("latest", "recent", "relevance", "classic"):
+        sort_preference = (
+            "recent" if params.get("prefer_recent") else "relevance"
+        )
     plan = {
         "queries": [name or aid],
         "concepts": [],
@@ -791,12 +1498,24 @@ def author_plan(params: dict, author_id: str, author_name: str = "") -> dict:
         "scu": [],
         "top": False,
         "limit": int(params.get("limit") or 0),
+        "deep": bool(params.get("deep")),
         "note": "",
         "criteria": [],
         "author_name": name,
         "institution": institution,
         "role": role,
         "author_id": aid,
+        "author_topic": topic,
+        "coauthor_ids": coauthor_ids,
+        "coauthor_name": coauthor_name,
+        "author_cas": author_cas,
+        "author_jcr": author_jcr,
+        "journal_scope": params.get("journal_scope") or None,
+        "local_embedding": local_embedding,
+        "embedding_model": embedding_model if local_embedding else "",
+        "sort_preference": sort_preference,
+        "prefer_recent": bool(params.get("prefer_recent"))
+        or sort_preference in ("latest", "recent"),
         "model": "",
     }
     if len(author_ids) > 1:

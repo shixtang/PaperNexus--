@@ -353,8 +353,18 @@ class ManualAddWriteTests(unittest.TestCase):
         self.assertEqual(row[6], CROSSREF_WORK["abstract"])
         self.assertTrue(row[5])
 
+    def test_doi_preview_and_save_preserve_issn(self):
+        work = dict(OPENALEX_WORK, journal="Local display name", journal_issns=["1520-5207"])
+        preview, code = self._add({"doi": "10.1234/oa", "dry_run": True}, work, "openalex")
+        self.assertEqual(code, 200)
+        self.assertEqual(preview["article"]["journal_issns"], ["1520-5207"])
+        body, code = self._add(preview["article"], {}, "")
+        self.assertEqual((code, body["cas_zone"]), (200, 2))
+        detail = web_server._get_article_detail(self.ctx, body["id"])
+        self.assertEqual((detail["journal"], detail["jcr"]), ("Local display name", "Q2"))
+
     def test_metric_lookup_failure_does_not_fake_failure(self):
-        with unittest.mock.patch.object(self.ctx.db, "get_journal_metric",
+        with unittest.mock.patch.object(web_server, "journal_resolver",
                                         side_effect=RuntimeError("metric db down")):
             body, code = self._add({"doi": "10.1234/oa"}, OPENALEX_WORK, "openalex")
         self.assertEqual(code, 200, body)

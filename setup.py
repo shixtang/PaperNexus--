@@ -29,7 +29,7 @@ setup(
     # 只打包公开模板，不能将本地 config.yaml 或凭据收入 wheel。
     include_package_data=False,
     package_data={
-        "utils": ["journal_catalog.json.gz"],
+        "utils": ["journal_catalog.json.gz", "cas2025.csv.gz", "journal-rank-LICENSE.txt", "journal-rank-NOTICE.txt"],
         "core": ["research/SKILL.md"],
         "webassets": ["*.html", "*.ico", "css/*", "js/*"],
         "dpd_resources": ["config_template.yaml"],

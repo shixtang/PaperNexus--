@@ -875,6 +875,8 @@ class JournalFetcher:
             articles.append({
                 "title": w["title"],
                 "journal": w.get("journal") or journal.get("name", ""),
+                "journal_issns": w.get("journal_issns") or [],
+                "journal_issn_l": w.get("journal_issn_l") or "",
                 "publisher": "DEFAULT",
                 "url": w["url"],
                 "doi": w["doi"],
@@ -1320,6 +1322,7 @@ class JournalFetcher:
             return {
                 "title":        title,
                 "journal":      journal_name,
+                "journal_issns": [entry[k] for k in ("prism_issn", "prism_eissn", "issn", "eissn") if entry.get(k)],
                 "publisher":    detected_publisher,
                 "url":          url,
                 "doi":          doi,

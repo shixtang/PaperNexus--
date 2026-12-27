@@ -11,6 +11,7 @@ markdown>=3.5.2
 PyMuPDF>=1.23.0
 ruamel.yaml>=0.18.6
 pyzotero>=1.5.0
+pypinyin>=0.51,<1
 
 openpyxl>=3.1
 

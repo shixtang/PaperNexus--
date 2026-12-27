@@ -372,7 +372,7 @@ class AgentFlowTests(unittest.TestCase):
             self.assertEqual(detail["agent"]["rounds"][0]["candidates"], 6)
             self.assertEqual(detail["agent"]["rounds"][0]["high"], 2)
             self.assertEqual(detail["agent"]["rounds"][0]["medium"], 2)
-            self.assertEqual(detail["agent"]["rounds"][0]["uncertain"], 2)
+            self.assertEqual(detail["agent"]["rounds"][0]["uncertain"], 1)
             self.assertEqual(detail["agent"]["failed"], 1)
             self.assertIn("Crossref 主题检索：HTTP 503", detail["warnings"])
             js = (Path(explore_agent.__file__).parents[1] / "static" / "js" / "explorer.js").read_text(encoding="utf-8")
@@ -723,8 +723,8 @@ class AgentFlowTests(unittest.TestCase):
             make_paper("10.1/b", "Epoxy study", "abstract", journal="Journal B"),
             make_paper("10.1/c", "Epoxy review", "abstract", journal="Journal A"),
         ]
-        with patch("core.explore_intent.ranks", return_value=index), \
-                patch("core.explore_intent.scu_ranks", return_value={}):
+        with patch("utils.explore_ranks.ranks", return_value=index), \
+                patch("utils.explore_ranks.scu_ranks", return_value={}):
             kept = explore_intent.metadata_filter(papers, rule, self.path)
         self.assertEqual([p["doi"] for p in kept], ["10.1/a"])
 

@@ -1,0 +1,12 @@
+cas2025.csv.gz — CAS 2025 offline data
+
+Source: https://github.com/yeahzelin/journal-rank-data/tree/b0b8759c0f6cc38536a2aafaec5c6924eeba3e91
+Original dataset: https://github.com/hitfyd/ShowJCR
+License for this data: GPL-3.0, included in journal-rank-LICENSE.txt.
+
+PaperNexus combined the 21 CSV groups in the manifest order, kept the original
+values and columns, and compressed the resulting 21,772-row CSV with gzip.
+The editable CSV is contained in the gzip file. The source revision and
+reproduction procedure are in utils/journal_data.py and scripts/cache_journal_ranks.py.
+Uncompressed SHA-256: 8be6fb2e8888468e72a83ca0696fb03aa31649a15e5f7a5edbeb750f74e451c7
+The snapshot is for reference and comes without warranty. SCU grades are separate.

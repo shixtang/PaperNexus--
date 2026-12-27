@@ -54,6 +54,8 @@ const Library = {
       const res = await API.post("/api/articles/manual", { doi, dry_run: true });
       if (!res.ok) throw new Error(res.error || "补全失败");
       const a = res.article || {};
+      if (document.getElementById("maDoi").value.trim() !== doi) return;
+      this.manualJournal = { doi, journal: a.journal || "", issns: a.journal_issns || [] };
       const set = (id, v) => {
         const el = document.getElementById(id);
         if (el && v) el.value = v;
@@ -90,6 +92,9 @@ const Library = {
       topic: val("maTopic"),
       abstract: document.getElementById("maAbstract")?.value || "",
     };
+    if (this.manualJournal?.doi === body.doi && this.manualJournal.journal === body.journal) {
+      body.journal_issns = this.manualJournal.issns;
+    }
     if (!body.doi && !body.title) {
       msg.innerHTML = '<span class="err">至少填 DOI 或标题</span>';
       return;
@@ -112,6 +117,7 @@ const Library = {
   },
 
   _clearManualForm() {
+    this.manualJournal = null;
     ["maDoi", "maTitle", "maJournal", "maDate", "maAuthors", "maUrl", "maTags", "maAbstract"].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.value = "";

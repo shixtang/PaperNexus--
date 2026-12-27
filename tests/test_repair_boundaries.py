@@ -110,7 +110,11 @@ class BoundaryTests(unittest.TestCase):
         for rows in ([a, first, b], [b, a, first]):
             self.assertEqual(len(main.dedupe_batch(rows)), 3)
         for rows in ([a, first], [first, a]):
-            self.assertEqual(main.dedupe_batch(rows)[0]["doi"], a["doi"])
+            # A matching title without corroboration must not transfer a DOI.
+            self.assertEqual(len(main.dedupe_batch(rows)), 2)
+            enriched = [dict(p, journal="J", year=2024) for p in rows]
+            self.assertEqual(len(main.dedupe_batch(enriched)), 1)
+            self.assertEqual(main.dedupe_batch(enriched)[0]["doi"], a["doi"])
 
     def test_homonyms_keep_identifiers_and_sources_separate(self):
         db = Database(":memory:")

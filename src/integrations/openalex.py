@@ -182,6 +182,8 @@ def _normalize_work(work: dict[str, Any]) -> dict[str, Any]:
         "doi": doi,
         "title": re.sub(r"\s+", " ", work.get("title") or "").strip(),
         "journal": source.get("display_name") or "",
+        "journal_issns": source.get("issn") or [],
+        "journal_issn_l": source.get("issn_l") or "",
         "authors": authors,
         "pub_date": pub,
         "url": f"https://doi.org/{doi}" if doi else (primary.get("landing_page_url") or ""),
@@ -746,3 +748,365 @@ def search_works(query: str, from_date: str = "", limit: int = 50) -> list[dict[
     if not data:
         return []
     return _work_list(data, limit)
+
+
+# ---------------------------------------------------------------------------
+# Author-discovery extensions.  Everything below is additive; the legacy
+# functions above keep their exact behavior and return shapes.
+# ---------------------------------------------------------------------------
+
+def _call_get(path: str, params: dict[str, Any], timeout: int = 20) -> Optional[dict[str, Any]]:
+    """Call ``_get`` while remaining compatible with simple test doubles."""
+    if timeout and int(timeout) != 20:
+        return _get(path, params, timeout=timeout)
+    return _get(path, params)
+
+
+# Narrow field selections keep author-discovery responses small and fast.
+_AUTHOR_SELECT = (
+    "id,display_name,display_name_alternatives,orcid,works_count,cited_by_count,"
+    "last_known_institutions,affiliations,topics"
+)
+_INSTITUTION_SELECT = (
+    "id,display_name,display_name_alternatives,ror,country_code,type,works_count,cited_by_count"
+)
+_WORK_SELECT = (
+    "id,doi,title,display_name,publication_year,publication_date,authorships,"
+    "cited_by_count,primary_topic,topics,primary_location,type"
+)
+
+
+def _normalize_ror(raw: Any) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^https?://(?:www\.)?ror\.org/", "", text, flags=re.I)
+    text = text.strip().strip("/").lower()
+    return text if re.fullmatch(r"0[a-z0-9]{8}", text) else ""
+
+
+def _short_institution_id(raw: Any) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^https?://(?:www\.)?openalex\.org/", "", text, flags=re.I)
+    text = text.strip().upper()
+    return text if re.fullmatch(r"I\d+", text) else ""
+
+
+def _normalize_institution_rich(inst: dict[str, Any]) -> dict[str, Any]:
+    base = _normalize_institution(inst)
+    aliases: list[str] = []
+    seen: set[str] = set()
+
+    def add(value: Any) -> None:
+        name = " ".join(str(value or "").split()).strip()
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            aliases.append(name)
+
+    add(inst.get("display_name"))
+    for value in inst.get("display_name_alternatives") or []:
+        add(value)
+    base.update({
+        "ror": _normalize_ror(inst.get("ror")),
+        "display_name_alternatives": aliases[1:21],
+        "aliases": aliases[:25],
+    })
+    return base
+
+
+def _normalize_author_rich(a: dict[str, Any]) -> dict[str, Any]:
+    """Author profile with institution ids, aliases, topics and raw history."""
+    base = _normalize_author(a)
+    entries: list[dict[str, str]] = []
+    by_key: dict[str, dict[str, str]] = {}
+
+    def add_entry(raw_entry: Any) -> None:
+        if not isinstance(raw_entry, dict):
+            return
+        inst = raw_entry.get("institution") if isinstance(raw_entry.get("institution"), dict) else raw_entry
+        if not isinstance(inst, dict):
+            return
+        name = " ".join(str(inst.get("display_name") or "").split()).strip()
+        iid = _short_institution_id(inst.get("id"))
+        ror = _normalize_ror(inst.get("ror") or inst.get("ror_id"))
+        if not (name or iid or ror):
+            return
+        key = iid or name.casefold() or ror
+        existing = by_key.get(key)
+        if existing is None:
+            existing = {"name": name, "openalex_id": iid, "ror": ror}
+            by_key[key] = existing
+            entries.append(existing)
+            return
+        if not existing["name"] and name:
+            existing["name"] = name
+        if not existing["openalex_id"] and iid:
+            existing["openalex_id"] = iid
+        if not existing["ror"] and ror:
+            existing["ror"] = ror
+
+    for entry in a.get("last_known_institutions") or []:
+        add_entry(entry)
+    for entry in a.get("affiliations") or []:
+        add_entry(entry)
+
+    current_entries: list[dict[str, str]] = []
+    current_seen: set[str] = set()
+    for raw_entry in a.get("last_known_institutions") or []:
+        if not isinstance(raw_entry, dict):
+            continue
+        inst = raw_entry
+        name = " ".join(str(inst.get("display_name") or inst.get("name") or "").split()).strip()
+        iid = _short_institution_id(inst.get("id") or inst.get("openalex_id"))
+        ror = _normalize_ror(inst.get("ror") or inst.get("ror_id"))
+        if not (name or iid or ror):
+            continue
+        key = iid or name.casefold() or ror
+        if key in current_seen:
+            continue
+        current_seen.add(key)
+        current_entries.append({"name": name, "openalex_id": iid, "ror": ror})
+
+    alternatives: list[str] = []
+    seen_alt: set[str] = set()
+    for value in a.get("display_name_alternatives") or []:
+        name = " ".join(str(value or "").split()).strip()
+        if name and name.casefold() not in seen_alt:
+            seen_alt.add(name.casefold())
+            alternatives.append(name)
+
+    topics: list[str] = []
+    for entry in (a.get("topics") or a.get("x_concepts") or []):
+        if not isinstance(entry, dict):
+            continue
+        name = " ".join(str(entry.get("display_name") or "").split()).strip()
+        if name and name not in topics:
+            topics.append(name)
+        if len(topics) >= 10:
+            break
+    concepts: list[str] = []
+    for entry in a.get("x_concepts") or []:
+        if not isinstance(entry, dict):
+            continue
+        name = " ".join(str(entry.get("display_name") or "").split()).strip()
+        if name and name not in concepts:
+            concepts.append(name)
+        if len(concepts) >= 10:
+            break
+    base.update({
+        "display_name_alternatives": alternatives[:20],
+        "institution_entries": entries[:50],
+        "institution_ids": [e["openalex_id"] for e in entries if e["openalex_id"]][:50],
+        "ror_ids": [e["ror"] for e in entries if e["ror"]][:50],
+        "last_known_institution_entries": current_entries[:20],
+        "last_known_institution_ids": [
+            e["openalex_id"] for e in current_entries if e["openalex_id"]
+        ][:20],
+        "topics": topics,
+        "concepts": concepts,
+        "id": base.get("openalex_id", ""),
+    })
+    return base
+
+
+def search_authors_page(
+    name: str,
+    *,
+    institution_id: str = "",
+    page: int = 1,
+    per_page: int = 100,
+    timeout: int = 20,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return one page of rich OpenAlex author search results.
+
+    ``filter=affiliations.institution.id:I...`` is applied when an institution
+    id is supplied.  Callers bound the number of pages they request.
+    """
+    text = " ".join(str(name or "").split()).strip()
+    if not text:
+        return [], {
+            "page": 1, "count": 0, "raw_count": 0, "per_page": per_page,
+            "complete": True, "has_more": False, "next_page": None,
+        }
+    per_page = max(1, min(int(per_page or 100), 200))
+    page = max(1, int(page or 1))
+    params: dict[str, Any] = {
+        "search": text, "per-page": per_page, "page": page, "select": _AUTHOR_SELECT,
+    }
+    iid = _short_institution_id(institution_id)
+    if iid:
+        params["filter"] = f"affiliations.institution.id:{iid}"
+    data = _call_get("/authors", params, timeout)
+    if not isinstance(data, dict):
+        return [], {
+            "page": page, "count": 0, "raw_count": 0, "per_page": per_page,
+            "complete": False, "has_more": False, "next_page": None,
+        }
+    raw = data.get("results") if isinstance(data.get("results"), list) else []
+    authors = [_normalize_author_rich(a) for a in raw if isinstance(a, dict)]
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    count = meta.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        count = None
+    raw_count = len(raw)
+    has_more = (count is not None and page * per_page < count) or (
+        count is None and raw_count >= per_page
+    )
+    return authors, {
+        "page": page,
+        "count": count,
+        "raw_count": raw_count,
+        "per_page": per_page,
+        "complete": not has_more,
+        "has_more": has_more,
+        "next_page": page + 1 if has_more else None,
+    }
+
+
+def get_author_profile(author_id: str, *, timeout: int = 20) -> Optional[dict[str, Any]]:
+    aid = _short_author_id(author_id)
+    if not aid:
+        return None
+    data = _call_get(f"/authors/{aid}", {"select": _AUTHOR_SELECT}, timeout)
+    if not isinstance(data, dict):
+        return None
+    return _normalize_author_rich(data)
+
+
+def get_authors_by_orcid(orcid: str, *, timeout: int = 20) -> list[dict[str, Any]]:
+    normalized = _normalize_orcid(orcid)
+    if not normalized:
+        return []
+    data = _call_get(
+        "/authors",
+        {"filter": f"orcid:{normalized}", "per-page": 25, "select": _AUTHOR_SELECT},
+        timeout,
+    )
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("results") if isinstance(data.get("results"), list) else []
+    return [_normalize_author_rich(a) for a in raw if isinstance(a, dict)]
+
+
+def search_institutions_rich(
+    query: str,
+    limit: int = 8,
+    *,
+    timeout: int = 20,
+) -> list[dict[str, Any]]:
+    """Resolve institution names, OpenAlex institution ids or ROR ids."""
+    text = " ".join(str(query or "").split()).strip()
+    if not text:
+        return []
+    limit = max(1, min(int(limit or 8), 25))
+    iid_match = re.search(r"(?:openalex\.org/)?(I\d+)", text, re.I)
+    if iid_match:
+        iid = iid_match.group(1).upper()
+        data = _call_get(f"/institutions/{iid}", {"select": _INSTITUTION_SELECT}, timeout)
+        if isinstance(data, dict):
+            return [_normalize_institution_rich(data)]
+        return []
+    ror_text = text.strip().rstrip("/")
+    ror_match = re.search(r"ror\.org/(0[a-z0-9]{8})", ror_text, re.I)
+    if ror_match:
+        ror = ror_match.group(1).lower()
+        data = _call_get(
+            "/institutions",
+            {"filter": f"ror:{ror}", "per-page": limit, "select": _INSTITUTION_SELECT},
+            timeout,
+        )
+        raw = data.get("results") if isinstance(data, dict) and isinstance(data.get("results"), list) else []
+        return [_normalize_institution_rich(i) for i in raw if isinstance(i, dict)]
+    data = _call_get(
+        "/institutions",
+        {"search": text, "per-page": limit, "select": _INSTITUTION_SELECT},
+        timeout,
+    )
+    raw = data.get("results") if isinstance(data, dict) and isinstance(data.get("results"), list) else []
+    return [_normalize_institution_rich(i) for i in raw if isinstance(i, dict)]
+
+
+def normalize_doi(raw: Any) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", text, flags=re.I)
+    text = re.sub(r"^doi:\s*", "", text, flags=re.I)
+    text = text.strip().rstrip(".,;:。；，")
+    return text.lower() if re.fullmatch(r"10\.\d{4,9}/[^\s,;\"'<>]+", text, re.I) else ""
+
+
+def get_work_raw_by_doi(doi: str, *, timeout: int = 20) -> Optional[dict[str, Any]]:
+    """Return the raw OpenAlex work (with authorships) for a DOI."""
+    normalized = normalize_doi(doi)
+    if not normalized:
+        return None
+    data = _call_get(f"/works/doi:{normalized}", {"select": _WORK_SELECT}, timeout)
+    return data if isinstance(data, dict) else None
+
+
+def search_works_raw(
+    filter_expr: str = "",
+    *,
+    search: str = "",
+    sort: str = "",
+    per_page: int = 100,
+    page: int = 1,
+    timeout: int = 20,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Return one page of raw OpenAlex works (keeping authorships)."""
+    filt = " ".join(str(filter_expr or "").split()).strip()
+    query = " ".join(str(search or "").split()).strip()
+    if not filt and not query:
+        return [], {
+            "page": 1, "count": 0, "raw_count": 0, "per_page": per_page,
+            "complete": True, "has_more": False, "next_page": None,
+        }
+    per_page = max(1, min(int(per_page or 100), 200))
+    page = max(1, int(page or 1))
+    params: dict[str, Any] = {"per-page": per_page, "page": page, "select": _WORK_SELECT}
+    if filt:
+        params["filter"] = filt
+    if query:
+        params["search"] = query
+    if sort:
+        params["sort"] = sort
+    data = _call_get("/works", params, timeout)
+    if not isinstance(data, dict):
+        return [], {
+            "page": page, "count": 0, "raw_count": 0, "per_page": per_page,
+            "complete": False, "has_more": False, "next_page": None,
+        }
+    raw = data.get("results") if isinstance(data.get("results"), list) else []
+    results = [w for w in raw if isinstance(w, dict)]
+    meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+    count = meta.get("count")
+    if isinstance(count, bool) or not isinstance(count, int):
+        count = None
+    raw_count = len(raw)
+    has_more = (count is not None and page * per_page < count) or (
+        count is None and raw_count >= per_page
+    )
+    return results, {
+        "page": page,
+        "count": count,
+        "raw_count": raw_count,
+        "per_page": per_page,
+        "complete": not has_more,
+        "has_more": has_more,
+        "next_page": page + 1 if has_more else None,
+    }
+
+
+def get_works_raw_by_author_ids(
+    author_ids: Any,
+    *,
+    per_page: int = 100,
+    page: int = 1,
+    sort: str = "cited_by_count:desc",
+    timeout: int = 20,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Batch-fetch raw works for up to 20 OpenAlex author ids."""
+    if isinstance(author_ids, str):
+        author_ids = [author_ids]
+    ids = _validate_author_ids("", author_ids)
+    filt = "author.id:" + "|".join(ids)
+    return search_works_raw(
+        filt, sort=sort, per_page=per_page, page=page, timeout=timeout
+    )

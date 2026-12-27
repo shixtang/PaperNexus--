@@ -52,7 +52,11 @@ def _insert_article(conn, sql, params):
         conflict = conn.execute("SELECT doi FROM articles WHERE url=? AND url!=''", (params["url"],)).fetchone()
         if conflict and conflict[0] and doi_key(conflict[0]) != params["doi"]:
             params = dict(params, url="https://doi.org/" + params["doi"])
-    return conn.execute(sql, params)
+    cursor = conn.execute(sql, params)
+    if cursor.rowcount and params.get("_journal_record"):
+        from core.journal_links import save
+        save(conn, params["_journal_record"], article_id=cursor.lastrowid)
+    return cursor
 
 
 def article_index(conn, papers):
@@ -73,7 +77,7 @@ def article_index(conn, papers):
             chunk = values[i:i+500]
             condition = " AND url!=''" if field == "url" else ""
             cur = conn.execute(
-                "SELECT id,zotero_key,title_zh,in_library,library_removed_at,title,doi,url "
+                "SELECT id,zotero_key,title_zh,in_library,library_removed_at,title,doi,url,journal,authors,pub_date "
                 f"FROM articles WHERE {field} IN ({','.join('?' for _ in chunk)}){condition}", chunk)
             names = [d[0] for d in cur.description]
             for row in cur:
@@ -298,6 +302,14 @@ class Database:
                 enabled     INTEGER NOT NULL DEFAULT 1,
                 last_run    TEXT,
                 created_at  TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS journal_links (
+                key     TEXT PRIMARY KEY,
+                journal TEXT NOT NULL,
+                ids     TEXT NOT NULL,
+                source  TEXT NOT NULL,
+                updated TEXT DEFAULT CURRENT_TIMESTAMP
             );
 
             CREATE TABLE IF NOT EXISTS journal_metrics (
@@ -1051,6 +1063,7 @@ class Database:
 
         try:
             params = {
+                "_journal_record": article,
                 "doi": doi_key(article.get("doi")) or None,
                 "title": title,
                 "journal": article.get("journal", ""),
@@ -1101,6 +1114,7 @@ class Database:
         if not url and doi:
             url = f"https://doi.org/{doi}"
         params = {
+            "_journal_record": article,
             "doi": doi,
             "title": title,
             "journal": (article.get("journal") or "").strip(),
@@ -1157,6 +1171,7 @@ class Database:
             authors = article.get("authors", [])
             authors_str = ", ".join(authors) if isinstance(authors, list) else (authors or "")
             params_list.append({
+                "_journal_record": article,
                 "doi": doi_key(article.get("doi")) or None,
                 "title": title,
                 "journal": article.get("journal", ""),

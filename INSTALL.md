@@ -152,19 +152,28 @@ schtasks /Create /TN "DailyPaperDigest" /SC DAILY /ST 08:00 `
 | `fetcher.arxiv_min_interval_seconds` | 3 | arXiv ToU 最小请求间隔；多个 arXiv 订阅自动合并为一次查询（优先走分类 RSS） |
 | `web.api_token` | 空 | 配置后所有写操作需请求头 `X-API-Token`（网页端在侧边栏保存一次） |
 | `web.protect_read` | false | 开启后**读取接口也要求 Token**（公网/局域网暴露时建议开启） |
+| `web.auto_journal_grades` | true | 可写服务启动且本机未安装川大分级时，在后台获取公开分级数据 |
+
+### 期刊指标
+
+首次安装已包含中科院 2025 版分区、Top、JCR 最佳分区和 IF 数据。打开「全局设置 → 期刊指标」应能看到 21,772 条分区记录。断网也可使用。指标来自 [journal-rank-data](https://github.com/yeahzelin/journal-rank-data)，覆盖范围以表内数据为准。
+
+川大分级单独获取。可写网页服务默认在该文件缺失时从 Chrome 网上应用店下载 [SCU / HX-2025 期刊分级助手](https://chromewebstore.google.com/detail/aikhhfekpgfmdcoloneojoijaaoomnen)，仅读取其中的分级数据，不安装或运行扩展，也不发送论文信息。离线部署可在首次启动前将配置文件 `web` 下的 `auto_journal_grades` 设为 `false`。获取失败不阻塞检索，可在「期刊指标」重试。
+
+如需离线迁移，使用「导入数据」选择完整的本机文件。分区 CSV 需含 `name,issn,if,quartile,cas,top` 列，同刊多个 ISSN 以分号分隔。川大 JSON 需含 `version` 和 `records`，每条含 `name`、`abbrs`、`issns` 及 `scu` 下的 `grade`、`field`、`page`。单文件不超过 12 MB。校验通过后替换数据库旁的对应文件，重新打开结果即可生效。只读模式不下载、不导入。
 
 ### 文献探索的可选本地模型
 
-默认安装即可使用基础初筛。普通关键词检索无需模型。智能体生成计划和判读需要单独配置模型服务。
+默认安装即可使用基础初筛。关键词检索无需模型。「一句话找文献」生成新计划需要配置模型服务。普通主题检索使用本地排序，智能体模式还会调用模型逐篇判读。
 
-1. 进入「文献探索 → 新建探索 → 一句话找文献」，勾选「智能体模式」。在「初筛增强」选择模型，查看下载大小、来源和服务端保存位置。已有文件可直接点「检查本地模型」。
-2. 点击「下载模型文件」后，运行 PaperNexus 的电脑会从 Hugging Face 获取指定版本的文件。网页显示当前文件、已下载大小和百分比。可取消下载，失败后可点「重试下载」。离开页面后，回到同一模型点「检查本地模型」可重新查看进度。
-3. 如提示运行依赖缺失，可复制网页中的命令，在启动 PaperNexus 的 Python 环境中运行。使用源码安装时也可在项目根目录选择下表中的对应命令。安装完成后重新检查，如有需要重启服务。网页不会自行安装 Python 软件包。
-4. 模型和依赖就绪后，勾选「本地 Embedding 排序」。下载本身不会开启排序。缺少模型、超时、内存不足或编码失败时，整轮继续使用基础排序。
+1. 进入「文献探索 → 新建探索 → 一句话找文献」，在「初筛增强」选择模型，查看下载大小、来源和服务端保存位置。普通和智能体主题检索均可使用。已有文件可直接点「检查本地模型」。
+2. 在「安装设备」选择自动、NVIDIA GPU / CUDA 或仅 CPU。自动模式在 Windows 和 Linux x86-64 上用 `nvidia-smi` 检测 NVIDIA 显卡，未检测到时选 CPU。点击「下载模型并安装环境」。已有模型时点「安装运行环境并验证」，无需重复下载权重。
+3. 服务从 Hugging Face 获取缺失的权重，在 `data/embedding-runtimes/` 中为各模型和设备建立独立 Python 环境，通过 PyTorch 官方源和 PyPI 安装依赖。需要 Python 的 venv 和 pip 支持。GPU 版可能额外下载数 GB。页面显示权重进度和安装阶段，可取消、重试或离开页面后重新检查。
+4. 安装完会用两条固定短文本离线验证推理。检查「推理已验证」后的实际设备，再勾选「本地 Embedding 排序」。切换设备需点击「切换设备并验证」，通过后才替换原选择。若 CUDA 验证失败，可检查驱动、显存，或选择 CPU 重试。检索中若缺少模型、超时、内存不足或编码失败，整轮回退到基础排序。安装和验证不调用 AI 判读。
 
-| 模型 | 文件下载量 | 可选依赖 | 使用方式 |
+| 模型 | 文件下载量 | 手动配置主环境的备选命令 | 使用方式 |
 |---|---|---|---|
-| [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 约 90.9 MB | `python -m pip install -e ".[priority]"` | CPU，使用英文检索式。与新刊预选共用 `data/models/all-MiniLM-L6-v2/`。 |
+| [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2) | 约 90.9 MB | `python -m pip install -e ".[priority]"` | 探索支持 CPU 和 CUDA，使用英文检索式。新刊预选共用权重，仍需主环境的 CPU 依赖。 |
 | [Qwen3-Embedding-0.6B](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) | 约 1.21 GB | `python -m pip install -e ".[embedding]"` | 多语言，CUDA 可用时使用 GPU，否则使用 CPU。文件位于 `data/models/Qwen3-Embedding-0.6B/`。 |
 
 以上大小不含运行依赖。路径相对于服务的数据根目录。网页下载会逐文件检查大小和 SHA-256，校验通过后才发布。遇到同名冲突时会保留已有文件。下载失败或取消会清理本次临时文件，重试时会复用目标目录中校验一致的完整文件。

@@ -3,6 +3,36 @@
 import re
 import unicodedata
 from urllib.parse import unquote
+from core.paper_identity import citation_doi
+
+_RELATIONS = {
+    "is-preprint-of": "正式版", "has-preprint": "预印本",
+    "is-version-of": "原版本", "has-version": "其他版本",
+    "is-new-version-of": "旧版本", "is-previous-version-of": "新版本",
+    "is-supplement-to": "对应正文", "is-supplemented-by": "补充材料",
+    "has-component": "附属条目", "is-component-of": "对应正文",
+}
+
+
+def crossref_relations(item):
+    """Keep explicit version links as metadata only. Never copy evidence along a link."""
+    raw = item.get("relation")
+    if not isinstance(raw, dict):
+        return []
+    own = citation_doi(item.get("DOI"))
+    links = []
+    for kind, label in _RELATIONS.items():
+        entries = raw.get(kind, [])
+        for entry in (entries if isinstance(entries, list) else [entries]):
+            if not isinstance(entry, dict) or str(entry.get("id-type") or "doi").lower() not in ("doi", "doi-uri"):
+                continue
+            doi = citation_doi(entry.get("id"))
+            link = dict(doi=doi, kind=kind, label=label, source="Crossref")
+            if doi and doi != own and link not in links:
+                links.append(link)
+                if len(links) == 20:
+                    return links
+    return links
 
 _DOI_FULL = re.compile(r'^10\.\d{4,9}/[^\s<>"?#]+$', re.I)
 _ATTACHMENT_DOI = re.compile(

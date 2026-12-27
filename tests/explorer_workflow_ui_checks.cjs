@@ -162,5 +162,13 @@ assert.ok(src.includes('xp-taskdock'));
 assert.ok(src.includes('closeDetail'));
 assert.ok(src.includes('Ctrl+Alt+N'));
 assert.ok(src.includes('data-check'));
+assert.ok(src.includes('resetHomeDefaults'));
+assert.ok(src.includes('forceHomeRender'));
+assert.ok(src.includes('if(forceHomeRender||!$("search"))'));
+assert.ok(src.includes('resetAuthorFlowState'));
+assert.ok(src.includes('renderScholars'));
+assert.ok(src.includes('conditionText'));
+assert.ok(src.includes('x.author_topic'));
+assert.ok(src.includes('x.coauthor_name'));
 
 console.log('explorer_workflow_ui_checks: PASS');

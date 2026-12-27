@@ -174,17 +174,41 @@ class RankingTests(unittest.TestCase):
             explore_embeddings.status("../untrusted")
 
     def test_switch_validation(self):
+        from core.explore_embeddings import MINI, MODEL
         for local in (False, True):
             for semantic in (False, True):
                 p = params_for(dict(mode="sentence", query="test", agent=True,
                                     local_embedding=local, openalex_semantic=semantic))
                 self.assertIs(p["local_embedding"], local)
                 self.assertIs(p["openalex_semantic"], semantic)
-        for invalid in [dict(local_embedding=1), dict(openalex_semantic="true"),
-                        dict(openalex_semantic=True, sources=["crossref"]),
-                        dict(agent=False, local_embedding=True)]:
-            with self.assertRaises(ValueError):
-                params_for(dict(dict(mode="sentence", query="test", agent=True), **invalid))
+        # Ordinary sentence topics may opt into local vectors, but online semantic
+        # retrieval stays agent-only and the stored flag is always false.
+        for local in (False, True):
+            p = params_for(dict(mode="sentence", query="test", agent=False,
+                                local_embedding=local, embedding_model=MINI))
+            self.assertIs(p["local_embedding"], local)
+            self.assertIs(p["openalex_semantic"], False)
+            self.assertEqual(p["embedding_model"], MINI)
+        legacy = params_for(dict(mode="sentence", query="test", agent=False))
+        self.assertIs(legacy["local_embedding"], False)
+        self.assertIs(legacy["openalex_semantic"], False)
+        self.assertEqual(legacy["embedding_model"], MODEL)
+        legacy_agent = params_for(dict(mode="sentence", query="test", agent=True))
+        self.assertIs(legacy_agent["local_embedding"], False)
+        self.assertIs(legacy_agent["openalex_semantic"], False)
+        base = dict(mode="sentence", query="test", agent=True)
+        for invalid in [dict(base, local_embedding=1),
+                        dict(base, openalex_semantic="true"),
+                        dict(base, openalex_semantic=True, sources=["crossref"]),
+                        dict(base, embedding_model="bad-model"),
+                        dict(mode="sentence", query="test", agent=False, openalex_semantic=True),
+                        dict(mode="sentence", query="test", agent=False, author_id="A123", local_embedding=True),
+                        dict(mode="keyword", query="test", local_embedding=True),
+                        dict(mode="similar", query="10.1234/x", local_embedding=True),
+                        dict(mode="sentence", query="test", agent=False, embedding_model="bad-model")]:
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    params_for(invalid)
 
 
 class RecallTests(unittest.TestCase):
@@ -201,8 +225,8 @@ class RecallTests(unittest.TestCase):
                     return {"results": items}
 
                 with patch.object(explore_search, "_get", side_effect=get), \
-                     patch("core.explore_intent.ranks", return_value={}), \
-                     patch("core.explore_intent.scu_ranks", return_value={}):
+                     patch("utils.explore_ranks.ranks", return_value={}), \
+                     patch("utils.explore_ranks.scu_ranks", return_value={}):
                     params = args(pause_every=100)
                     result = explore_search.search(params)
                     ranked, meta = screen.rank_candidates(result["pool"], plan(), params)
@@ -232,7 +256,9 @@ class RecallTests(unittest.TestCase):
                     extra_queries=["epoxy transport"], openalex_semantic=enabled, _impact=True))
             self.assertEqual(sum("search.semantic" in q for q in calls), int(enabled))
             keyword = [q for q in calls if "search" in q]
-            self.assertTrue(all("filter" not in q for q in keyword[:2]))
+            self.assertIn("filter", keyword[0])
+            self.assertNotIn("filter", keyword[1])
+            self.assertEqual(keyword[0]["search"], keyword[1]["search"])
             self.assertTrue(any(q.get("sort") == "cited_by_count:desc" for q in calls))
             self.assertEqual(len(r["pool"]), 2)
             self.assertEqual(len(r["pool"][0]["origins"]), len(calls))
@@ -248,7 +274,8 @@ class RecallTests(unittest.TestCase):
         with patch.object(explore_search, "_get", side_effect=get):
             r = explore_search.search(p)
         self.assertEqual(r["requests_used"], 2)
-        self.assertEqual(r["paths"][1]["query"], "epoxy transport")
+        self.assertEqual(r["paths"][1]["query"], "epoxy diffusion")
+        self.assertEqual([s["lane"] for s in r["paths"][:2]], ["recent", "relevance"])
         self.assertEqual(r["paths"][1]["stop_reason"], "失败或限流")
         self.assertIn("429", str(r["warnings"]))
         self.assertNotIn("private-credential", json.dumps(r))

@@ -146,11 +146,22 @@ const API = {
     if(p.cas_top) badges.push('<span class="xp-badge xp-top">TOP</span>');
     if(/^Q[1-4]$/.test(p.jcr)) badges.push(`<span class="xp-badge xp-jcr">JCR ${esc(p.jcr)}</span>`);
     if(Number.isFinite(p.impact_factor)) badges.push(`<span class="xp-badge xp-if">IF ${esc(p.impact_factor)}</span>`);
-    if(local && badges.length) badges.push('<span class="xp-meta">本地参考</span>');
+    if((local || p.metric_override) && badges.length) badges.push('<span class="xp-meta">本地参考</span>');
     if(p.scu_grade) badges.unshift(`<span class="xp-badge xp-scu" title="四川大学 · ${esc(p.scu_field||"学科未注明")} · 目录第 ${Number(p.scu_page)} 页">川大 ${esc(p.scu_grade)}</span>`);
-    const tip=local ? "本地期刊指标 · "+esc(String(p.metric_date||"").slice(0,10)) : "2025 版 · 中科院大类分区及 Top · JCR 最佳分区与影响因子 · journal-rank-data";
-    return `<div class="xp-publication"><strong>${esc(p.journal||"未提供刊名")}</strong>
-      ${badges.length?`<span class="xp-badges" title="${tip}">${badges.join("")}</span>`:'<span class="xp-badge">分区未匹配</span>'}</div>`;
+    const match={issn:"ISSN",name:"标准刊名",alias:"唯一别名",catalog:"期刊目录",local:"本地期刊表"}[p.journal_match];
+    const label={incomplete:"期刊信息待补全",unlisted:"分区目录未匹配",conflict:"期刊身份待核实",
+      not_applicable:"不适用期刊分区",unavailable:"分区数据未安装",loading:"分区数据加载中"}[p.journal_match]||"分区未匹配";
+    const tip=esc([p.metric_source==="cas2025"?"2025 版 · 中科院大类分区及 Top · JCR 最佳分区与影响因子 · "+
+      (p.metric_origin==="local_csv"?"本机分区表":"journal-rank-data"):
+      p.metric_source==="local"?"本地期刊指标 "+String(p.metric_date||"").slice(0,10):"",
+      p.metric_override?"本机修订 "+p.metric_override.map(k=>k==="cas_zone"?"中科院分区":"IF").join("、")+" "+String(p.metric_date||"").slice(0,10):"",
+      p.scu_version?"川大分级 "+p.scu_version:"",match?"依据 "+match:"",
+      p.journal_metadata_source==="openalex-doi"?"OpenAlex DOI 补全":"",
+      [].concat(p.matched_issns||p.journal_issns||[]).join(" / ")].filter(Boolean).join(" · "));
+    if(p.scu_conflict && badges.length)badges.push('<span class="xp-badge">川大分级待核实</span>');
+    return '<div class="xp-publication"><strong>'+esc(p.journal||p.resolved_journal||"未提供刊名")+'</strong> '+
+      '<span class="xp-badges" title="'+(tip||esc(label))+'">'+
+      (badges.length?badges.join(""):'<span class="xp-badge">'+esc(label)+'</span>')+'</span></div>';
   },
 
   casZoneLabel(zone) {

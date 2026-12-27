@@ -4,26 +4,25 @@ from __future__ import annotations
 from copy import deepcopy
 import math
 import re
+import time
 from collections import Counter
-from core.db import _compute_title_hash
-from core.paper_identity import doi_key
+from core.paper_identity import citation_key, doi_key, groups, weak_key
 from core.explore_search import _tokens
 
 
 def candidate_key(paper):
-    return doi_key(paper.get("doi")) or "title:" + _compute_title_hash(paper["title"])
+    return doi_key(paper.get("doi")) or weak_key(paper)
 
 
 def title_aliases(papers):
-    """Only a title with one known DOI can alias a title-only key."""
     aliases = {}
-    for paper in papers:
-        doi = doi_key(paper.get("doi"))
-        if doi and paper.get("title"):
-            key = "title:" + _compute_title_hash(paper["title"])
-            if aliases.setdefault(key, doi) != doi:
-                aliases[key] = None
-    return {k: v for k, v in aliases.items() if v}
+    for group in groups(papers):
+        doi = next((doi_key(p["doi"]) for p in group if p.get("doi")), None)
+        if doi:
+            for p in group:
+                if not p.get("doi"):
+                    aliases[weak_key(p)] = doi
+    return aliases
 
 
 def _bm25(fields, queries):
@@ -61,7 +60,7 @@ def _context(paper, groups):
             tokens = _tokens(part)
             if tokens:
                 sentences.append((tokens, set(tokens), " ".join(tokens), field == "title"))
-    matched, score = [], 0.0
+    matched, score, voted = [], 0.0, set()
     for weight, words in groups:
         best = (0, "")
         for phrase, term in words.items():
@@ -76,7 +75,9 @@ def _context(paper, groups):
                 else:
                     continue
                 best = max(best, (hit * (1.2 if title else 1), term))
-        if best[0]:
+        term_key = tuple(_tokens(best[1]))
+        if best[0] and term_key not in voted:
+            voted.add(term_key)
             score += best[0] * weight
             matched.append(best[1])
     return score, matched
@@ -100,7 +101,7 @@ def _origin_score(paper, families):
     for item in paper.get("origins", []):
         lane = item["lane"]
         branch = item["branch"]
-        family = (item["source"], lane, families.get(branch, branch))
+        family = (item["source"], "relevance" if lane == "recent" else lane, families.get(branch, branch))
         rank = max(1, item["rank"])
         best[family] = min(rank, best.get(family, rank))
     return math.fsum(1 / (60 + rank) for rank in best.values())
@@ -110,6 +111,85 @@ def _votes(scores):
     ranks = {value: i for i, value in reversed(list(enumerate(sorted(
         (s for s in scores if s > 0), reverse=True), 1)))}
     return [1 / (60 + ranks[s]) if s > 0 else 0.0 for s in scores]
+
+
+def _journal_quality(paper):
+    """Bounded journal-metric tie-break; never overrides the topical score."""
+    metrics = paper.get("screen_metrics")
+    metrics = metrics if isinstance(metrics, dict) else {}
+
+    def field(name):
+        value = paper.get(name)
+        return metrics.get(name) if value is None else value
+
+    score = 0.0
+    if field("cas_top"):
+        score += 1.5
+    try:
+        zone = int(field("cas_zone") or 0)
+    except (TypeError, ValueError):
+        zone = 0
+    if 1 <= zone <= 4:
+        score += (5 - zone) * .5
+    jcr = str(field("jcr") or "").upper()
+    if jcr in ("Q1", "Q2", "Q3", "Q4"):
+        score += (5 - int(jcr[1])) * .4
+    try:
+        impact = max(0.0, float(field("impact_factor") or 0))
+    except (TypeError, ValueError):
+        impact = 0.0
+    score += min(.5, math.log1p(impact) / 8)
+    return round(score, 6)
+
+
+def preference_bonus(p, params, topic_score):
+    """Bound preference to a fraction of the topical score. No reward for missing years."""
+    year = int(p.get("year") or 0)
+    age = int(params.get("reference_year") or time.gmtime().tm_year) - year
+    mode = params.get("sort_preference", "recent" if params.get("prefer_recent") else "relevance")
+    if mode == "classic":
+        return .04 * topic_score * min(1, math.log1p(max(0, int(p.get("citations") or 0))) / 8)
+    if mode not in ("recent", "latest") or not year or age < 0:
+        return 0.0
+    # Overrides are for offline ablations only; the public request parser drops them.
+    weight = params.get("_age_weight", 0.0)
+    factor = (1 if age < 2 else .6 if age < 5 else .2 if age < 10 else 0)
+    if mode == "latest" and age >= 2:
+        factor *= .5
+    return weight * factor * topic_score
+
+
+def evidence_factor(paper, rule, params):
+    """Downweight missing primary concepts, without treating missing evidence as rejection."""
+    groups = list(_groups({"concepts": rule.get("concepts", [])}))
+    matched = sum(bool(_context(paper, [group])[1]) for group in groups)
+    factor = 1.0
+    reasons = []
+    if len(groups) >= 2 and matched < len(groups):
+        factor *= .89 if matched else .75
+        reasons.append("核心概念仅部分命中" if matched else "核心概念未直接命中")
+    if (paper.get("type") in ("study-registration", "protocol", "research-proposal")
+            and re.search(r"实测|实际|实验|测了|结果|测量|实证|observed|measured|outcomes?",
+                          params.get("query", ""), re.I)
+            and not re.search(r"注册|研究方案|protocol|registration", params.get("query", ""), re.I)):
+        factor *= .65
+        reasons.append("研究方案或注册记录，结果尚待核验")
+    question = params.get("query", "")
+    abstract = str(paper.get("abstract") or "")
+    if (re.search(r"实际实施|已经落地|实测|实机|真实实验|实际影响|observed data|real.world data", question, re.I)
+            and re.search(r"analytical model|numerical simulation|hypothetical|simulated (?:network|data)", abstract, re.I)
+            and not re.search(r"observed|field (?:data|study|survey)|measured|real.world|empirical|data (?:from|of)", abstract, re.I)):
+        factor *= .75
+        reasons.append("摘要主要提供模型或模拟信息，实测证据待核实")
+    # Direct measurements and identification designs are useful even when terminology
+    # differs from the query, e.g. an observed intervention rather than a forecast.
+    if (re.search(r"实际实施|已经落地|实测|实机|真实实验|实际影响|observed data|real.world data", question, re.I)
+            and re.search(r"regression discontinuity|difference.in.differences|before.and.after|"
+                          r"field experiment|randomi[sz]ed trial|in.situ measurements?", abstract, re.I)
+            and re.search(r"data (?:from|of|on)|measured|observations?|participants?|measures?", abstract, re.I)):
+        factor = min(1.12, factor * 1.14)
+        reasons.append("摘要含实证设计与数据线索，仍需核对研究对象")
+    return factor, reasons
 
 
 def rank_candidates(papers, rule, params, *, cancel=None):
@@ -130,9 +210,11 @@ def rank_candidates(papers, rule, params, *, cancel=None):
     for paper, title, abstract in zip(rows, titles, abstracts):
         concept, terms = _context(paper, groups)
         scores = [2 * a + b for a, b in zip(title, abstract)]
+        factor, reasons = evidence_factor(paper, rule, params)
         paper["prescreen_signals"] = dict(
             rrf=_origin_score(paper, families), bm25=max(scores, default=0),
             concept=round(concept, 6), matched_terms=terms, embedding=None,
+            evidence_factor=factor, evidence_notes=reasons,
             best_query=labels[queries[scores.index(max(scores))]] if any(scores) else "",
         )
     enabled = bool(params.get("local_embedding"))
@@ -143,13 +225,26 @@ def rank_candidates(papers, rule, params, *, cancel=None):
 
     def order():
         for i, p in enumerate(rows):
-            p["prescreen_score"] = round(math.fsum(v[i] for v in columns) * 61 / len(columns), 8)
+            sig = p["prescreen_signals"]
+            topic = math.fsum(v[i] for v in columns) * 61 / len(columns) * sig["evidence_factor"]
+            bonus = preference_bonus(p, params, topic) if (sig["concept"] or sig["bm25"]) and sig["evidence_factor"] == 1 else 0.0
+            sig.update(topic_score=round(topic, 8), preference_bonus=round(bonus, 8))
+            p["prescreen_score"] = round(topic + bonus, 8)
         def tie(p):
-            recent = int(p.get("year") or 0) if params.get("prefer_recent") else 0
             # Legacy records without path metadata retain their retrieval tie-break.
             prior = 0 if p.get("origins") else float(p.get("score") or 0)
-            citations = int(p.get("citations") or 0) if params.get("_impact") else 0
-            return (-p["prescreen_score"], -recent, -citations, -prior, candidate_key(p))
+            citations = int(p.get("citations") or 0) if (
+                params.get("_impact") or params.get("_ordinary_quality")
+            ) else 0
+            journal = _journal_quality(p) if params.get("_ordinary_quality") else 0.0
+            recent = params.get("sort_preference") in ("recent", "latest") or params.get("prefer_recent")
+            year = int(p.get("year") or 0) if recent and not params.get("_age_weight") else 0
+            if not 1000 <= year <= int(params.get("reference_year") or time.gmtime().tm_year):
+                year = 0
+            return (-p["prescreen_score"], -year, -citations, -journal, -prior, candidate_key(p))
+        for rank, p in enumerate(sorted(rows, key=lambda x: (-x["prescreen_signals"]["topic_score"],
+                                                             candidate_key(x))), 1):
+            p["topic_rank"] = rank
         return sorted(rows, key=tie)
 
     ranked = order()
@@ -174,6 +269,9 @@ def rank_candidates(papers, rule, params, *, cancel=None):
             for p, value in zip(rows, sims):
                 p["prescreen_signals"]["embedding"] = round(value, 6)
             ranked = order()
+    elif enabled and rows and cancel and cancel.is_set():
+        from core import explore_embeddings
+        meta["fallback_reason"] = explore_embeddings.reason(InterruptedError())
     return ranked, meta
 
 
@@ -203,8 +301,8 @@ def select_queue(ranked, limit):
 def representative_seeds(verified, primary):
     """Round-robin at most one verified paper per additional topic."""
     branches, seeds = set(), []
-    for paper in sorted(verified, key=lambda p: p.get("doi") != primary):
-        doi = str(paper.get("doi") or "").lower()
+    for paper in sorted(verified, key=lambda p: citation_key(p) != primary):
+        doi = citation_key(paper)
         branch = paper.get("prescreen_signals", {}).get("best_query", "")
         if doi and doi != primary and branch not in branches:
             seeds.append(doi)
@@ -213,10 +311,15 @@ def representative_seeds(verified, primary):
 
 
 def _snapshot_row(p):
-    fields = ("doi", "title", "abstract", "abstract_source", "year", "journal", "sources",
+    fields = ("doi", "title", "openalex_id", "url", "authors", "abstract", "abstract_source", "year", "journal", "sources",
               "type", "citations", "citation_source", "screen_metrics", "score",
-              "prescreen_score", "prescreen_signals", "basic_rank")
-    return {k: p[k] for k in fields if k in p}
+              "publication_relations", "identity_note", "source_id_conflict",
+              "prescreen_score", "prescreen_signals", "basic_rank", "topic_rank", "rank_before_lookup")
+    row = {k: p[k] for k in fields if k in p}
+    if p.get("rank_before_lookup") and p.get("abstract"):
+        row.update(enriched_abstract=p["abstract"], enriched_source=p.get("abstract_source") or "",
+                   abstract="", abstract_source="")
+    return row
 
 
 class Snapshot:
@@ -224,7 +327,14 @@ class Snapshot:
 
     def __init__(self, previous=None):
         previous = previous or {}
-        self.rows = {p["candidate_key"]: deepcopy(p) for p in previous.get("candidates", [])}
+        self.rows = {}
+        self.previous_keys = {}
+        for original in previous.get("candidates", []):
+            row = deepcopy(original)
+            key = candidate_key(row)
+            self.previous_keys[row["candidate_key"]] = key
+            row["candidate_key"] = key
+            self.rows[key] = row
         self.aliases = {}
         self.promoted = {}
         self.rounds = list(previous.get("rounds", []))
@@ -234,7 +344,7 @@ class Snapshot:
         self.requests = previous.get("requests", 0)
 
     def reconcile(self, papers):
-        self.aliases = title_aliases([*self.rows.values(), *papers])
+        self.aliases = {**self.promoted, **title_aliases([*self.rows.values(), *papers])}
         for weak, strong in self.aliases.items():
             if weak in self.rows and strong not in self.rows:
                 self.promoted[weak] = strong
@@ -252,6 +362,7 @@ class Snapshot:
         self.requests += result.get("requests_used", 0)
         for stream in result.get("pagination", {}).get("streams", []):
             stream.setdefault("round", number)
+            stream["seen"] = [self.previous_keys.get(k, k) for k in stream["seen"]]
             self.fetched.update(stream["seen"])
             self.streams.append(stream)
         for path in result.get("paths", []):
@@ -269,6 +380,12 @@ class Snapshot:
                 self.rows[key] = row
             if continuation:
                 row.update(_snapshot_row(p), prescreen_rank=rank)
+            if p.get("identity_note"):
+                row["identity_note"] = p["identity_note"]
+            for link in p.get("publication_relations") or []:
+                links = row.setdefault("publication_relations", [])
+                if link not in links and len(links) < 20:
+                    links.append(link)
             origins = p.get("origins") or []
             for origin in origins:
                 if origin not in row["origins"]:

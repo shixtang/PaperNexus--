@@ -99,6 +99,7 @@ def _normalize_item(item: dict) -> dict:
         "doi": doi,
         "title": BeautifulSoup(title, "html.parser").get_text(" ", strip=True),
         "journal": " ".join(item.get("container-title") or []),
+        "journal_issns": item.get("ISSN") or [],
         "url": "https://doi.org/" + doi if doi else "",
         "authors": ", ".join(" ".join(filter(None, (a.get("given"), a.get("family"))))
                              or a.get("name", "") for a in item.get("author", [])),

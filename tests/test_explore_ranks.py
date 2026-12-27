@@ -28,12 +28,12 @@ class JournalRanks(unittest.TestCase):
             annotate_articles(rows, db, conn)
             self.assertEqual(rows[0]["journal"], "A &amp; B")
             self.assertEqual((rows[0]["cas_zone"], rows[0]["scu_grade"]), (2, "C"))
-            self.assertEqual(rows[1], {"journal": "arXiv"})
+            self.assertEqual(rows[1], {"journal": "arXiv", "journal_match": "not_applicable"})
 
     def test_alias_ambiguity_and_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "papers.db"
-            self.assertEqual(ranks(path), {})
+            self.assertEqual(ranks(path)["1520-6106"]["cas_zone"], 2)
             path.with_name("cas2025.csv").write_text(
                 "name,issn,if,quartile,cas,top\n"
                 "A & B-C,1234-5678,8.6,Q1,2,1\n"

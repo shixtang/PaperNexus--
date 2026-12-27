@@ -5,7 +5,6 @@ next to the configured database; tests can point CATALOG_PATH at a fixture.
 """
 from __future__ import annotations
 
-import csv
 import gzip
 import json
 import math
@@ -15,7 +14,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
-from utils import explore_ranks, presets
+from utils import explore_ranks, journal_data, presets
+from utils.explore_ranks import normalize_issn as _normalize_issn
 
 CATALOG_PATH = Path(__file__).resolve().parents[1] / "utils" / "journal_catalog.json.gz"
 
@@ -334,16 +334,6 @@ _CONCEPT_TERMS_NORM: dict[str, tuple[str, ...]] = {
 }
 
 
-def _normalize_issn(value: Any) -> str:
-    raw = str(value or "").strip().upper()
-    if not re.fullmatch(r"[0-9]{4}-?[0-9]{3}[0-9X]", raw):
-        return ""
-    digits = raw.replace("-", "")
-    if len(digits) == 8:
-        return digits[:4] + "-" + digits[4:]
-    return ""
-
-
 def _term_in_text(term: str, text: str) -> bool:
     if not term or term not in text:
         return False
@@ -398,31 +388,6 @@ def _rebuild_item(item: dict[str, Any]) -> None:
         _field_synonyms_text(fields),
     ))
     item["_hay"] = _norm(hay)
-
-
-def _parse_float(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        number = float(text)
-    except (TypeError, ValueError):
-        return None
-    return number if math.isfinite(number) else None
-
-
-def _parse_int(value: Any) -> Optional[int]:
-    if value is None:
-        return None
-    text = str(value).strip()
-    if not text:
-        return None
-    try:
-        return int(float(text))
-    except (TypeError, ValueError):
-        return None
 
 
 def _merge_issn_maps(item: dict[str, Any], by_issn: dict[str, dict[str, Any]]) -> None:
@@ -482,8 +447,8 @@ def _load_doaj_cached(path_str: str, mtime_ns: int) -> tuple[dict[str, Any], ...
 @lru_cache(maxsize=2)
 def _load_catalog_cached(
     doaj_path: str, doaj_mtime: int,
-    cas_path: str, cas_mtime: int,
-    scu_path: str, scu_mtime: int,
+    cas_path: str, cas_mtime: tuple | None,
+    scu_path: str, scu_mtime: tuple | None, metric_rows: tuple,
 ) -> tuple[dict[str, Any], ...]:
     base_items = _load_doaj_cached(doaj_path, doaj_mtime)
     items: list[dict[str, Any]] = []
@@ -493,72 +458,27 @@ def _load_catalog_cached(
         item["issns"] = list(base["issns"])
         items.append(item)
         _merge_issn_maps(item, by_issn)
+    index = explore_ranks._load(Path(cas_path), cas_mtime) if cas_path else {}
+    scu = explore_ranks._scu(Path(scu_path), scu_mtime) if scu_path else {}
+    for name, badge in getattr(index, "entries", ()):
+        issns = badge["_serials"]
+        existing = next((by_issn[i] for i in issns if i in by_issn), None)
+        if existing is None:
+            existing = {
+                "id": issns[0], "name": name, "issns": list(issns), "publisher": "",
+                "_subjects": "", "_keywords": "", "origin": "cas2025",
+            }
+            items.append(existing)
+        for num in issns:
+            if num not in existing["issns"] and num not in by_issn:
+                existing["issns"].append(num)
+        _merge_issn_maps(existing, by_issn)
+    lookup = explore_ranks.Resolver(index, explore_ranks.index_metrics(metric_rows), scu)
     for item in items:
+        fields = lookup.resolve({"journal": item["name"], "journal_issns": item["issns"]})
+        item.update(cas_zone=fields.get("cas_zone"), jcr=fields.get("jcr") or "",
+                    impact_factor=fields.get("impact_factor"), scu_grade=fields.get("scu_grade") or "")
         _rebuild_item(item)
-
-    # Optional CAS 2025 metrics / missing titles from the database directory.
-    if cas_path and cas_mtime:
-        try:
-            with open(cas_path, "r", encoding="utf-8-sig", newline="") as handle:
-                rows = list(csv.DictReader(handle))
-        except (OSError, UnicodeError, csv.Error):
-            rows = []
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            name = str(row.get("name") or "").strip()
-            issns: list[str] = []
-            raw_issns = row.get("issn") or row.get("ISSN") or ""
-            for part in re.split(r"[;,/|]", str(raw_issns)):
-                issn = _normalize_issn(part)
-                if issn and issn not in issns:
-                    issns.append(issn)
-            if not name or not issns:
-                continue
-            cas_zone = _parse_int(row.get("cas"))
-            jcr = str(row.get("quartile") or row.get("jcr") or "").strip().upper()
-            impact_factor = _parse_float(row.get("if") or row.get("impact_factor"))
-            existing = next((by_issn[i] for i in issns if i in by_issn), None)
-            if existing is None:
-                item = {
-                    "id": issns[0], "name": name, "issns": list(issns),
-                    "publisher": str(row.get("publisher") or "").strip(),
-                    "_subjects": "", "_keywords": "",
-                    "cas_zone": cas_zone, "jcr": jcr, "scu_grade": "",
-                    "impact_factor": impact_factor, "origin": "cas2025",
-                }
-                items.append(item)
-                _merge_issn_maps(item, by_issn)
-                _rebuild_item(item)
-                continue
-            for issn in issns:
-                if issn not in existing["issns"]:
-                    existing["issns"].append(issn)
-            _merge_issn_maps(existing, by_issn)
-            if existing.get("cas_zone") is None and cas_zone is not None:
-                existing["cas_zone"] = cas_zone
-            if not existing.get("jcr") and jcr:
-                existing["jcr"] = jcr
-            if existing.get("impact_factor") is None and impact_factor is not None:
-                existing["impact_factor"] = impact_factor
-            _rebuild_item(existing)
-
-    # Optional Sichuan University grade file, matched by name/alias/ISSN.
-    if scu_path and scu_mtime:
-        try:
-            scu = explore_ranks.scu_ranks(scu_path)
-        except Exception:  # noqa: BLE001 - optional local metadata must not break catalog
-            scu = {}
-        if scu:
-            for item in items:
-                keys = [explore_ranks.name_key(item["name"])]
-                keys.extend(explore_ranks.name_key(i) for i in item["issns"])
-                keys.extend(item["issns"])
-                candidates = [scu[k] for k in keys if k in scu]
-                if candidates and all(c is not None for c in candidates) and all(
-                    c == candidates[0] for c in candidates
-                ):
-                    item["scu_grade"] = str(candidates[0].get("scu_grade") or "")
     return tuple(items)
 
 
@@ -573,22 +493,11 @@ def load_catalog(db_path: Optional[str | Path] = None) -> tuple[dict[str, Any], 
         doaj_mtime = path.stat().st_mtime_ns
     except OSError:
         return ()
-    cas_path = ""
-    cas_mtime = 0
-    scu_path = ""
-    scu_mtime = 0
-    if db_path:
-        base = Path(db_path)
-        cas = base.with_name("cas2025.csv")
-        if cas.is_file():
-            cas_path = str(cas)
-            cas_mtime = cas.stat().st_mtime_ns
-        scu = base.with_name("scu-ranks.json")
-        if scu.is_file():
-            scu_path = str(scu)
-            scu_mtime = scu.stat().st_mtime_ns
+    cas, cas_mtime = journal_data.source(db_path, "cas")
+    scu, scu_mtime = journal_data.source(db_path, "scu")
     return _load_catalog_cached(
-        str(path), doaj_mtime, cas_path, cas_mtime, scu_path, scu_mtime
+        str(path), doaj_mtime, str(cas or ""), cas_mtime, str(scu or ""), scu_mtime,
+        explore_ranks.metric_snapshot(db_path),
     )
 
 

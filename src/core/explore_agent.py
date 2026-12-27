@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from pathlib import Path
 
+from core.paper_identity import citation_doi, citation_key, citation_source_id
 from core import (
     abstract_sources,
     explore_abstracts,
@@ -86,14 +87,14 @@ def _valid_query(value):
 
 
 def _doi(value):
-    return abstract_sources._doi(value)
+    return citation_doi(value)
 
 
 def _paper_key(paper):
     doi = _doi(paper.get("doi"))
     if doi:
         return "doi:" + doi
-    return "title:" + explore_intent.norm(paper.get("title"))
+    return explore_prescreen.candidate_key(paper)
 
 
 def _score(paper):
@@ -262,7 +263,10 @@ def _clean_criteria(criteria):
         terms = item.get("terms")
         terms = [str(t).strip() for t in terms if isinstance(t, str) and str(t).strip()][:12] if isinstance(terms, list) else []
         label = label.strip()[:80] if isinstance(label, str) and label.strip() else (terms[0] if terms else f"条件{len(clean) + 1}")
-        clean.append({"label": label, "kind": kind, "terms": terms})
+        entry = {"label": label, "kind": kind, "terms": terms}
+        if kind == "must" and item.get("any_of"):
+            entry["any_of"] = str(item["any_of"]).strip()[:32]
+        clean.append(entry)
     return clean
 
 
@@ -413,18 +417,15 @@ def _judge_one(paper, item, criteria=None):
             }
         result["checks"] = checks
         return result
-    verified_unmet = [
-        c["label"]
-        for c in checks
-        if c["kind"] == "must" and c["status"] == "unmet" and c["evidence"]
-    ]
-    failed = [
-        c["label"]
-        for c in checks
-        if c["kind"] == "must"
-        and c["status"] != "met"
-        and not (c["status"] == "unmet" and c["evidence"])
-    ]
+    verified_unmet, failed = [], []
+    for name, labels in _must_groups(criteria):
+        group = [c for c in checks if c["kind"] == "must" and c["label"] in labels]
+        if any(c["status"] == "met" and c["evidence"] for c in group):
+            continue
+        if group and all(c["status"] == "unmet" and c["evidence"] for c in group):
+            verified_unmet.append(name)
+        else:
+            failed.append(name)
     if verified_unmet:
         result = {
             "tier": "irrelevant",
@@ -512,6 +513,7 @@ _CRITERIA_RULES = (
     "明确区分“只有 X”与“同时包含 X 和 Y”：论文同时包含 X 和 Y 时不得声称 Y 不存在，也不得仅凭关键词排除。"
     "exclude 的 status=met 仅表示原文明确证明该排除情形成立（例如明确只做被排除对象或明确不做 X），"
     "不是“未提及”或“证据不足”；绝不能仅因出现或缺少某个关键词就标 exclude=met。"
+    "同一 any_of 组内的 must 只需满足其中一项，不同组须同时满足。分别判断每项证据。"
     "must 必须满足：有摘要且证据可核验的 unmet 会排除该候选；unknown 或 partial 只留待核验，"
     "不得当作不相关。exclude 明确命中才排除；prefer 仅作优先参考，不单独排除候选。"
 )
@@ -1107,6 +1109,7 @@ def _decision_trace(decision):
     if decision.get("seed_title"):
         trace["seed_title"] = str(decision["seed_title"])[:300]
     if decision.get("direction"):
+        trace["seed_doi"] = decision.get("doi", "")
         trace["direction"] = decision["direction"]
     return trace
 
@@ -1228,9 +1231,9 @@ def _decide(
         _add_warning(warnings, "模型选择的引用扩展种子无效，已结束")
         return {"action": "finish", "reason": "引用扩展种子无效", "stop": "error"}
     seed_paper = verified[seed_id]
-    doi = _doi(seed_paper.get("doi"))
+    doi = citation_key(seed_paper)
     if not doi:
-        _add_warning(warnings, "所选种子缺少有效 DOI，无法做引用扩展")
+        _add_warning(warnings, "所选种子缺少可核验 DOI 或 OpenAlex 标识")
         return {"action": "finish", "reason": "种子缺少 DOI", "stop": "error"}
     if not allow_openalex:
         _add_warning(warnings, "未选择 OpenAlex 来源，无法执行引用扩展")
@@ -1299,41 +1302,56 @@ def _round_action_label(action, pending):
     return str(action or "")
 
 
+def _must_groups(criteria):
+    # Ungrouped conditions are conjunctive. A named group means explicit alternatives.
+    grouped = {}
+    for c in criteria or []:
+        if c["kind"] == "must":
+            key = ("either", c["any_of"]) if c.get("any_of") else ("must", c["label"])
+            grouped.setdefault(key, []).append(c["label"])
+    return [(" 或 ".join(items), set(items)) for items in grouped.values()]
+
+
+def _coverage(candidates, criteria):
+    groups = _must_groups(criteria)
+    if not groups:
+        return dict(status="不适用", gaps=[], joint=0)
+    seen, joint, usable = set(), 0, 0
+    for paper in candidates:
+        if (paper.get("agent_error") or paper.get("agent_unjudged") or
+                paper.get("agent_conflict") or not paper.get("agent_checks")):
+            continue
+        usable += 1
+        checks = paper["agent_checks"]
+        if paper.get("agent_tier") == "irrelevant" or any(
+                c["kind"] == "exclude" and c["status"] == "met" for c in checks):
+            continue
+        hits = {c["label"] for c in checks if c["kind"] == "must" and
+                c["status"] == "met" and c.get("evidence")}
+        seen.update(hits)
+        if (paper.get("agent_verified") and paper.get("agent_tier") in ("high", "medium")
+                and all(labels & hits for _, labels in groups)):
+            joint += 1
+    if not usable:
+        return dict(status="无法评估", gaps=[], joint=0)
+    gaps = [name for name, labels in groups if not labels & seen]
+    if not joint and not gaps:
+        gaps = ["缺少同一篇可采用的研究同时满足：" + "、".join(n for n, _ in groups)]
+    return dict(status="有合格单篇" if joint else "缺少合格单篇", gaps=gaps, joint=joint)
+
+
 def _coverage_gaps(candidates, criteria):
-    gaps = []
-    if not criteria:
-        return gaps
-    must_labels = [c["label"] for c in criteria if c["kind"] == "must"]
-    if not must_labels:
-        return gaps
-    judged = [
-        paper for paper in candidates
-        if (
-            paper.get("agent_tier") in ("high", "medium", "uncertain", "irrelevant")
-            or paper.get("agent_checks")
-        )
-        and not paper.get("agent_unjudged")
-        and not paper.get("agent_error")
-    ]
-    if not judged:
-        return gaps
-    for label in must_labels:
-        covered = False
-        for paper in judged:
-            for check in paper.get("agent_checks") or []:
-                if (
-                    check.get("label") == label
-                    and check.get("kind") == "must"
-                    and check.get("status") == "met"
-                    and check.get("evidence")
-                ):
-                    covered = True
-                    break
-            if covered:
-                break
-        if not covered:
-            gaps.append(label)
-    return gaps
+    return _coverage(candidates, criteria)["gaps"]
+
+
+def _outcomes(papers):
+    counts = dict(high=0, medium=0, uncertain=0, irrelevant=0, failed=0, conflicts=0, unjudged=0)
+    for p in papers:
+        key = ("unjudged" if p.get("agent_unjudged") else "failed" if p.get("agent_error")
+               else "conflicts" if p.get("agent_conflict") else p.get("agent_tier"))
+        counts[key if key in counts else "unjudged"] += 1
+    counts["judged"] = len(papers) - counts["unjudged"]
+    return counts
 
 
 def _adaptive_round_limit(round_no, max_rounds, remaining_calls):
@@ -1423,8 +1441,16 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     base = dict(params)
     base["agent"] = True
     base["_prescreen"] = True
-    base["_impact"] = _impact_requested(original_query)
+    # Read only the server's task snapshot, never an override from a request.
+    options = config.get("exploration")
+    options = options if isinstance(options, dict) else {}
+    base["_early_recent"] = options.get("early_recent_recall") is not False
+    base["_age_weight"] = .04 if options.get("recent_score_experiment") is True else 0.0
+    boundary_enabled = options.get("boundary_abstract_experiment") is True
+    base["_impact"] = _impact_requested(original_query) or base.get("sort_preference") == "classic"
     snapshot = explore_prescreen.Snapshot()
+    if base.get("skipped_queries"):
+        _add_warning(warnings, "本轮未执行的原式：" + " / ".join(base["skipped_queries"]))
     base.pop("internal_seed", None)
     initial_queries = [
         str(q).strip()
@@ -1473,6 +1499,9 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
                 # A semantic search uses the original question, so run it only once.
                 call_params["openalex_semantic"] = False
             if action in ("cites", "references"):
+                call_params["_seed_ids"] = {
+                    citation_key(p): citation_source_id(p) for p in all_candidates
+                    if p.get("agent_verified") and p.get("openalex_id")}
                 call_params["_other_seeds"] = explore_prescreen.representative_seeds(
                     (p for p in all_candidates if p.get("agent_verified") and
                      p.get("agent_tier") in ("high", "medium")), pending["doi"])
@@ -1540,6 +1569,18 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
                 search_logs.append(item[:500])
         for warning in result.get("warnings") or []:
             _add_warning(warnings, warning)
+        paths = result.get("paths") or []
+        attempted = [p for p in paths if p.get("attempts")]
+        if action in ("cites", "references") and attempted and all(
+                p["stop_reason"] == "失败或限流" for p in attempted):
+            snapshot.record(result, [], [], round_no, {"mode": "skipped"})
+            stop, stop_reason = "search_failed", "引文路径均未成功，保留此前结果，可单独重试"
+            trace["rounds"].append(dict(
+                round=round_no, action=action_label, direction=action, pool=0, candidates=0,
+                judged=0, failed=0, high=0, medium=0, uncertain=0, irrelevant=0,
+                unjudged=0, deferred=0, queries=[], coverage_gaps=[],
+                error="、".join(dict.fromkeys(p.get("failure", "检索失败") for p in attempted))))
+            break
         pool = result.get("pool")
         if not isinstance(pool, list):
             pool = result.get("papers")
@@ -1591,10 +1632,42 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
                 _add_warning(
                     warnings,
                     f"第 {round_no} 轮按预算选取前 {adaptive_limit} 篇，"
-                    f"另有 {deferred} 篇未进入本轮判读",
+                    f"上限范围内另有 {deferred} 篇未进入本轮判读，本轮共 {pool_count - adaptive_limit} 篇未入队",
                 )
                 candidates = candidates[:adaptive_limit]
         candidates = [] if cancelled() else explore_prescreen.select_queue(available, len(candidates))
+        # Share the existing abstract batch. A small title-only margin can compete
+        # after lookup; never repeat the batch or enrich during retrieval-only resume.
+        initial_keys = {explore_prescreen.candidate_key(p) for p in candidates}
+        k = len(candidates)
+        window = available[k:k + max(1, k // 4)] if k and boundary_enabled else []
+        margin = [p for p in window if not p.get("abstract") and _doi(p.get("doi"))
+                  and p["prescreen_signals"]["concept"] >= 1
+                  and p["prescreen_signals"]["bm25"] > 0][:5]
+        if margin and not cancelled():
+            before = {explore_prescreen.candidate_key(p): i for i, p in enumerate(filtered, 1)
+                      if not p.get("abstract")}
+            _enrich_abstracts([*candidates, *margin], config, budget, warnings, round_no,
+                              db_path=db_path, cancel=cancel,
+                              progress_cb=lambda msg: report(msg, len(all_candidates)))
+            found = [p for p in filtered if p.get("abstract") and explore_prescreen.candidate_key(p) in before]
+            if found and not cancelled():
+                for p in found:
+                    p["rank_before_lookup"] = before[explore_prescreen.candidate_key(p)]
+                filtered, rank_meta = explore_prescreen.rank_candidates(filtered, filter_rule, call_params, cancel=cancel)
+                if rank_meta["fallback_reason"]:
+                    _add_warning(warnings, "补查后使用基础排序：" + rank_meta["fallback_reason"])
+                available = [p for p in filtered if explore_prescreen.candidate_key(p) not in queued_keys]
+                candidates = explore_prescreen.select_queue(available, k)
+                selected_keys = {explore_prescreen.candidate_key(p) for p in candidates}
+                for p in available:
+                    key = explore_prescreen.candidate_key(p)
+                    if (key in initial_keys) != (key in selected_keys):
+                        p["selection_reason"] = "补查摘要后重新排序，入队名额不变"
+            rank_meta["boundary_lookups"] = len(margin)
+            rank_meta["abstracts_added"] = len(found)
+        if cancelled():
+            candidates = []
         snapshot.record(result, filtered, candidates, round_no, rank_meta)
         round_entries = []
         for paper in candidates:
@@ -1604,10 +1677,11 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             paper["_agent_local_id"] = local_id
             round_entries.append(paper)
             all_candidates.append(paper)
-        _enrich_abstracts(
-            round_entries, config, budget, warnings, round_no, db_path=db_path,
-            cancel=cancel, progress_cb=lambda msg: report(msg, len(all_candidates)),
-        )
+        if not margin:
+            _enrich_abstracts(
+                round_entries, config, budget, warnings, round_no, db_path=db_path,
+                cancel=cancel, progress_cb=lambda msg: report(msg, len(all_candidates)),
+            )
         if cancelled():
             for paper in round_entries:
                 paper["agent_unjudged"] = True
@@ -1619,6 +1693,7 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             cancel=cancel, progress_cb=lambda msg: report(msg, len(all_candidates)),
             criteria=criteria,
         )
+        counts = _outcomes(round_entries)
         failed_count += counts["failed"]
         coverage_gaps = _coverage_gaps(all_candidates, criteria) if criteria else []
         round_trace = {
@@ -1635,6 +1710,10 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             "failed": counts["failed"],
             "unjudged": counts.get("unjudged", 0),
             "deferred": deferred,
+            "outside_queue": pool_count - len(round_entries),
+            "above_cap": max(0, pool_count - MAX_CANDIDATES_PER_ROUND),
+            "conflicts": counts["conflicts"],
+            "coverage": _coverage(all_candidates, criteria),
             "coverage_gaps": list(coverage_gaps),
         }
         if action in ("cites", "references"):
@@ -1644,6 +1723,9 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
         if cancelled():
             stop = "stopped"
             stop_reason = "已按你的操作停止并保留已判读结果"
+            break
+        if round_entries and counts["failed"] == len(round_entries) and budget.can_model():
+            stop, stop_reason = "judgment_failed", "本轮判读全部失败，无法评估覆盖情况"
             break
         if round_no >= MAX_ROUNDS:
             stop = "max_rounds"
@@ -1660,7 +1742,7 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             if (
                 paper.get("agent_tier") in ("high", "medium")
                 and paper.get("agent_verified")
-                and _doi(paper.get("doi"))
+                and citation_key(paper)
             ):
                 verified[paper["_agent_local_id"]] = paper
         decision_kwargs = {}
@@ -1674,11 +1756,7 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
             round_no,
             used_queries,
             verified,
-            sum(
-                1
-                for paper in all_candidates
-                if paper.get("agent_tier") == "uncertain"
-            ),
+            _outcomes(all_candidates)["uncertain"],
             failed_count,
             warnings,
             config,
@@ -1723,18 +1801,25 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     uncertain = [
         paper for paper in all_candidates if paper.get("agent_tier") == "uncertain"
     ]
+    def final_score(p):
+        topic = float(p.get("topic_retrieval_score") or _score(p))
+        bonus = explore_prescreen.preference_bonus(p, base, topic)
+        p["final_preference_bonus"] = round(bonus, 6)
+        p["final_rank_score"] = round(topic + bonus, 6)
+        return p["final_rank_score"]
+
     recommended.sort(
         key=lambda p: (
             0 if p.get("agent_tier") == "high" else 1,
-            -_score(p),
-            -_year(p),
+            -final_score(p),
+            -_year(p) if base.get("prefer_recent") and _year(p) <= int(base.get("reference_year") or 9999) else 0,
             str(p.get("title") or "").casefold(),
         )
     )
     uncertain.sort(
         key=lambda p: (
-            -_score(p),
-            -_year(p),
+            -final_score(p),
+            -_year(p) if base.get("prefer_recent") and _year(p) <= int(base.get("reference_year") or 9999) else 0,
             str(p.get("title") or "").casefold(),
         )
     )
@@ -1763,6 +1848,11 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     )
     snapshot.annotate(all_candidates, final_papers)
     prescreen = snapshot.finish()
+    prescreen["policy"] = dict(version=3, year=base.get("reference_year"),
+                               recall_version=2 if base["_early_recent"] else 1,
+                               recent_score_cap=base["_age_weight"], boundary_enabled=boundary_enabled,
+                               mode=base.get("sort_preference"), queries=initial_queries,
+                               omitted=base.get("skipped_queries", []))
     total_pool = prescreen["eligible"]
     trace.update(
         stop=stop,
@@ -1774,6 +1864,8 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
         ),
         conflicts=sum(1 for p in uncertain if p.get("agent_conflict")),
         coverage_gaps=_coverage_gaps(all_candidates, criteria),
+        coverage=_coverage(all_candidates, criteria),
+        state_schema=2,
         irrelevant=actual_irrelevant,
         failed=actual_failed,
         judged=max(0, len(all_candidates) - actual_unjudged),
@@ -1797,25 +1889,85 @@ def run(params, rule, config, db_path=None, planned=False, *, cancel=None, progr
     }
 
 
-def continue_prescreen(params, rule, previous, *, cancel=None, progress_cb=None):
+def retry_action(info, hits, selected_key=""):
+    """Only trust identities from this version. Never accept an arbitrary seed URL."""
+    screen = info.get("prescreen") or {}
+    if any(p.get("lane") == "citation" and p.get("stop_reason") == "失败或限流"
+           for p in screen.get("paths", [])):
+        return {"kind": "paths"}
+    trace = info.get("agent") or {}
+    rounds = trace.get("rounds") or []
+    if (not screen or screen.get("citation_recovered") or trace.get("stop") != "search_failed"
+            or len(rounds) < 2):
+        return None
+    action = rounds[-2].get("next") or {}
+    direction = action.get("direction") or action.get("action")
+    if direction not in ("cites", "references"):
+        return None
+    eligible = [p for p in hits if p.get("agent_verified") and not p.get("agent_error")
+                and not p.get("agent_conflict") and p.get("agent_tier") in ("high", "medium")
+                and citation_key(p)]
+    matches = [p for p in eligible if p.get("key") == selected_key] if selected_key else [
+        p for p in eligible if p.get("title") == action.get("seed_title")
+        and (not action.get("seed_doi") or citation_key(p) == action["seed_doi"])]
+    if len(matches) != 1:
+        return {"kind": "choose", "choices": [{"key": p["key"], "title": p["title"],
+                "doi": citation_key(p)} for p in eligible]} if eligible else None
+    p = matches[0]
+    return dict(kind="seed", doi=citation_key(p), direction=direction,
+                source_id=citation_source_id(p), title=p["title"])
+
+
+def continue_prescreen(params, rule, previous, *, cancel=None, progress_cb=None, retry=None):
     """Resume retrieval only. Never replan, enrich abstracts or ask a chat model."""
-    if not previous.get("has_more") or not previous.get("resume", {}).get("streams"):
+    if not retry and (not previous.get("has_more") or not previous.get("resume", {}).get("streams")):
         raise ValueError("当前版本没有可继续的初筛路径")
-    params = dict(params, _impact=_impact_requested(params["query"]))
+    params = dict(params, _impact=_impact_requested(params["query"]) or params.get("sort_preference") == "classic")
+    policy = previous.get("policy") or {}
+    # Keep the original retrieval order and ranking policy on a resumed version.
+    params["_early_recent"] = policy.get("recall_version", 1) == 2
+    params["_age_weight"] = .04 if policy.get("recent_score_cap") == .04 else 0.0
     snapshot = explore_prescreen.Snapshot(previous)
     from copy import deepcopy
     from core.paper_identity import combine
     state = dict(deepcopy(previous["resume"]), existing_keys=list(snapshot.rows),
                  aliases=explore_prescreen.title_aliases(snapshot.rows.values()))
-    result = explore_search.search(dict(params, _prescreen=True, agent=True),
+    untouched = []
+    if retry:
+        if "openalex" not in params.get("sources", []):
+            raise ValueError("引用扩展需要原任务选择 OpenAlex")
+        chosen = []
+        for st, path in zip(state["streams"], previous["paths"], strict=True):
+            if (retry["kind"] == "paths" and st["lane"] == "citation"
+                    and path.get("stop_reason") == "失败或限流"):
+                chosen.append(st)
+            else:
+                untouched.append((st, deepcopy(path)))
+        if retry["kind"] == "seed":
+            from core.explore_recall import _streams
+            params.update(internal_seed=dict(doi=retry["doi"], direction=retry["direction"]),
+                          _seed_ids={retry["doi"]: retry["source_id"]})
+            chosen = _streams(params, ["openalex"], None)[:1]
+            for st in chosen:
+                st["round"] = len(snapshot.rounds) + 1
+        if not chosen:
+            raise ValueError("没有可以恢复的引文路径")
+        state["streams"] = chosen
+    old_pages = sum(st["pages"] for st in state["streams"])
+    result = explore_search.search(dict(params, _prescreen=True, agent=True,
+                                        _prior_identities=list(snapshot.rows.values())),
                                    cancel=cancel, progress_cb=progress_cb, resume_state=state)
     if cancel and cancel.is_set():
         raise ValueError("已停止续查，保留原版本")
     paths = result.get("paths", [])
     for path, stream in zip(paths, result["pagination"]["streams"]):
         path["round"] = stream["round"]
-    if not result["pool"] and any(p["stop_reason"] == "失败或限流" for p in paths):
+    if (not result["pool"] and any(p.get("failure") for p in paths)
+            and sum(p["pages"] for p in paths) == old_pages):
         raise ValueError("来源暂时不可用，原版本和续查位置已保留")
+    for stream, path in untouched:
+        result["pagination"]["streams"].append(stream)
+        paths.append(path)
     new = [p for p in result["pool"] if _explicit_ok(p, params) and not explore_identity.excluded(p)]
     eligible = explore_intent.metadata_filter(new, rule, params["db_path"])
     snapshot.reconcile(eligible)
@@ -1825,4 +1977,9 @@ def continue_prescreen(params, rule, previous, *, cancel=None, progress_cb=None)
         raise ValueError("已停止续查，保留原版本")
     snapshot.record(result, ranked, [], len(snapshot.rounds) + 1, meta, continuation=True)
     return dict(snapshot.finish(), warnings=result.get("warnings", []),
+                policy=dict(policy, year=params.get("reference_year"),
+                            mode=params.get("sort_preference"), version=3,
+                            recall_version=2 if params["_early_recent"] else 1,
+                            recent_score_cap=params["_age_weight"], boundary_enabled=False),
+                citation_recovered=bool(retry or previous.get("citation_recovered")),
                 added_candidates=len(snapshot.rows) - previous["eligible"])

@@ -5,38 +5,17 @@ import re
 import unicodedata
 
 from core import journal_catalog
-from utils.explore_ranks import clean_name, name_key
+from utils.explore_ranks import alias_key, clean_name, name_key, normalize_issn, normalize_issns, serials
 
 ALL_SOURCES = ("openalex", "crossref", "s2", "pubmed", "europepmc", "arxiv", "scopus")
 LEGACY_SOURCES = ("openalex", "crossref", "s2")
 EXTRA_SOURCES = ("pubmed", "europepmc", "arxiv", "scopus")
 MAX_SCOPE_IDS = 50
 MAX_PUSH_ISSNS = 50
-_ISSN = re.compile(r"^\d{4}-\d{3}[\dX]$")
 _ALLOWED = {"ids", "publisher", "cas", "jcr", "scu", "min_if"}
 _CAS = {1, 2, 3, 4}
 _JCR = {"Q1", "Q2", "Q3", "Q4"}
 _SCU = {"A", "A-", "B", "C", "D", "E"}
-
-
-def normalize_issn(value):
-    text = str(value or "").strip().upper().replace(" ", "")
-    if re.fullmatch(r"\d{7}[\dX]", text):
-        text = text[:4] + "-" + text[4:]
-    return text if _ISSN.match(text) else ""
-
-
-def normalize_issns(values):
-    if isinstance(values, str):
-        values = re.split(r"[,;|\s]+", values)
-    if not isinstance(values, (list, tuple, set)):
-        return []
-    out = []
-    for value in values:
-        issn = normalize_issn(value)
-        if issn and issn not in out:
-            out.append(issn)
-    return out
 
 
 def validate_journal_scope(scope):
@@ -129,7 +108,7 @@ def _name_keys(text):
     key = name_key(text)
     if key:
         keys.add(key)
-    alnum = _alnum(text)
+    alnum = alias_key(text)
     if alnum:
         keys.add(alnum)
     return keys
@@ -240,12 +219,7 @@ def resolve_scope(scope, db_path=None):
 
 
 def _paper_issns(paper):
-    values = []
-    for key in ("journal_issns", "issns", "issn", "ISSN"):
-        raw = paper.get(key)
-        if raw:
-            values.extend(normalize_issns(raw))
-    return set(values)
+    return set(serials(paper))
 
 
 def matches_paper(paper, resolved):

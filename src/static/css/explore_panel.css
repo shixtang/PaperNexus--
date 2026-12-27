@@ -17,7 +17,22 @@
 .xp-history-link strong {display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;line-height:1.5;margin-bottom:4px}
 .xp-history-link span,.xp-resume-link span {display:block;font-size:12px;line-height:1.6;color:var(--text-2);font-weight:400}
 #view-explorer .xp-rail-btn {font-size:12px;font-weight:500;color:#355580}
+#view-explorer .xp-rail-btn.xp-rail-danger {color:var(--red-fg);font-weight:600}
+#view-explorer .xp-rail-btn.xp-rail-danger:hover {color:var(--red-fg);background:var(--red-bg)}
 .xp-history-actions {justify-content:space-between}
+.xp-archive-tools {display:flex;flex-direction:column;gap:6px;margin:8px 0 4px;padding:7px 8px;border:1px solid var(--border);border-radius:8px;background:var(--surface-2);min-width:0}
+.xp-archive-tools[hidden] {display:none}
+.xp-archive-tools-head,.xp-archive-tools-actions {display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0}
+.xp-archive-tools .xp-meta {font-size:11.5px;line-height:1.4;overflow-wrap:anywhere}
+#view-explorer .xp-archive-tools button {font-size:12px;min-height:30px;padding:4px 7px;white-space:normal;text-align:left;min-width:0;max-width:100%;overflow-wrap:anywhere}
+#view-explorer .xp-archive-tools .xp-rail-danger {color:var(--red-fg);font-weight:600}
+#view-explorer .xp-archive-tools .xp-rail-danger:hover {color:var(--red-fg);background:var(--red-bg)}
+#view-explorer .xp-archive-tools button:disabled {opacity:.5;cursor:not-allowed}
+.xp-history-top {display:flex;align-items:flex-start;gap:4px;min-width:0}
+.xp-archive-check {display:flex;align-items:center;flex:none;min-height:32px;padding:4px 0;cursor:pointer}
+#xp-rail .xp-archive-check input {width:auto;margin:0;padding:0;accent-color:#00775f;cursor:pointer}
+.xp-history-top .xp-history-link {flex:1;min-width:0;width:auto}
+.xp-archive-tools,.xp-archive-tools * {box-sizing:border-box}
 #view-explorer #xp-search {margin:0;border:2px solid var(--blue);padding:16px 20px}
 #view-explorer #xp-query {min-height:118px;font-size:16px;padding:14px}
 #view-explorer #xp-search summary,#xp-criteria summary {color:var(--deep-blue);cursor:pointer;font-weight:600;font-size:14px}

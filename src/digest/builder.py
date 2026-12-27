@@ -24,16 +24,6 @@ def _pool_date_expr() -> str:
     )
 
 
-def _load_metrics(db) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    try:
-        for m in db.list_journal_metrics():
-            out[m.get("name") or ""] = m
-    except Exception:  # noqa: BLE001
-        pass
-    return out
-
-
 def build_daily_digest(
     db,
     config: dict[str, Any],
@@ -58,7 +48,6 @@ def build_daily_digest(
     category_limits = values["category_limits"]
     top_journals = ((config.get("digest") or {}).get("tracks") or {}).get("top_chemistry", {}).get("journals")
 
-    metrics = _load_metrics(db)
     now = datetime.strptime(date_str, "%Y-%m-%d") + timedelta(hours=12)
 
     # 候选池：已评分达阈值 + 候选日期在 [报告日期−pool_window, 报告日期] 内。
@@ -89,15 +78,13 @@ def build_daily_digest(
     ]
     articles = [dict(zip(cols, r)) for r in rows]
 
-    for a in articles:
-        m = metrics.get((a.get("journal") or "").strip()) or {}
-        a["cas_zone"] = m.get("cas_zone")
-        a["impact_factor"] = m.get("if_value")
+    from utils.explore_ranks import annotate_articles
+    annotate_articles(articles, db.db_path, conn)
 
     scored = []
     for a in articles:
         s = score_article(
-            a, now=now, metrics_by_name=metrics, top_journals=top_journals,
+            a, now=now, top_journals=top_journals,
             category_enabled=category_enabled,
         )
         item = dict(a)

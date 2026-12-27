@@ -556,6 +556,52 @@ const Settings = {
     }
   },
 
+  async journalStatus() {
+    const box=document.getElementById("journalDataStatus");
+    if(!box)return;
+    clearTimeout(this.journalTimer);
+    const seq=this.journalSeq=(this.journalSeq||0)+1;
+    try{
+      const data=await API.get("/api/journal-metrics/data");
+      if(seq!==this.journalSeq)return;
+      const {cas,scu}=data;
+      const source=x=>x.invalid?"本机文件无效":({local:"本机", "built-in":"随包内置",missing:"未安装"})[x.origin];
+      const line=cas.count?"中科院 "+cas.version+" 版 · "+cas.count+" 条 · JCR "+cas.jcr+" 条 · IF "+cas.impact+" 条":"分区数据未安装";
+      const status=data.running?(data.running==="check"?"正在检查数据源…":"正在获取或校验数据…"):[data.message,data.error].filter(Boolean).join(" ");
+      box.innerHTML="<p>"+API.esc(line+"（"+source(cas)+(cas.invalid&&cas.count?"，已回退内置数据":"")+"）")+
+        "</p><p>"+API.esc("川大分级 "+(scu.version||"")+" · "+scu.count+" 条（"+source(scu)+"）")+
+        '</p><p class="'+(data.error?"err":"small")+'">'+API.esc(status)+"</p>";
+      const actions=document.getElementById("journalDataActions");
+      actions.querySelectorAll("button").forEach(b=>{b.disabled=Boolean(data.readonly||data.running);});
+      actions.onclick=e=>{
+        const op=e.target.closest("[data-journal-operation]")?.dataset.journalOperation;
+        if(!op)return;
+        if(op==="import"){document.getElementById("journalDataFile").click();return;}
+        this.changeJournalData(op==="check"?"check":"download",op);
+      };
+      document.getElementById("journalDataFile").onchange=e=>{
+        const file=e.target.files?.[0];
+        e.target.value="";
+        if(file)this.changeJournalData("import",/\.json$/i.test(file.name)?"scu":"cas",file);
+      };
+      if(data.running)this.journalTimer=setTimeout(()=>this.journalStatus(),1200);
+    }catch(e){if(seq===this.journalSeq)box.textContent="读取期刊指标失败，"+e.message;}
+  },
+
+  async changeJournalData(action,kind,file) {
+    const box=document.getElementById("journalDataStatus");
+    if(file&&(!/\.(csv|json)$/i.test(file.name)||file.size>12*1024*1024)){
+      box.textContent="请选择不超过 12 MB 的 CSV 或 JSON 文件。";return;
+    }
+    if(action!=="check"&&!confirm("校验通过后将替换本机"+(kind==="cas"?"分区表":"川大分级")+"，继续吗？"))return;
+    try{
+      const payload={action,kind};
+      if(file)payload.content=await file.text();
+      await API.post("/api/journal-metrics/data",payload);
+      await this.journalStatus();
+    }catch(e){box.textContent="操作失败，"+e.message;}
+  },
+
   async load() {
     try {
       this._oaCreditsSeq = (this._oaCreditsSeq || 0) + 1;
@@ -565,6 +611,7 @@ const Settings = {
       document.getElementById("settingsContent").innerHTML = this.render(c);
       if (!document.getElementById("s_model")?.closest("#trackConfig")) this.maybeAutoFetchModels();
       this.loadBlocklist();
+      this.journalStatus();
     } catch (e) {
       document.getElementById("settingsContent").innerHTML =
         `<span class="err">设置读取失败: ${API.esc(e.message)}</span>`;
